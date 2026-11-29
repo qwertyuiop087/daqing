@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-11-29.2"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-11-30.1"))
 
 
 settings = Settings()
@@ -130,6 +130,15 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-11-30.1",
+        [
+            "加区号支持 36 个热门国家/地区（+86 默认，港澳台/新马泰越/日韩/美英澳/中东等分两页）",
+            "加区号也能自己填：发 852 / +81 / 0044 都行，1~4 位国家码",
+            "非 +86 的号码按 6~15 位宽松匹配（各国号码长度不同），已带 + 或 00 冠码的不重复加",
+            "上传页新增「🔁 换区号」，文件收好后也能改；结果说明里会写明用的区号",
+        ],
+    ),
     (
         "2026-11-29.2",
         [

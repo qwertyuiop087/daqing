@@ -194,9 +194,12 @@ def cut_name_kb() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
-def finish_upload_kb(action: str) -> InlineKeyboardMarkup:
+def finish_upload_kb(action: str, extra: list | None = None) -> InlineKeyboardMarkup:
+    """「完成上传 / 取消」，extra 可以在中间插几个 (文本, callback_data) 按钮。"""
     b = InlineKeyboardBuilder()
     b.button(text="✅ 完成上传", callback_data=f"{action}:done")
+    for text, data in extra or []:
+        b.button(text=text, callback_data=data)
     b.button(text="❌ 取消", callback_data="cancel")
     b.adjust(2)
     return b.as_markup()

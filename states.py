@@ -110,6 +110,7 @@ class WashStates(StatesGroup):
 
 
 class AddAreaCodeStates(StatesGroup):
+    waiting_code = State()      # 选区号（常用国家 / 自己输入）
     waiting_file = State()      # 等待上传txt文件
 
 
