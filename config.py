@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-11-29.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-11-29.2"))
 
 
 settings = Settings()
@@ -130,6 +130,15 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-11-29.2",
+        [
+            "新增 /时间 自检：一条命令看出「北京时间对不上」是显示层、写入层还是服务器时钟的问题",
+            "带时区的时间值（timestamptz 列）不再被重复 +8 小时",
+            "/时间 修正：按诊断结论一次性平移全库时间（先给结论+确认，不可撤销）",
+            "/diag 的「服务器时间」改成同时显示本地时区与换算后的北京时间",
+        ],
+    ),
     (
         "2026-11-29.1",
         [

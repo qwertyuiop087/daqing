@@ -10,7 +10,7 @@ import secrets
 
 import asyncio
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from aiohttp import web
 from sqlalchemy import select
@@ -377,6 +377,235 @@ def _fmt_bytes(n: float) -> str:
     return f"{n:.1f}TB"
 
 
+async def _time_handler(message: Message) -> None:
+    """管理员 /时间：查「北京时间对不上」到底差在哪一步。
+
+    分两层看：
+    1) 显示层：`utcnow()` 换算成北京时间，跟管理员手机上的时间比 —— 一致就说明
+       时钟和换算公式都没问题；
+    2) 写入层：看最近一条自己写进去的记录，比 UTC 现在快 8 小时还是慢 8 小时，
+       直接说明库里存的是北京时间还是 UTC。
+    """
+    from utils.roles import admin_id_list
+
+    if message.from_user is None or message.from_user.id not in admin_id_list():
+        return
+
+    from sqlalchemy import func as _func
+
+    from database import beijing_str, time_verdict, to_beijing
+
+    now_utc = utcnow()
+    local = datetime.now().astimezone()
+    lines = [
+        "🕒 <b>时间自检</b>",
+        "",
+        f"① 服务器本地：<code>{local:%Y-%m-%d %H:%M:%S}</code>"
+        f"（{local.tzname()}，UTC{local:%z}）",
+        f"② 换算北京时间：<b>{beijing_str(now_utc)}</b>",
+        f"③ 数据库 UTC 现在：<code>{now_utc:%Y-%m-%d %H:%M:%S}</code>",
+        "",
+        "👉 ② 和你手机上的北京时间一致（差 1 分钟内），说明时钟和换算公式没问题，"
+        "问题只可能出在库里存的值上。",
+    ]
+
+    # 写入层：最近一条记录 vs 现在
+    try:
+        with SessionLocal() as s:
+            dialect = s.bind.dialect.name if s.bind is not None else "?"
+            last_user = s.scalar(select(User).order_by(User.registered_at.desc()).limit(1))
+            last_order = s.scalar(select(WashOrder).order_by(WashOrder.id.desc()).limit(1))
+            expiry_cnt = int(
+                s.scalar(
+                    select(_func.count(User.id)).where(
+                        User.membership_expires_at.is_not(None)
+                    )
+                )
+                or 0
+            )
+            # 先把要用的时间取成普通值，别把 ORM 对象带到会话外面
+            reg = last_user.registered_at if last_user is not None else None
+            order_at = last_order.created_at if last_order is not None else None
+        lines.append(f"④ 数据库：{dialect}，有到期时间的用户 {expiry_cnt} 个")
+        if reg is not None:
+            off = (reg - now_utc).total_seconds() / 3600
+            lines.append(
+                f"⑤ 最近注册用户：<code>{reg:%Y-%m-%d %H:%M}</code>（原值，无时区）"
+                f"→ 换算 {beijing_str(reg)}；相对现在偏差 {off:+.1f} 小时"
+            )
+            verdict = time_verdict(off)
+            if verdict == "ok":
+                lines.append("   结论：✅ 写入是 UTC，正常。")
+            elif verdict == "stored_beijing":
+                lines.append(
+                    "   结论：⚠️ 库里存的是<b>北京时间</b>（写入时多了 8 小时），"
+                    "所以显示又加了 8 小时 → 全体偏晚 8 小时。"
+                )
+            elif verdict == "stored_utc_minus8":
+                lines.append(
+                    "   结论：⚠️ 库里比 UTC 少 8 小时（写反了），显示会偏早 8 小时。"
+                )
+            else:
+                lines.append(f"   结论：偏差 {off:+.1f} 小时，不像整 8 小时，需人工看。")
+        else:
+            lines.append("⑤ 还没有注册用户，无法判断写入层。")
+
+        # 第二个锚点：洗数据订单每天都在产生，比注册时间更能代表「现在写进去的值」
+        if order_at is not None:
+            off2 = (order_at - now_utc).total_seconds() / 3600
+            lines.append(
+                f"⑥ 最近一笔订单：<code>{order_at:%Y-%m-%d %H:%M}</code>"
+                f" → 换算 {beijing_str(order_at)}；偏差 {off2:+.1f} 小时"
+                f"（{time_verdict(off2)}）"
+            )
+    except Exception as e:  # 诊断命令不能因为查库失败就哑掉
+        lines.append(f"④ 数据库检查失败：{type(e).__name__}: {e}")
+
+    lines += [
+        "",
+        "如果 ② 正确、但会员到期时间整体偏晚/偏早 8 小时，"
+        "发 <code>/时间 修正</code> 按上面的结论自动修正（会先让你确认，不可撤销）。",
+    ]
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+def _time_fix_kb(hours: float):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    word = "减" if hours < 0 else "加"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"⚠️ 确认全部时间{word} {abs(hours):g} 小时",
+                    callback_data=f"time:fix:{hours:g}",
+                )
+            ],
+            [InlineKeyboardButton(text="取消", callback_data="time:cancel")],
+        ]
+    )
+
+
+async def _time_fix_confirm(message: Message) -> None:
+    """`/时间 修正`：先按诊断结果算出该挪几小时，再让管理员点确认。
+
+    没检测到 8 小时偏差就不给修正，避免手一抖把全库时间挪错。
+    """
+    from utils.roles import admin_id_list
+
+    if message.from_user is None or message.from_user.id not in admin_id_list():
+        return
+    from sqlalchemy import func as _func
+
+    from database import time_verdict
+
+    now_utc = utcnow()
+    with SessionLocal() as s:
+        total = int(s.scalar(select(_func.count(User.id))) or 0)
+        with_exp = int(
+            s.scalar(
+                select(_func.count(User.id)).where(User.membership_expires_at.is_not(None))
+            )
+            or 0
+        )
+        last_user = s.scalar(select(User).order_by(User.registered_at.desc()).limit(1))
+        last_order = s.scalar(select(WashOrder).order_by(WashOrder.id.desc()).limit(1))
+        reg = last_user.registered_at if last_user is not None else None
+        order_at = last_order.created_at if last_order is not None else None
+
+    # 用「离现在最近的那条记录」判断方向：注册时间和订单时间取偏差更小的那个
+    cands = []
+    if reg is not None:
+        cands.append((reg, "注册时间"))
+    if order_at is not None:
+        cands.append((order_at, "订单时间"))
+    if not cands:
+        await message.answer("没有可用的参照记录，先发 /时间 看看情况。")
+        return
+    anchor, label = max(cands, key=lambda x: x[0])
+    off = (anchor - now_utc).total_seconds() / 3600
+    verdict = time_verdict(off)
+
+    if verdict == "ok":
+        await message.answer(
+            f"✅ 参照记录（{label} {anchor:%Y-%m-%d %H:%M}）跟 UTC 现在只差 "
+            f"{off:+.1f} 小时，说明库里存的就是 UTC —— 不需要修正。\n\n"
+            "如果会员到期时间还是对不上，先看 /时间 的 ② 是否和你手机一致：\n"
+            "· ② 正确 → 库里个别老数据有问题，把具体用户 ID 发我，单独查；\n"
+            "· ② 差 8 小时 → 是服务器时钟问题，不用动库。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if verdict == "unknown":
+        await message.answer(
+            f"⚠️ 参照记录（{label}）偏差 {off:+.1f} 小时，不像整 8 小时，"
+            "先别修正 —— 把 /时间 的完整输出发我看看。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    hours = -8 if verdict == "stored_beijing" else 8
+    word = "减" if hours < 0 else "加"
+    await message.answer(
+        "⚠️ <b>时间修正（一次性）</b>\n\n"
+        f"诊断结论：库里存的是{'北京时间（比 UTC 多 8 小时）' if hours < 0 else '比 UTC 少 8 小时的值'}，"
+        f"参照记录「{label}」偏差 {off:+.1f} 小时。\n\n"
+        f"将执行：全库 <b>所有表</b>的时间列一律 <b>{word} {abs(hours):g} 小时</b>"
+        f"（{total:,} 个用户，其中 {with_exp:,} 条会员到期时间）\n\n"
+        "<b>不可撤销</b>。做完再发 /时间 复核一次。",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_time_fix_kb(hours),
+    )
+
+
+async def _time_fix_cb(cq) -> None:
+    from utils.roles import admin_id_list
+
+    if cq.from_user is None or cq.from_user.id not in admin_id_list():
+        await cq.answer("没有权限", show_alert=True)
+        return
+
+    if cq.data == "time:cancel":
+        await cq.answer("已取消")
+        try:
+            await cq.message.edit_text("已取消，没有改动任何数据。")
+        except Exception:
+            pass
+        return
+
+    try:
+        hours = float((cq.data or "time:fix:-8").rsplit(":", 1)[-1])
+    except ValueError:
+        hours = -8.0
+
+    await cq.answer("正在修正…")
+    from database import shift_all_times
+
+    try:
+        with SessionLocal() as s:
+            stat = shift_all_times(s, hours)
+        word = "减少" if hours < 0 else "增加"
+        await cq.message.edit_text(
+            f"✅ 已修正：{stat['__rows__']:,} 个时间值{word} {abs(hours):g} 小时"
+            f"（{len([k for k in stat if not k.startswith('__')])} 个时间列）。\n\n"
+            "现在发 /时间 再看一次，① ② 应该和你手机一致，"
+            "会员到期时间也会变回正常的北京时间。",
+        )
+        logging.warning("[time] 管理员 %s 执行了 %+gh 时间修正", cq.from_user.id, hours)
+    except Exception as e:
+        await cq.message.edit_text(f"❌ 修正失败：{type(e).__name__}: {e}")
+
+
+async def _time_entry(message: Message) -> None:
+    """`/时间` 看诊断，`/时间 修正` 进修正确认页。"""
+    raw = (message.text or "").split(maxsplit=1)
+    arg = raw[1].strip().lower() if len(raw) > 1 else ""
+    if arg in ("修正", "fix", "-8"):
+        await _time_fix_confirm(message)
+        return
+    await _time_handler(message)
+
+
 async def _diag_handler(message: Message) -> None:
     """管理员自检命令 /diag：一条命令看完所有关键状态。"""
     from utils.roles import admin_id_list
@@ -478,7 +707,17 @@ async def _diag_handler(message: Message) -> None:
     except Exception as e:
         parts.append(f"· 账目：检查失败 {type(e).__name__}")
 
-    parts.append(f"· 服务器时间：{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    try:
+        from database import beijing_str as _bj_str
+
+        _local = datetime.now().astimezone()
+        parts.append(
+            f"· 服务器时间：{_local:%Y-%m-%d %H:%M:%S}"
+            f"（{_local.tzname()}，UTC{_local:%z}）｜北京时间：{_bj_str(utcnow())}"
+        )
+    except Exception:
+        parts.append(f"· 服务器时间：{time.strftime('%Y-%m-%d %H:%M:%S')}")
+
     await message.answer("\n".join(parts), parse_mode=ParseMode.HTML)
 
 
@@ -593,6 +832,11 @@ async def main() -> None:
     from aiogram.filters import Command as _Command
 
     dp.message.register(_diag_handler, _Command("diag", "诊断"))
+    # 时间自检 / 一次性修正
+    from aiogram import F as _F
+
+    dp.message.register(_time_entry, _Command("时间", "time", "tz"))
+    dp.callback_query.register(_time_fix_cb, _F.data.startswith("time:"))
 
     # 启动自检：把 getMe 的耗时打进日志，方便判断是不是网络层在拖
     asyncio.create_task(_net_selftest(bot))

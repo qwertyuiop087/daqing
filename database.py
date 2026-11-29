@@ -26,15 +26,25 @@ def normalize_db_url(url: str) -> str:
     return url
 
 
+BJT = timezone(timedelta(hours=8))     # 北京时间（UTC+8）
+
+
 def utcnow() -> datetime:
     """统一返回无时区 UTC 时间，兼容 SQLite / Postgres。"""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def to_beijing(dt: datetime) -> datetime:
-    """把 UTC 时间转成北京时间（UTC+8）。"""
+    """把库里的时间转成北京时间（UTC+8）。
+
+    库里统一存「无时区 UTC」。但如果某张表的列是 timestamptz，驱动会返回
+    带时区的 datetime —— 那种情况必须按时区真正换算，不能再硬加 8 小时，
+    否则会变成 +16 小时（这是「对不上 8 小时」最经典的原因之一）。
+    """
     if dt is None:
         return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(BJT).replace(tzinfo=None)
     return dt + timedelta(hours=8)
 
 
@@ -642,6 +652,57 @@ def func_coalesce(col):
     from sqlalchemy import func
 
     return func.coalesce(col, 0)
+
+
+def time_verdict(off_hours: float) -> str:
+    """把「最近一条写入时间 − 现在(UTC)」的小时偏差翻译成结论（/时间 用）。
+
+    ok                写入是 UTC，正常
+    stored_beijing    库里存的是北京时间（写入多了 8 小时）
+    stored_utc_minus8 库里比 UTC 少 8 小时（写反了）
+    unknown           看起来不是整 8 小时，需要人工判断
+    """
+    if abs(off_hours) <= 0.1:
+        return "ok"
+    if 7.5 <= off_hours <= 8.5:
+        return "stored_beijing"
+    if -8.5 <= off_hours <= -7.5:
+        return "stored_utc_minus8"
+    return "unknown"
+
+
+def shift_all_times(session, hours: float) -> dict:
+    """一次性修正：把**所有表**里的时间列整体平移 N 小时（默认 -8）。
+
+    只在确认「库里存的是北京时间」之后才用。Postgres 走 `col + interval`，
+    SQLite 走 `datetime(col, '±N hours')`，每种方言都是一条 SQL，不会逐行慢跑。
+    """
+    dialect = ""
+    try:
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+    except Exception:
+        dialect = ""
+
+    delta = timedelta(hours=hours)
+    sign = "+" if hours >= 0 else "-"
+    hours_txt = f"{sign}{abs(hours):g} hours"
+
+    report: dict[str, int] = {}
+    for table in Base.metadata.sorted_tables:
+        for col in table.columns:
+            if not isinstance(col.type, DateTime):
+                continue
+            if dialect == "sqlite":
+                expr = func.datetime(col, hours_txt)
+            else:
+                expr = col + delta  # Postgres 等支持 datetime + interval
+            stmt = table.update().where(col.is_not(None)).values({col.name: expr})
+            res = session.execute(stmt)
+            report[f"{table.name}.{col.name}"] = int(res.rowcount or 0)
+    session.commit()
+    report["__hours__"] = int(hours)
+    report["__rows__"] = sum(v for k, v in report.items() if not k.startswith("__"))
+    return report
 
 
 def remaining_days(user: User) -> int:
