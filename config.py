@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.4"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.5"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-01.5",
+        [
+            "支付扫描改事件驱动：下单即叫醒，没待支付订单时完全不查库（原来 20 秒一次空转）",
+            "兜底超时改为 15 分钟，只防多实例/回调漏推；有单时仍 3 秒扫一次，到账速度不变",
+        ],
+    ),
     (
         "2026-12-01.4",
         [

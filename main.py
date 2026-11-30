@@ -123,7 +123,8 @@ class TgBot(Bot):
 _BOOT_TS = time.time()             # 进程启动时间（/负载 用来看运行时长）
 
 AUTO_CREDIT_INTERVAL = 3           # 有待支付订单时的扫描间隔（要快到账）
-AUTO_CREDIT_IDLE_INTERVAL = 20     # 没有待支付订单时退到这个间隔（省 DB 查询）
+AUTO_CREDIT_IDLE_INTERVAL = 900    # 没有待支付订单时：睡在事件上等叫醒，
+                                   # 这个值只是兜底超时（多实例/回调漏推时才会用到）
 ORDER_TIMEOUT_SECONDS = 24 * 3600  # 链上确认/渠道延迟很常见，5 分钟就判死会让用户付钱拿不到货     # 订单 5 分钟内未支付视为无效
 ORDER_CHECK_EVERY = 5              # 同一订单最多每 5 秒查一次支付状态
 AUTO_CREDIT_MAX_ORDERS = 50        # 每轮最多处理订单数
@@ -264,22 +265,27 @@ async def _sweep_payments(bot) -> int:
 
 
 async def start_auto_credit(bot) -> None:
-    """后台循环：扫待支付订单。
+    """后台循环：扫待支付订单（事件驱动，没有单就完全不查库）。
 
-    忙闲自适应（省数据库查询，也是这条循环最大的开销来源）：
+    · 有新订单落库 → `utils.payment_wake.wake_payment_loop()` 立刻叫醒；
     · 有待支付订单 → 每 AUTO_CREDIT_INTERVAL 秒扫一次（3 秒，付款后马上到账）；
-    · 没有待支付订单 → 退到 AUTO_CREDIT_IDLE_INTERVAL 秒（20 秒）；
-      3 秒一次空扫等于每天近 3 万次查询，纯浪费。
+    · 没有待支付订单 → 睡在 Event 上，**零查询**；只留 AUTO_CREDIT_IDLE_INTERVAL
+      这么长的兜底超时（多实例部署、回调漏推时才用得上）。
     """
+    from utils import payment_wake
+
     while True:
+        # 先清信号再扫：扫的过程中来了新订单，这一轮的 wait 会立刻返回
+        payment_wake.clear()
         try:
             pending = await _sweep_payments(bot)
         except Exception as e:
             logging.warning("⚠️ 自动到账扫描异常：%s", e)
             pending = 0
-        await asyncio.sleep(
-            AUTO_CREDIT_INTERVAL if pending else AUTO_CREDIT_IDLE_INTERVAL
-        )
+        if pending:
+            await asyncio.sleep(AUTO_CREDIT_INTERVAL)
+            continue
+        await payment_wake.wait_for_order(AUTO_CREDIT_IDLE_INTERVAL)
 
 
 # ---------------- 废弃临时目录清理 ----------------

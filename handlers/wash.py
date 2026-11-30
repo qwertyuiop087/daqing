@@ -893,6 +893,11 @@ async def wash_recharge_custom_amount(message: Message, state: FSMContext):
         )
         session.commit()
 
+    # 新订单落库：叫醒支付扫描（没有单时循环是睡着的，不能等轮询）
+    from utils.payment_wake import wake_payment_loop
+
+    wake_payment_loop()
+
     kb = InlineKeyboardBuilder()
     kb.button(text="💳 去支付", url=pay_url)
     kb.button(text="✅ 我已支付，查询状态", callback_data=f"wash:check:{order_id}")
@@ -977,6 +982,11 @@ async def wash_create_order(cq: CallbackQuery):
             )
         )
         session.commit()
+
+    # 新订单落库：叫醒支付扫描（没有单时循环是睡着的，不能等轮询）
+    from utils.payment_wake import wake_payment_loop
+
+    wake_payment_loop()
 
     kb = InlineKeyboardBuilder()
     kb.button(text="💳 去支付", url=pay_url)

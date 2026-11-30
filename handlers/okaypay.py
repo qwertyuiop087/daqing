@@ -90,6 +90,10 @@ async def _create_order(
             )
         )
         session.commit()
+    # 新订单落库：叫醒支付扫描
+    from utils.payment_wake import wake_payment_loop
+
+    wake_payment_loop()
     return order_id, pay_url, str(amount_raw)
 
 

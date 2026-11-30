@@ -129,6 +129,10 @@ async def create_order(cq: CallbackQuery, state: FSMContext):
         )
         session.add(order)
         session.commit()
+    # 新订单落库：叫醒支付扫描，不用等定时轮询
+    from utils.payment_wake import wake_payment_loop
+
+    wake_payment_loop()
 
     await cq.answer()
     kb = InlineKeyboardBuilder()
