@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.3"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.4"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-01.4",
+        [
+            "/库优化 体积明细修正：表用 pg_relation_size（只算表数据），不再把索引重复计入——以前「合计 6.26GB」对不上 /负载 的 4.2GB",
+            "/库优化 增加「表数据 + 索引」小计与 VACUUM 所需空闲空间提示",
+        ],
+    ),
     (
         "2026-12-01.3",
         [

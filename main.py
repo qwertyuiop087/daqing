@@ -861,7 +861,12 @@ async def _load_handler(message: Message) -> None:
 
 
 def _pg_sizes() -> list[tuple[str, int]]:
-    """phone_profiles 相关对象占多少（表 + 各个索引），按大小降序。"""
+    """phone_profiles 相关对象占多少。
+
+    用 `pg_relation_size`（对象自身）：表行取出来是**堆**的大小，
+    索引各算各的 —— 不能对表用 `pg_total_relation_size`，那已经把索引算进去了，
+    再加一遍索引会重复计算（以前「合计 6.26GB」对不上 `/负载` 的 4.2GB 就是这个原因）。
+    """
     from sqlalchemy import text as _text
 
     with SessionLocal() as s:
@@ -869,15 +874,16 @@ def _pg_sizes() -> list[tuple[str, int]]:
             return []
         rows = s.execute(
             _text(
-                "SELECT c.relname, pg_total_relation_size(c.oid) AS bytes "
+                "SELECT c.relname, pg_relation_size(c.oid) AS bytes, c.relkind "
                 "FROM pg_class c "
-                "WHERE c.relname = 'phone_profiles' "
-                "   OR c.relname LIKE 'ix_phone_profiles%' "
-                "   OR c.relname LIKE 'phone_profiles_pkey%' "
+                "WHERE (c.relname = 'phone_profiles' AND c.relkind = 'r') "
+                "   OR (c.relkind = 'i' AND ("
+                "        c.relname LIKE 'ix_phone_profiles%' "
+                "     OR c.relname LIKE 'phone_profiles_pkey%')) "
                 "ORDER BY 2 DESC"
             )
         ).all()
-    return [(str(name), int(size or 0)) for name, size in rows]
+    return [(str(name), int(size or 0)) for name, size, _kind in rows]
 
 
 def _mb(n: int) -> str:
@@ -915,15 +921,24 @@ async def _dbopt_handler(message: Message) -> None:
         return
 
     total = sum(n for _name, n in sizes)
+    heap = sum(n for name, n in sizes if name == "phone_profiles")
+    idx_bytes = total - heap
     lines = ["🗄 <b>号码库体积明细</b>", ""]
     for name, size in sizes:
         mark = ""
-        if name == "ix_phone_profiles_updated_at":
+        if name == "phone_profiles":
+            mark = "  ← 表数据本身"
+        elif name == "phone_profiles_pkey":
+            mark = "  ← 号码主键索引（撞库点查靠它，必须留）"
+        elif name == "ix_phone_profiles_updated_at":
             mark = "  ← 全库没有任何查询用它，可以删"
         elif name == "ix_phone_profiles_kind":
             mark = "  ← 只在「按类型计数」用，已缓存，可以删"
         lines.append(f"· <code>{name}</code>：{_mb(size)}{mark}")
-    lines.append(f"\n合计：<b>{_mb(total)}</b>")
+    lines.append(
+        f"\n小计：表数据 <b>{_mb(heap)}</b> + 索引 <b>{_mb(idx_bytes)}</b>"
+        f" = 合计 <b>{_mb(total)}</b>"
+    )
 
     drop_bytes = sum(n for name, n in sizes if name in ("ix_phone_profiles_updated_at", "ix_phone_profiles_kind"))
     lines += [
@@ -934,6 +949,8 @@ async def _dbopt_handler(message: Message) -> None:
         "期间撞库/预撞库会排队，用户看到的是「转圈」而不是报错）；",
         "3. <code>ANALYZE</code> 刷新统计，让查询计划更准。",
         "",
+        f"⚠️ VACUUM FULL 重写表期间，数据库盘要能放下约 <b>{_mb(heap)}</b> 的空闲空间"
+        "（先删索引正好腾出来一部分）。",
         "数据一行都不会少，只是把库压小。做完再发 /负载 看新体积。",
     ]
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_dbopt_kb())
