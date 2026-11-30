@@ -29,6 +29,7 @@ from database import (
     WashOrder,
     add_user_days,
     add_wash_balance,
+    engine,
     get_usdt_rate_async,
     get_wash_balance,
     init_db,
@@ -859,6 +860,166 @@ async def _load_handler(message: Message) -> None:
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
+def _pg_sizes() -> list[tuple[str, int]]:
+    """phone_profiles 相关对象占多少（表 + 各个索引），按大小降序。"""
+    from sqlalchemy import text as _text
+
+    with SessionLocal() as s:
+        if (s.bind.dialect.name if s.bind is not None else "") != "postgresql":
+            return []
+        rows = s.execute(
+            _text(
+                "SELECT c.relname, pg_total_relation_size(c.oid) AS bytes "
+                "FROM pg_class c "
+                "WHERE c.relname = 'phone_profiles' "
+                "   OR c.relname LIKE 'ix_phone_profiles%' "
+                "   OR c.relname LIKE 'phone_profiles_pkey%' "
+                "ORDER BY 2 DESC"
+            )
+        ).all()
+    return [(str(name), int(size or 0)) for name, size in rows]
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1024 / 1024:.0f} MB" if n < 1024**3 else f"{n / 1024**3:.2f} GB"
+
+
+def _dbopt_kb():
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🧹 确认清理（删冗余索引 + VACUUM）", callback_data="dbopt:run")],
+            [InlineKeyboardButton(text="取消", callback_data="dbopt:cancel")],
+        ]
+    )
+
+
+async def _dbopt_handler(message: Message) -> None:
+    """管理员 /库优化：看清楚号码库到底把 4GB 花在哪，然后一键回收。"""
+    from utils.roles import admin_id_list
+
+    if message.from_user is None or message.from_user.id not in admin_id_list():
+        return
+
+    try:
+        sizes = await asyncio.to_thread(_pg_sizes)
+    except Exception as e:
+        await message.answer(f"⚠️ 查不到表大小：{type(e).__name__}: {e}")
+        return
+    if not sizes:
+        await message.answer(
+            "这个部署不是 Postgres（或表还没建），没有可优化的大表。\n"
+            "SQLite 的话体积主要看 .db / -wal 文件，导入后已经会自动 checkpoint。"
+        )
+        return
+
+    total = sum(n for _name, n in sizes)
+    lines = ["🗄 <b>号码库体积明细</b>", ""]
+    for name, size in sizes:
+        mark = ""
+        if name == "ix_phone_profiles_updated_at":
+            mark = "  ← 全库没有任何查询用它，可以删"
+        elif name == "ix_phone_profiles_kind":
+            mark = "  ← 只在「按类型计数」用，已缓存，可以删"
+        lines.append(f"· <code>{name}</code>：{_mb(size)}{mark}")
+    lines.append(f"\n合计：<b>{_mb(total)}</b>")
+
+    drop_bytes = sum(n for name, n in sizes if name in ("ix_phone_profiles_updated_at", "ix_phone_profiles_kind"))
+    lines += [
+        "",
+        "🧹 清理会做三件事：",
+        f"1. 删两个冗余索引（预计立刻回收 <b>{_mb(drop_bytes)}</b>）；",
+        "2. <code>VACUUM FULL</code> 把删完留下的空洞压掉（会锁表，几千万行可能要几分钟，"
+        "期间撞库/预撞库会排队，用户看到的是「转圈」而不是报错）；",
+        "3. <code>ANALYZE</code> 刷新统计，让查询计划更准。",
+        "",
+        "数据一行都不会少，只是把库压小。做完再发 /负载 看新体积。",
+    ]
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_dbopt_kb())
+
+
+async def _dbopt_cb(cq) -> None:
+    from utils.roles import admin_id_list
+
+    if cq.from_user is None or cq.from_user.id not in admin_id_list():
+        await cq.answer("没有权限", show_alert=True)
+        return
+    if cq.data == "dbopt:cancel":
+        await cq.answer("已取消")
+        try:
+            await cq.message.edit_text("已取消，没有改动数据库。")
+        except Exception:
+            pass
+        return
+
+    await cq.answer("开始清理…", show_alert=False)
+    try:
+        await cq.message.edit_text(
+            "⏳ <b>正在优化号码库…</b>\n\n"
+            "删索引 → VACUUM FULL → ANALYZE。几千万行可能要几分钟，"
+            "期间撞库会暂时排队，别重复点。",
+        )
+    except Exception:
+        pass
+
+    before = await asyncio.to_thread(_pg_sizes)
+    ok_drop = await asyncio.to_thread(_drop_redundant_indexes)
+    ok_vacuum, err = await asyncio.to_thread(_vacuum_phone_profiles)
+    after = await asyncio.to_thread(_pg_sizes)
+
+    before_total = sum(n for _n, n in before)
+    after_total = sum(n for _n, n in after)
+    saved = max(0, before_total - after_total)
+    text = (
+        f"✅ <b>号码库优化完成</b>\n\n"
+        f"清理前：{_mb(before_total)}\n"
+        f"清理后：<b>{_mb(after_total)}</b>\n"
+        f"回收：<b>{_mb(saved)}</b>\n\n"
+        f"删索引：{'成功' if ok_drop else '跳过（可能本来就没有）'}\n"
+        f"VACUUM：{'成功' if ok_vacuum else f'失败：{err}'}\n\n"
+        "再发 /负载 看「数据库」那一行确认。"
+    )
+    try:
+        await cq.message.edit_text(text)
+    except Exception:
+        await cq.message.answer(text)
+
+
+def _drop_redundant_indexes() -> bool:
+    """删掉没人用的两个索引（kind / updated_at）。"""
+    from sqlalchemy import text as _text
+
+    try:
+        with SessionLocal() as s:
+            if (s.bind.dialect.name if s.bind is not None else "") != "postgresql":
+                return False
+            s.execute(_text("DROP INDEX IF EXISTS ix_phone_profiles_updated_at"))
+            s.execute(_text("DROP INDEX IF EXISTS ix_phone_profiles_kind"))
+            s.commit()
+        logging.warning("[dbopt] 已删除 phone_profiles 的冗余索引")
+        return True
+    except Exception as e:
+        logging.warning("[dbopt] 删索引失败：%s", e)
+        return False
+
+
+def _vacuum_phone_profiles() -> tuple[bool, str]:
+    """VACUUM FULL 必须在事务外跑，所以要 AUTOCOMMIT 连接（仅 Postgres）。"""
+    from sqlalchemy import text as _text
+
+    try:
+        if engine.dialect.name != "postgresql":
+            return False, "只有 Postgres 需要这一步"
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(_text("VACUUM (FULL, ANALYZE) phone_profiles"))
+        logging.warning("[dbopt] VACUUM FULL phone_profiles 完成")
+        return True, ""
+    except Exception as e:
+        logging.warning("[dbopt] VACUUM 失败：%s", e)
+        return False, f"{type(e).__name__}: {e}"
+
+
 async def _diag_handler(message: Message) -> None:
     """管理员自检命令 /diag：一条命令看完所有关键状态。"""
     from utils.roles import admin_id_list
@@ -1091,6 +1252,8 @@ async def main() -> None:
     dp.message.register(_time_entry, _Command("时间", "time", "tz"))
     dp.callback_query.register(_time_fix_cb, _F.data.startswith("time:"))
     dp.message.register(_load_handler, _Command("负载", "load", "资源"))
+    dp.message.register(_dbopt_handler, _Command("库优化", "dbopt"))
+    dp.callback_query.register(_dbopt_cb, _F.data.startswith("dbopt:"))
 
     # 启动自检：把 getMe 的耗时打进日志，方便判断是不是网络层在拖
     asyncio.create_task(_net_selftest(bot))

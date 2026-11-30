@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.2"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.3"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-01.3",
+        [
+            "新增 /库优化（管理员）：看清号码库 4GB 花在表还是索引上，一键删冗余索引 + VACUUM FULL 回收",
+            "phone_profiles 的 kind / updated_at 两个索引全库没人用，删掉能立刻省下约 1GB 存储",
+        ],
+    ),
     (
         "2026-12-01.2",
         [
