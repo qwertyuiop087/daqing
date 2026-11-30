@@ -125,7 +125,9 @@ _BOOT_TS = time.time()             # 进程启动时间（/负载 用来看运�
 AUTO_CREDIT_INTERVAL = 3           # 有待支付订单时的扫描间隔（要快到账）
 AUTO_CREDIT_IDLE_INTERVAL = 900    # 没有待支付订单时：睡在事件上等叫醒，
                                    # 这个值只是兜底超时（多实例/回调漏推时才会用到）
-ORDER_TIMEOUT_SECONDS = 24 * 3600  # 链上确认/渠道延迟很常见，5 分钟就判死会让用户付钱拿不到货     # 订单 5 分钟内未支付视为无效
+ORDER_TIMEOUT_SECONDS = 24 * 3600  # 订单有效期：24 小时（可用 /支付期限 改，见 _order_timeout_seconds）
+ORDER_TIMEOUT_MIN_HOURS = 1        # 允许设置的范围
+ORDER_TIMEOUT_MAX_HOURS = 168      # 最多 7 天
 ORDER_CHECK_EVERY = 5              # 同一订单最多每 5 秒查一次支付状态
 AUTO_CREDIT_MAX_ORDERS = 50        # 每轮最多处理订单数
 
@@ -180,10 +182,28 @@ async def _query_paid(order) -> tuple[bool, float, str]:
     return True, amount, data.get("txid", "") or ""
 
 
+def _order_timeout_hours() -> float:
+    """订单有效期（小时）：默认 24，可在管理面板/`/支付期限` 里改（1~168）。"""
+    from database import get_config
+
+    try:
+        with SessionLocal() as session:
+            raw = get_config(session, "pay_timeout_hours", "24") or "24"
+        hours = float(str(raw).strip())
+    except Exception:
+        hours = 24.0
+    return min(max(hours, ORDER_TIMEOUT_MIN_HOURS), ORDER_TIMEOUT_MAX_HOURS)
+
+
+def _order_timeout_seconds() -> int:
+    return int(_order_timeout_hours() * 3600)
+
+
 async def _sweep_payments(bot) -> int:
     """扫一遍待支付订单，返回**本次看到的待支付订单数**（给循环判断忙闲用）。"""
     now = time.time()
-    timeout_cutoff = utcnow() - timedelta(seconds=ORDER_TIMEOUT_SECONDS)
+    timeout_hours = _order_timeout_hours()
+    timeout_cutoff = utcnow() - timedelta(seconds=timeout_hours * 3600)
 
     with SessionLocal() as session:
         orders = list(
@@ -224,7 +244,8 @@ async def _sweep_payments(bot) -> int:
                                 fresh.user_id,
                                 "⚠️ <b>订单已超时</b>\n\n"
                                 f"订单号：<code>{fresh.order_id}</code>\n"
-                                "24 小时内未完成支付，订单已失效，请重新下单。\n（已付款但刚确认的订单会自动补上，无需担心）",
+                                f"{timeout_hours:g} 小时内未完成支付，订单已失效，请重新下单。\n"
+                                "（已付款但刚确认的订单会自动补上，无需担心）",
                                 parse_mode="HTML",
                             )
                         except Exception:
@@ -1043,6 +1064,54 @@ def _vacuum_phone_profiles() -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {e}"
 
 
+async def _pay_term_handler(message: Message) -> None:
+    """管理员 `/支付期限`：看/改订单有效期（小时）。
+
+    用法：`/支付期限` 看当前值；`/支付期限 48` 改成 48 小时（1~168）。
+    """
+    from database import get_config, set_config
+    from utils.roles import admin_id_list
+
+    if message.from_user is None or message.from_user.id not in admin_id_list():
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if arg:
+        try:
+            hours = float(arg)
+        except ValueError:
+            hours = -1
+        if not (ORDER_TIMEOUT_MIN_HOURS <= hours <= ORDER_TIMEOUT_MAX_HOURS):
+            await message.answer(
+                f"⚠️ 只能填 {ORDER_TIMEOUT_MIN_HOURS}~{ORDER_TIMEOUT_MAX_HOURS} 小时，"
+                f"比如 <code>/支付期限 48</code>。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        with SessionLocal() as session:
+            set_config(session, "pay_timeout_hours", f"{hours:g}")
+        await message.answer(
+            f"✅ 订单有效期已改为 <b>{hours:g} 小时</b>。\n"
+            "新规则只影响「过期判定」，已经在跑的订单马上按新值计算。",
+            parse_mode=ParseMode.HTML,
+        )
+        logging.warning("[pay] 管理员 %s 把订单有效期改为 %gh", message.from_user.id, hours)
+        return
+
+    hours = _order_timeout_hours()
+    await message.answer(
+        "💳 <b>支付订单有效期</b>\n\n"
+        f"当前：<b>{hours:g} 小时</b>（范围 {ORDER_TIMEOUT_MIN_HOURS}~{ORDER_TIMEOUT_MAX_HOURS}）\n\n"
+        "· 超时判定与给用户发的「订单已超时」提示都按这个值；\n"
+        "· 超时后订单状态变 timeout，扫描器不再查它；\n"
+        "· 但平台回调、以及用户点「✅ 我已支付」仍然能把钱补到账（只拦已支付）。\n\n"
+        "要改就发 <code>/支付期限 48</code> 这样。",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def _diag_handler(message: Message) -> None:
     """管理员自检命令 /diag：一条命令看完所有关键状态。"""
     from utils.roles import admin_id_list
@@ -1276,6 +1345,7 @@ async def main() -> None:
     dp.callback_query.register(_time_fix_cb, _F.data.startswith("time:"))
     dp.message.register(_load_handler, _Command("负载", "load", "资源"))
     dp.message.register(_dbopt_handler, _Command("库优化", "dbopt"))
+    dp.message.register(_pay_term_handler, _Command("支付期限", "payterm"))
     dp.callback_query.register(_dbopt_cb, _F.data.startswith("dbopt:"))
 
     # 启动自检：把 getMe 的耗时打进日志，方便判断是不是网络层在拖
