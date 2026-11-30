@@ -595,6 +595,8 @@ class TestImPrewashEdgeCases(unittest.TestCase):
             for row in list(session.query(PhoneProfile)):
                 session.delete(row)
             session.commit()
+        # 直接删库绕过了 clear_phone_profiles 的失效钩子，手动清一下计数缓存
+        impre.invalidate_library_cache()
         with SessionLocal() as session:
             self.assertEqual(impre.library_size(session), 0)
 

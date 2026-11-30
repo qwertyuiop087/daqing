@@ -286,9 +286,12 @@ def bulk_add_phone_profiles(session, pairs, chunk: int = 5000) -> int:
         part = items[i : i + chunk]
         # 关键：把整批塞进 values()，生成「单条多行 INSERT」。
         # 直接 execute(stmt, part) 会走 executemany，一行一次往返，慢几十倍。
-        session.execute(stmt.values(part))
+        res = session.execute(stmt.values(part))
         session.commit()
-        written += len(part)
+        # rowcount 才是真正插进去的行数：ON CONFLICT DO NOTHING 命中的重复行不算。
+        # 拿不到就用本批长度兜底（有的驱动返回 -1）。
+        rows = getattr(res, "rowcount", -1)
+        written += rows if isinstance(rows, int) and rows >= 0 else len(part)
     if written:
         _invalidate_library_cache()
     return written

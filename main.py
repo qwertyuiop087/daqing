@@ -283,8 +283,9 @@ async def start_auto_credit(bot) -> None:
 
 # ---------------- 废弃临时目录清理 ----------------
 
-TEMP_CLEANUP_INTERVAL = 3600      # 每小时一次
-TEMP_KEEP_SECONDS = 6 * 3600      # 只保留 6 小时（原来是 24 小时，20MB 文件堆一天容易把磁盘写满）
+TEMP_CLEANUP_INTERVAL = 1800      # 每 30 分钟一次（磁盘更紧，扫得勤一点）
+TEMP_KEEP_SECONDS = 2 * 3600      # 只留 2 小时：上传件、结果文件都用完就没价值了，
+                                  # 留着纯粹占卷（Railway 卷按 GB 计费，7GB 就是这么来的）
 
 
 def _cleanup_stale_config_keys() -> None:
@@ -740,6 +741,32 @@ def _table_rows_hint() -> str:
         return f"查不到（{type(e).__name__}）"
 
 
+def _disk_lines() -> list[str]:
+    """卷占用明细：总容量、程序目录、临时目录各占多少。"""
+    import shutil
+    import tempfile
+
+    out: list[str] = []
+    app_root = os.path.dirname(os.path.abspath(__file__))
+    try:
+        total, used, free = shutil.disk_usage(app_root)
+        out.append(
+            f"· 卷：已用 {used / 1024**3:.1f} GB / 共 {total / 1024**3:.1f} GB"
+            f"（剩 {free / 1024**3:.1f} GB）"
+        )
+    except Exception:
+        pass
+    files, mb = _dir_mb(app_root)
+    out.append(f"· 程序目录：{files} 个文件 / {mb:.0f} MB")
+    try:
+        tmp_root = tempfile.gettempdir()
+        f2, mb2 = _dir_mb(tmp_root)
+        out.append(f"· 临时目录合计：{f2} 个文件 / {mb2:.0f} MB")
+    except Exception:
+        pass
+    return out
+
+
 async def _load_handler(message: Message) -> None:
     """管理员 /负载：看这台机器现在到底在吃什么资源，顺带给出建议。"""
     from utils.roles import admin_id_list
@@ -806,6 +833,7 @@ async def _load_handler(message: Message) -> None:
         "",
         f"· 用户临时目录：{work_files} 个文件 / <b>{work_mb:.0f} MB</b>",
         f"· 预撞库状态：{state_files} 个文件 / {state_mb:.1f} MB",
+        *_disk_lines(),
     ]
 
     tips: list[str] = []

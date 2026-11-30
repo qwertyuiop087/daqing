@@ -1,5 +1,6 @@
 """洗数据：单独计费，按行数收费，转发到洗数据群处理。"""
 import asyncio
+import codecs
 import html
 import json
 import math
@@ -1630,6 +1631,87 @@ def _import_lock() -> asyncio.Lock:
     return _IMPORT_LOCK
 
 
+def _guess_encoding(path: str) -> str:
+    """按文件头部 64KB 猜编码（沿用 decode_bytes 的同一套优先级）。"""
+    head = b""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+    except Exception:
+        return "utf-8"
+    if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+        return "utf-16"
+    for enc in ("utf-8", "gbk", "gb18030"):
+        try:
+            head.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "latin-1"
+
+
+def _iter_lines_stream(path: str, chunk: int = 1 << 20):
+    """按 1MB 块增量解码，逐行产出。
+
+    导入库动辄几十上百 MB，`read_file()` 读成整串再 `splitlines()` 会在内存里
+    留两份（原文 + 行列表），几十万行就能把容器顶到 GB 级 —— 这是内存峰值最高的地方。
+    """
+    enc = _guess_encoding(path)
+    decoder = codecs.getincrementaldecoder(enc)(errors="replace")
+    buf = ""
+    with open(path, "rb") as f:
+        while True:
+            raw = f.read(chunk)
+            if not raw:
+                break
+            buf += decoder.decode(raw)
+            if "\n" in buf:
+                parts = buf.split("\n")
+                buf = parts.pop()          # 最后一段可能被截断，留到下一块
+                for line in parts:
+                    yield line.lstrip("\ufeff")
+        buf += decoder.decode(b"", final=True)
+        if buf:
+            yield buf.lstrip("\ufeff")
+
+
+def _import_stream_into_db(path: str, progress=None) -> dict:
+    """流式导入：一边读一边写，内存只占一个批次（2 万行）。
+
+    返回 {"rows", "bad", "added", "updated"}。progress(已写, 已解析) 可选回调。
+    """
+    from database import normalize_profile_phone
+
+    batch: list[tuple[str, str]] = []
+    rows = 0
+    bad = 0
+    written = 0
+    LIMIT = 5_000_000           # 与原来的上限一致，防止一个巨型文件把库灌爆
+    BATCH = 20000
+
+    for line in _iter_lines_stream(path):
+        line = line.strip()
+        if not line:
+            continue
+        phone = normalize_profile_phone(line)
+        if not phone:
+            bad += 1
+            continue
+        batch.append((phone, "苹果"))
+        rows += 1
+        if len(batch) >= BATCH:
+            written += _write_phone_library(batch)
+            batch.clear()
+            if progress:
+                progress(written, rows)
+        if rows >= LIMIT:
+            break
+    if batch:
+        written += _write_phone_library(batch)
+        batch.clear()
+    return {"rows": rows, "bad": bad, "added": written, "updated": 0}
+
+
 def _parse_phone_library(text: str) -> tuple[list, int]:
     """从文本里解析号码（全部按苹果），返回 (pairs, 无法识别行数)。"""
     from database import normalize_profile_phone
@@ -1664,7 +1746,26 @@ def _write_phone_library(pairs: list) -> int:
         # 库变了：预撞库的「苹果数」缓存立刻失效，别让下一次提交用到旧值
         im_prewash.invalidate_library_cache()
         _invalidate_profile_total()
+        _shrink_sqlite()
     return written
+
+
+def _shrink_sqlite() -> None:
+    """SQLite 跑大批量导入会把 WAL 撑到几个 GB —— 导完就 checkpoint 收回去。
+
+    Postgres 上什么都不做（WAL 由数据库自己管）。
+    """
+    try:
+        from sqlalchemy import text as _text
+
+        with SessionLocal() as session:
+            if (session.bind.dialect.name if session.bind is not None else "") != "sqlite":
+                return
+            session.execute(_text("PRAGMA wal_checkpoint(TRUNCATE)"))
+            session.commit()
+            print("[imdb] SQLite WAL 已回收", flush=True)
+    except Exception as e:
+        print(f"[imdb] WAL 回收失败（不影响数据）：{e}", flush=True)
 
 
 def _import_text_into_db(text: str) -> dict:
@@ -1746,14 +1847,20 @@ async def _import_from_url(message: Message, url: str) -> None:
         return
 
     await tip.edit_text(
-        f"⏳ 下载完成（{size / 1024 / 1024:.1f}MB），正在导入，请稍等…"
+        f"⏳ 下载完成（{size / 1024 / 1024:.1f}MB），正在流式解析并写库，请稍等…"
     )
     try:
-        text = decode_bytes(read_file(path))
-        stat = await asyncio.to_thread(_import_text_into_db, text)
+        # 大文件不能整份读进内存（几百 MB 的字符串 + 行列表能顶到 GB 级）
+        stat = await asyncio.to_thread(_import_stream_into_db, path)
     except Exception as e:
         await tip.edit_text(f"⚠️ 导入失败：{str(e)[:150]}")
         return
+    finally:
+        # 这份下载文件几百 MB，导完就没用了，立刻删掉别占卷
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
     await tip.edit_text(_import_report(stat), parse_mode="HTML")
 
@@ -2157,41 +2264,26 @@ async def _do_import_file(message, bot, tip, doc, path, size_mb) -> None:
         print(f"[imdb] 下载开始 {name} {size_mb:.1f}MB", flush=True)
         file = await bot.get_file(doc.file_id)
         await bot.download_file(file.file_path, destination=path, timeout=600)
-        text = decode_bytes(read_file(path))
         print(f"[imdb] 下载完成 {name}", flush=True)
     except Exception as e:
         print(f"[imdb] 下载失败 {name}: {e}", flush=True)
         await _say(f"⚠️ 下载失败：{str(e)[:150]}")
         return
 
-    await _say(
-        f"⏳ 下载完成（{size_mb:.1f}MB），正在解析号码…"
-    )
+    await _say(f"⏳ 下载完成（{size_mb:.1f}MB），正在流式解析并写库（内存只占一个批次）…")
     try:
-        pairs, bad = await asyncio.to_thread(_parse_phone_library, text)
+        stat = await asyncio.to_thread(_import_stream_into_db, path)
     except Exception as e:
-        print(f"[imdb] 解析失败: {e}", flush=True)
+        print(f"[imdb] 解析/写库失败: {e}", flush=True)
         await _say(f"⚠️ 解析失败：{str(e)[:150]}")
         return
 
-    if not pairs:
+    if not stat["rows"]:
         await _say("⚠️ 这个文件里没有识别到手机号。")
         return
 
     await _say(
-        f"⏳ 解析到 {len(pairs):,} 个号码，正在写入数据库（可能需要 1~5 分钟）…"
-    )
-    try:
-        written = await asyncio.to_thread(_write_phone_library, pairs)
-    except Exception as e:
-        print(f"[imdb] 写库失败: {e}", flush=True)
-        await _say(f"⚠️ 写库失败：{str(e)[:150]}")
-        return
-
-    await _say(
-        _import_report(
-            {"rows": len(pairs), "bad": bad, "added": written, "updated": 0}
-        )
+        _import_report(stat)
         + "\n\n（可以继续发文件；全部发完发 <code>/完成导入</code>）"
     )
 

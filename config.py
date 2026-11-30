@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.2"))
 
 
 settings = Settings()
@@ -130,6 +130,16 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-01.2",
+        [
+            "内存：导入号码库改成流式读取（1MB 分块 + 2 万行一批写库），不再把整份文件和全部号码塞进内存",
+            "磁盘：临时目录保留 6 小时 → 2 小时、清理间隔 1 小时 → 30 分钟；URL 导入的大文件导完立刻删",
+            "SQLite 用户：大批量导入后自动 wal_checkpoint(TRUNCATE)，把几个 GB 的 WAL 收回去",
+            "导入统计修正：「已写入」改成真实插入行数（以前把重复行也算进去了）",
+            "/负载 增加卷占用明细：总容量、程序目录、临时目录合计",
+        ],
+    ),
     (
         "2026-12-01.1",
         [
