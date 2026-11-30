@@ -119,7 +119,10 @@ class TgBot(Bot):
 
 # ---------------- 支付自动到账（内联在本文件，避免依赖单独模块） ----------------
 
-AUTO_CREDIT_INTERVAL = 3           # 扫描间隔（秒）：1 秒一次等于每天 8.6 万次查询，没必要
+_BOOT_TS = time.time()             # 进程启动时间（/负载 用来看运行时长）
+
+AUTO_CREDIT_INTERVAL = 3           # 有待支付订单时的扫描间隔（要快到账）
+AUTO_CREDIT_IDLE_INTERVAL = 20     # 没有待支付订单时退到这个间隔（省 DB 查询）
 ORDER_TIMEOUT_SECONDS = 24 * 3600  # 链上确认/渠道延迟很常见，5 分钟就判死会让用户付钱拿不到货     # 订单 5 分钟内未支付视为无效
 ORDER_CHECK_EVERY = 5              # 同一订单最多每 5 秒查一次支付状态
 AUTO_CREDIT_MAX_ORDERS = 50        # 每轮最多处理订单数
@@ -175,7 +178,8 @@ async def _query_paid(order) -> tuple[bool, float, str]:
     return True, amount, data.get("txid", "") or ""
 
 
-async def _sweep_payments(bot) -> None:
+async def _sweep_payments(bot) -> int:
+    """扫一遍待支付订单，返回**本次看到的待支付订单数**（给循环判断忙闲用）。"""
     now = time.time()
     timeout_cutoff = utcnow() - timedelta(seconds=ORDER_TIMEOUT_SECONDS)
 
@@ -188,6 +192,7 @@ async def _sweep_payments(bot) -> None:
                 .limit(AUTO_CREDIT_MAX_ORDERS)
             )
         )
+    pending_seen = len(orders)
     for order in orders:
         expired = order.created_at is not None and order.created_at < timeout_cutoff
 
@@ -254,16 +259,26 @@ async def _sweep_payments(bot) -> None:
     if len(_last_checked) > 500:
         for k in [k for k, v in _last_checked.items() if now - v > 600]:
             _last_checked.pop(k, None)
+    return pending_seen
 
 
 async def start_auto_credit(bot) -> None:
-    """后台循环：每隔 AUTO_CREDIT_INTERVAL 秒扫一次待支付订单。"""
+    """后台循环：扫待支付订单。
+
+    忙闲自适应（省数据库查询，也是这条循环最大的开销来源）：
+    · 有待支付订单 → 每 AUTO_CREDIT_INTERVAL 秒扫一次（3 秒，付款后马上到账）；
+    · 没有待支付订单 → 退到 AUTO_CREDIT_IDLE_INTERVAL 秒（20 秒）；
+      3 秒一次空扫等于每天近 3 万次查询，纯浪费。
+    """
     while True:
-        await asyncio.sleep(AUTO_CREDIT_INTERVAL)
         try:
-            await _sweep_payments(bot)
+            pending = await _sweep_payments(bot)
         except Exception as e:
             logging.warning("⚠️ 自动到账扫描异常：%s", e)
+            pending = 0
+        await asyncio.sleep(
+            AUTO_CREDIT_INTERVAL if pending else AUTO_CREDIT_IDLE_INTERVAL
+        )
 
 
 # ---------------- 废弃临时目录清理 ----------------
@@ -606,6 +621,216 @@ async def _time_entry(message: Message) -> None:
     await _time_handler(message)
 
 
+def _rss_mb() -> float:
+    """当前进程常驻内存（MB）。优先 psutil，没装就读 /proc，最后用 resource。"""
+    try:
+        import psutil  # type: ignore
+
+        return psutil.Process().memory_info().rss / 1024 / 1024
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except Exception:
+        pass
+    try:
+        import resource  # type: ignore
+
+        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux 是 KB，macOS 是字节
+        return usage / 1024 if usage < 10**9 else usage / 1024 / 1024
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _PMC()
+            counters.cb = ctypes.sizeof(counters)
+            # 必须声明 argtypes/restype：GetCurrentProcess() 返回的是 64 位伪句柄，
+            # 不声明的话 ctypes 会按 int 传，拿到的是无效句柄（错误码 6）。
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            fn = getattr(k32, "K32GetProcessMemoryInfo", None)
+            if fn is None:
+                fn = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+            fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+            fn.restype = wintypes.BOOL
+            if fn(k32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return counters.WorkingSetSize / 1024 / 1024
+        except Exception:
+            pass
+    return 0.0
+
+
+def _dir_mb(path: str) -> tuple[int, float]:
+    """目录里的文件数 + 总大小（MB）。"""
+    total = 0
+    count = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                    count += 1
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return count, total / 1024 / 1024
+
+
+def _db_size_mb() -> str:
+    """数据库占用：PG 走 pg_database_size，SQLite 看文件大小。"""
+    from sqlalchemy import text as _text
+
+    try:
+        with SessionLocal() as s:
+            dialect = s.bind.dialect.name if s.bind is not None else ""
+            if dialect == "postgresql":
+                size = s.scalar(_text("SELECT pg_database_size(current_database())"))
+                return f"{int(size or 0) / 1024 / 1024:.0f} MB（Postgres）"
+            if dialect == "sqlite":
+                path = str(getattr(s.bind.url, "database", "") or "")
+                if path and os.path.exists(path):
+                    return f"{os.path.getsize(path) / 1024 / 1024:.0f} MB（SQLite 文件）"
+            return dialect or "?"
+    except Exception as e:
+        return f"查不到（{type(e).__name__}）"
+
+
+def _table_rows_hint() -> str:
+    """表行数：PG 用 reltuples 估算（不扫表），其它直接跳过。"""
+    from sqlalchemy import text as _text
+
+    try:
+        with SessionLocal() as s:
+            if (s.bind.dialect.name if s.bind is not None else "") != "postgresql":
+                return "（非 Postgres，跳过估算）"
+            rows = s.execute(
+                _text(
+                    "SELECT relname, GREATEST(reltuples, 0)::bigint FROM pg_class "
+                    "WHERE relkind='r' AND relname IN "
+                    "('users','phone_profiles','wash_orders','card_keys','payment_orders') "
+                    "ORDER BY 2 DESC"
+                )
+            ).all()
+            if not rows:
+                return "（没查到表）"
+            return " · ".join(f"{name}≈{int(n):,}" for name, n in rows)
+    except Exception as e:
+        return f"查不到（{type(e).__name__}）"
+
+
+async def _load_handler(message: Message) -> None:
+    """管理员 /负载：看这台机器现在到底在吃什么资源，顺带给出建议。"""
+    from utils.roles import admin_id_list
+
+    if message.from_user is None or message.from_user.id not in admin_id_list():
+        return
+
+    started = _BOOT_TS
+    up = max(0, int(time.time() - started)) if started else 0
+    up_txt = f"{up // 3600} 小时 {up % 3600 // 60} 分钟"
+    rss = _rss_mb()
+
+    cpu = 0.0
+    try:
+        import resource  # type: ignore
+
+        cpu = resource.getrusage(resource.RUSAGE_SELF).ru_utime + resource.getrusage(
+            resource.RUSAGE_SELF
+        ).ru_stime
+    except Exception:
+        pass
+
+    import threading
+
+    tasks = 0
+    try:
+        tasks = len([t for t in asyncio.all_tasks() if not t.done()])
+    except Exception:
+        pass
+
+    tmp_root = __import__("tempfile").gettempdir()
+    work_files = 0
+    work_mb = 0.0
+    try:
+        for name in os.listdir(tmp_root):
+            if name.startswith("bot_"):
+                c, m = _dir_mb(os.path.join(tmp_root, name))
+                work_files += c
+                work_mb += m
+    except Exception:
+        pass
+    state_files, state_mb = _dir_mb(os.path.join(tmp_root, "dq_im_prewash"))
+
+    pool = "?"
+    try:
+        with SessionLocal() as s:
+            engine = s.get_bind()
+            p = engine.pool
+            pool = f"{p.__class__.__name__} 在用 {p.checkedout()} / 空闲 {p.checkedin()}"
+    except Exception:
+        pass
+
+    lines = [
+        "🖥 <b>负载自检</b>",
+        "",
+        f"· 运行时长：{up_txt}",
+        f"· 内存 RSS：<b>{rss:.0f} MB</b>",
+        f"· 累计 CPU：<b>{cpu:.0f} 秒</b>（线程 {threading.active_count()} 个）",
+        f"· 事件循环任务：{tasks} 个",
+        "",
+        f"· 数据库：{_db_size_mb()}",
+        f"· 连接池：{pool}",
+        f"· 表行数：{_table_rows_hint()}",
+        "",
+        f"· 用户临时目录：{work_files} 个文件 / <b>{work_mb:.0f} MB</b>",
+        f"· 预撞库状态：{state_files} 个文件 / {state_mb:.1f} MB",
+    ]
+
+    tips: list[str] = []
+    if rss > 700:
+        tips.append("RSS 偏高：多半是同时处理大文件，考虑限制并发或把上传上限压到 10MB。")
+    if work_mb > 500:
+        tips.append("临时目录很占盘：把 TEMP_KEEP_SECONDS 调小，或让用户别一次传几十个文件。")
+    if state_mb > 100:
+        tips.append("预撞库状态文件多：STATE_TTL 到期会自动删，重启也会清，属正常。")
+    if tasks > 120:
+        tips.append("协程任务偏多：检查有没有卡住的上传/回传任务在等超时。")
+    if not tips:
+        tips.append("各项都在正常范围，没有明显浪费。")
+
+    lines += ["", "💡 <b>建议</b>", *[f"· {t}" for t in tips]]
+    lines += [
+        "",
+        "省钱三步（按收益排序）：",
+        "1. 库大的话「加区号 / 撞库 / 预撞库」的计数已经缓存 10 分钟，别反复点开面板刷新；",
+        "2. 支付扫描已经改成忙闲自适应：没待支付订单时 20 秒才扫一次；",
+        "3. 内存是最贵的：Railway 上把实例内存从「实际峰值 + 30%」给，别按高峰的 2 倍买。",
+    ]
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 async def _diag_handler(message: Message) -> None:
     """管理员自检命令 /diag：一条命令看完所有关键状态。"""
     from utils.roles import admin_id_list
@@ -837,6 +1062,7 @@ async def main() -> None:
 
     dp.message.register(_time_entry, _Command("时间", "time", "tz"))
     dp.callback_query.register(_time_fix_cb, _F.data.startswith("time:"))
+    dp.message.register(_load_handler, _Command("负载", "load", "资源"))
 
     # 启动自检：把 getMe 的耗时打进日志，方便判断是不是网络层在拖
     asyncio.create_task(_net_selftest(bot))

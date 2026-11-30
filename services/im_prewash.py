@@ -32,6 +32,10 @@ import time
 # 状态目录：放在系统临时目录，和用户的 tmp_workdir 分开，
 # 这样上传目录被 cleanup_state 删掉之后合并状态还在。
 STATE_DIR = os.path.join(tempfile.gettempdir(), "dq_im_prewash")
+
+# library_size() 的缓存：几千万行的 count(*) 不能每次提交都跑
+_LIB_CACHE: dict[str, float] = {"ts": 0.0, "n": 0}
+LIB_CACHE_TTL = 600.0   # 秒；导入/清空库时会主动失效
 # 状态保留时长：群洗结果一般几分钟内回来，留 7 天足够排查
 STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 
@@ -60,19 +64,28 @@ def enabled(session) -> bool:
     return raw not in ("0", "false", "off", "no", "关", "关闭")
 
 
-def library_size(session) -> int:
+def library_size(session, ttl: float | None = None) -> int:
     """本地库里有多少个「苹果」号（撞库前的兜底检查用）。
 
     库里一个苹果号都没有时，整批都会被判成安卓 —— 那样用户的苹果数据
     会被当成「全是安卓」免费放走，根本送不进洗数据群。
     所以苹果名单为空时调用方要跳过预撞库，走原来整批送群的流程。
+
+    性能：这是个 `count(*) where kind='苹果'`，在几千万行的库上是重查询，
+    而它只在「提交洗数据」时用来判空 —— 所以结果缓存 LIB_CACHE_TTL 秒，
+    导入/清空库的时候调用 invalidate_library_cache() 立刻失效。
     """
     from sqlalchemy import func, select
 
     from database import PhoneProfile
 
+    now = time.time()
+    ttl = LIB_CACHE_TTL if ttl is None else ttl
+    if ttl > 0 and _LIB_CACHE["ts"] and now - _LIB_CACHE["ts"] < ttl:
+        return _LIB_CACHE["n"]
+
     try:
-        return int(
+        n = int(
             session.scalar(
                 select(func.count())
                 .select_from(PhoneProfile)
@@ -81,7 +94,19 @@ def library_size(session) -> int:
             or 0
         )
     except Exception:
-        return 0
+        # 查不出来就用上次的值（总比把整批当安卓强）
+        return _LIB_CACHE["n"]
+
+    if ttl > 0:
+        _LIB_CACHE["ts"] = now
+        _LIB_CACHE["n"] = n
+    return n
+
+
+def invalidate_library_cache() -> None:
+    """导入 / 清空号码库之后调用：下次 library_size 重新查库。"""
+    _LIB_CACHE["ts"] = 0.0
+    _LIB_CACHE["n"] = 0
 
 
 # ---------------- 号码读写 ----------------

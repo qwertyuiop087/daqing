@@ -466,6 +466,12 @@ async def _remember_washed_apples(bot, doc, code: str, phones: list | None = Non
             f"新增 {stat['new']:,} / 改正 {stat['updated']:,} / "
             f"已在库里跳过 {stat['skipped']:,}"
         )
+        if stat["new"] or stat["updated"]:
+            # 库变了：预撞库缓存失效，不然下次提交还在用旧的数量
+            from services import im_prewash
+
+            im_prewash.invalidate_library_cache()
+            _invalidate_profile_total()
     except Exception as e:
         print(f"[im-lib] 苹果入库失败（不影响交付）：{e}")
 
@@ -1647,12 +1653,17 @@ def _parse_phone_library(text: str) -> tuple[list, int]:
 def _write_phone_library(pairs: list) -> int:
     """批量写库，返回提交行数。"""
     from database import bulk_add_phone_profiles
+    from services import im_prewash
 
     written = 0
     for i in range(0, len(pairs), 20000):
         with SessionLocal() as session:
             written += bulk_add_phone_profiles(session, pairs[i : i + 20000])
         print(f"[imdb] 已写入 {written:,} / {len(pairs):,}", flush=True)
+    if written:
+        # 库变了：预撞库的「苹果数」缓存立刻失效，别让下一次提交用到旧值
+        im_prewash.invalidate_library_cache()
+        _invalidate_profile_total()
     return written
 
 
@@ -1663,18 +1674,36 @@ def _import_text_into_db(text: str) -> dict:
     return {"rows": len(pairs), "bad": bad, "added": written, "updated": 0}
 
 
+_PROFILE_TOTAL_CACHE = {"ts": 0.0, "n": 0}
+_PROFILE_TOTAL_TTL = 600.0
+
+
+def _invalidate_profile_total() -> None:
+    _PROFILE_TOTAL_CACHE["ts"] = 0.0
+    _PROFILE_TOTAL_CACHE["n"] = 0
+
+
 def _profile_total() -> int:
+    """库内号码总数。几千万行的 count(*) 同样要缓存，导入/清空后主动失效。"""
+    import time as _time
+
     from sqlalchemy import func
 
     from database import PhoneProfile
 
+    now = _time.time()
+    if _PROFILE_TOTAL_CACHE["ts"] and now - _PROFILE_TOTAL_CACHE["ts"] < _PROFILE_TOTAL_TTL:
+        return int(_PROFILE_TOTAL_CACHE["n"])
     try:
         with SessionLocal() as session:
-            return int(
+            n = int(
                 session.scalar(select(func.count()).select_from(PhoneProfile)) or 0
             )
     except Exception:
-        return 0
+        return int(_PROFILE_TOTAL_CACHE["n"])
+    _PROFILE_TOTAL_CACHE["ts"] = now
+    _PROFILE_TOTAL_CACHE["n"] = n
+    return n
 
 
 def _import_report(stat: dict) -> str:
@@ -2056,6 +2085,12 @@ async def imdb_clear_confirm(cq: CallbackQuery):
         return
     finally:
         _IMDB_CLEAR_RUNNING = False
+
+    # 库清空了：两个 count 缓存一起失效
+    from services import im_prewash
+
+    im_prewash.invalidate_library_cache()
+    _invalidate_profile_total()
 
     print(f"[imdb] 管理员 {cq.from_user.id} 清空号码库，删除 {removed:,} 条")
     await _safe_cq_edit(

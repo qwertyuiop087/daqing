@@ -289,6 +289,8 @@ def bulk_add_phone_profiles(session, pairs, chunk: int = 5000) -> int:
         session.execute(stmt.values(part))
         session.commit()
         written += len(part)
+    if written:
+        _invalidate_library_cache()
     return written
 
 
@@ -395,6 +397,8 @@ def bulk_upsert_phone_profiles(session, pairs, chunk: int = 5000) -> dict:
                 session.commit()
                 result["updated"] += len(part)
 
+    if result["new"] or result["updated"]:
+        _invalidate_library_cache()
     return result
 
 
@@ -409,6 +413,20 @@ def lookup_phone_profiles(session, phones) -> dict[str, str]:
         ):
             result[row.phone] = row.kind
     return result
+
+
+def _invalidate_library_cache() -> None:
+    """号码库变了：让预撞库的「苹果数量」缓存失效。
+
+    services.im_prewash 只在函数里 import database，这里反向 import 也只是函数内，
+    不会造成循环导入。
+    """
+    try:
+        from services import im_prewash
+
+        im_prewash.invalidate_library_cache()
+    except Exception:
+        pass
 
 
 def count_phone_profiles(session) -> dict:
@@ -456,6 +474,7 @@ def clear_phone_profiles(session, kind: str = "") -> int:
 
         session.execute(sa_text("TRUNCATE TABLE phone_profiles"))
         session.commit()
+        _invalidate_library_cache()
         return removed
 
     batch = 20000
@@ -468,6 +487,7 @@ def clear_phone_profiles(session, kind: str = "") -> int:
             break
         session.execute(sa_delete(PhoneProfile).where(PhoneProfile.phone.in_(keys)))
         session.commit()
+    _invalidate_library_cache()
     return removed
 
 
