@@ -125,9 +125,10 @@ _BOOT_TS = time.time()             # 进程启动时间（/负载 用来看运�
 AUTO_CREDIT_INTERVAL = 3           # 有待支付订单时的扫描间隔（要快到账）
 AUTO_CREDIT_IDLE_INTERVAL = 900    # 没有待支付订单时：睡在事件上等叫醒，
                                    # 这个值只是兜底超时（多实例/回调漏推时才会用到）
-ORDER_TIMEOUT_SECONDS = 24 * 3600  # 订单有效期：24 小时（可用 /支付期限 改，见 _order_timeout_seconds）
-ORDER_TIMEOUT_MIN_HOURS = 1        # 允许设置的范围
-ORDER_TIMEOUT_MAX_HOURS = 168      # 最多 7 天
+ORDER_TIMEOUT_DEFAULT_MINUTES = 5   # 订单默认有效期（5 分钟），可用 /支付期限 改
+ORDER_TIMEOUT_MIN_MINUTES = 1       # 最短 1 分钟
+ORDER_TIMEOUT_MAX_MINUTES = 168 * 60  # 最长 7 天
+ORDER_TIMEOUT_SECONDS = ORDER_TIMEOUT_DEFAULT_MINUTES * 60  # 兼容旧引用
 ORDER_CHECK_EVERY = 5              # 同一订单最多每 5 秒查一次支付状态
 AUTO_CREDIT_MAX_ORDERS = 50        # 每轮最多处理订单数
 
@@ -182,28 +183,86 @@ async def _query_paid(order) -> tuple[bool, float, str]:
     return True, amount, data.get("txid", "") or ""
 
 
-def _order_timeout_hours() -> float:
-    """订单有效期（小时）：默认 24，可在管理面板/`/支付期限` 里改（1~168）。"""
+def _fmt_duration(minutes: float) -> str:
+    """把分钟数写成人话：5 分钟 / 1 小时 / 1 小时 30 分钟。"""
+    minutes = float(minutes)
+    if minutes < 60:
+        return f"{minutes:g} 分钟"
+    hours = minutes / 60
+    if abs(hours - round(hours)) < 1e-9:
+        return f"{int(round(hours))} 小时"
+    h = int(hours)
+    m = int(round(minutes - h * 60))
+    return f"{h} 小时 {m} 分钟" if m else f"{h} 小时"
+
+
+def _order_timeout_minutes() -> float:
+    """订单有效期（分钟）：默认 5，可在 `/支付期限` 里改。
+
+    存 `pay_timeout_minutes`；老部署如果只有 `pay_timeout_hours`，自动换算过来。
+    """
     from database import get_config
 
+    raw = None
     try:
         with SessionLocal() as session:
-            raw = get_config(session, "pay_timeout_hours", "24") or "24"
-        hours = float(str(raw).strip())
+            raw = get_config(session, "pay_timeout_minutes", "")
+            if not raw:
+                legacy = get_config(session, "pay_timeout_hours", "")
+                if legacy:
+                    raw = str(float(legacy) * 60)
     except Exception:
-        hours = 24.0
-    return min(max(hours, ORDER_TIMEOUT_MIN_HOURS), ORDER_TIMEOUT_MAX_HOURS)
+        raw = None
+    try:
+        minutes = float(str(raw).strip()) if raw else float(ORDER_TIMEOUT_DEFAULT_MINUTES)
+    except (TypeError, ValueError):
+        minutes = float(ORDER_TIMEOUT_DEFAULT_MINUTES)
+    return min(max(minutes, ORDER_TIMEOUT_MIN_MINUTES), ORDER_TIMEOUT_MAX_MINUTES)
 
 
 def _order_timeout_seconds() -> int:
-    return int(_order_timeout_hours() * 3600)
+    return int(_order_timeout_minutes() * 60)
+
+
+def parse_pay_term(text: str) -> float | None:
+    """解析 `/支付期限` 的参数，返回分钟数；不合法返回 None。
+
+    接受：`5`（默认分钟）、`5m`、`5分钟`、`2h`、`2小时`、`1.5h`、`90min`。
+    """
+    s = (text or "").strip().lower().replace(" ", "")
+    if not s:
+        return None
+    unit = "min"
+    for suffix, u in (
+        ("分钟", "min"),
+        ("小時", "hour"),
+        ("小时", "hour"),
+        ("hours", "hour"),
+        ("hour", "hour"),
+        ("mins", "min"),
+        ("min", "min"),
+        ("分钟", "min"),
+        ("h", "hour"),
+        ("m", "min"),
+    ):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            unit = u
+            s = s[: -len(suffix)]
+            break
+    try:
+        value = float(s)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return value * 60 if unit == "hour" else value
 
 
 async def _sweep_payments(bot) -> int:
     """扫一遍待支付订单，返回**本次看到的待支付订单数**（给循环判断忙闲用）。"""
     now = time.time()
-    timeout_hours = _order_timeout_hours()
-    timeout_cutoff = utcnow() - timedelta(seconds=timeout_hours * 3600)
+    timeout_minutes = _order_timeout_minutes()
+    timeout_cutoff = utcnow() - timedelta(minutes=timeout_minutes)
 
     with SessionLocal() as session:
         orders = list(
@@ -244,7 +303,7 @@ async def _sweep_payments(bot) -> int:
                                 fresh.user_id,
                                 "⚠️ <b>订单已超时</b>\n\n"
                                 f"订单号：<code>{fresh.order_id}</code>\n"
-                                f"{timeout_hours:g} 小时内未完成支付，订单已失效，请重新下单。\n"
+                                f"{_fmt_duration(timeout_minutes)}内未完成支付，订单已失效，请重新下单。\n"
                                 "（已付款但刚确认的订单会自动补上，无需担心）",
                                 parse_mode="HTML",
                             )
@@ -1065,9 +1124,10 @@ def _vacuum_phone_profiles() -> tuple[bool, str]:
 
 
 async def _pay_term_handler(message: Message) -> None:
-    """管理员 `/支付期限`：看/改订单有效期（小时）。
+    """管理员 `/支付期限`：看/改订单有效期。
 
-    用法：`/支付期限` 看当前值；`/支付期限 48` 改成 48 小时（1~168）。
+    用法：`/支付期限` 看当前值；`/支付期限 5` 改成 5 分钟（默认按分钟）；
+    `/支付期限 2h` 或 `/支付期限 2小时` 改成 2 小时。范围 1 分钟 ~ 7 天。
     """
     from database import get_config, set_config
     from utils.roles import admin_id_list
@@ -1079,35 +1139,42 @@ async def _pay_term_handler(message: Message) -> None:
     arg = parts[1].strip() if len(parts) > 1 else ""
 
     if arg:
-        try:
-            hours = float(arg)
-        except ValueError:
-            hours = -1
-        if not (ORDER_TIMEOUT_MIN_HOURS <= hours <= ORDER_TIMEOUT_MAX_HOURS):
+        minutes = parse_pay_term(arg)
+        if minutes is None or not (
+            ORDER_TIMEOUT_MIN_MINUTES <= minutes <= ORDER_TIMEOUT_MAX_MINUTES
+        ):
             await message.answer(
-                f"⚠️ 只能填 {ORDER_TIMEOUT_MIN_HOURS}~{ORDER_TIMEOUT_MAX_HOURS} 小时，"
-                f"比如 <code>/支付期限 48</code>。",
+                "⚠️ 格式不对，可以这样写：\n"
+                "<code>/支付期限 5</code>（5 分钟，默认按分钟）\n"
+                "<code>/支付期限 30</code>（30 分钟）\n"
+                "<code>/支付期限 2h</code>（2 小时）\n"
+                f"范围：{ORDER_TIMEOUT_MIN_MINUTES} 分钟 ~ "
+                f"{_fmt_duration(ORDER_TIMEOUT_MAX_MINUTES)}。",
                 parse_mode=ParseMode.HTML,
             )
             return
         with SessionLocal() as session:
-            set_config(session, "pay_timeout_hours", f"{hours:g}")
+            set_config(session, "pay_timeout_minutes", f"{minutes:g}")
         await message.answer(
-            f"✅ 订单有效期已改为 <b>{hours:g} 小时</b>。\n"
-            "新规则只影响「过期判定」，已经在跑的订单马上按新值计算。",
+            f"✅ 订单有效期已改为 <b>{_fmt_duration(minutes)}</b>。\n\n"
+            "· 超时判定与「订单已超时」提示立即按新值走；\n"
+            "· 超时后订单变 timeout、停止扫描，但平台回调 / 「✅ 我已支付」仍能补到账。",
             parse_mode=ParseMode.HTML,
         )
-        logging.warning("[pay] 管理员 %s 把订单有效期改为 %gh", message.from_user.id, hours)
+        logging.warning(
+            "[pay] 管理员 %s 把订单有效期改为 %g 分钟", message.from_user.id, minutes
+        )
         return
 
-    hours = _order_timeout_hours()
+    minutes = _order_timeout_minutes()
     await message.answer(
         "💳 <b>支付订单有效期</b>\n\n"
-        f"当前：<b>{hours:g} 小时</b>（范围 {ORDER_TIMEOUT_MIN_HOURS}~{ORDER_TIMEOUT_MAX_HOURS}）\n\n"
-        "· 超时判定与给用户发的「订单已超时」提示都按这个值；\n"
+        f"当前：<b>{_fmt_duration(minutes)}</b>\n"
+        f"范围：{ORDER_TIMEOUT_MIN_MINUTES} 分钟 ~ {_fmt_duration(ORDER_TIMEOUT_MAX_MINUTES)}\n\n"
+        "· 超时判定与给用户的「订单已超时」提示都按这个值；\n"
         "· 超时后订单状态变 timeout，扫描器不再查它；\n"
         "· 但平台回调、以及用户点「✅ 我已支付」仍然能把钱补到账（只拦已支付）。\n\n"
-        "要改就发 <code>/支付期限 48</code> 这样。",
+        "改法：<code>/支付期限 5</code>（5 分钟）或 <code>/支付期限 2h</code>（2 小时）。",
         parse_mode=ParseMode.HTML,
     )
 
