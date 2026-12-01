@@ -21,6 +21,7 @@ from database import (
     get_config,
     remaining_days,
     set_config,
+    utcnow,
 )
 from utils.roles import admin_id_list
 
@@ -149,8 +150,18 @@ def collect_daily_report() -> str:
                 User.registered_at >= start, User.registered_at < end
             )
         ) or 0
+        # 「会员总数」= 当前还在有效期内的人。
+        # 以前用 membership_expires_at IS NOT NULL，把早就过期的老会员也算进来了，
+        # 数字只会一直涨、永远不回落 —— 看着就是错的。
+        now_utc = utcnow()
         members = session.scalar(
-            select(func.count(User.id)).where(User.membership_expires_at.is_not(None))
+            select(func.count(User.id)).where(User.membership_expires_at > now_utc)
+        ) or 0
+        members_expired = session.scalar(
+            select(func.count(User.id)).where(
+                User.membership_expires_at.is_not(None),
+                User.membership_expires_at <= now_utc,
+            )
         ) or 0
         total_balance = session.scalar(
             select(func.coalesce(func.sum(User.wash_balance), 0.0))
@@ -209,7 +220,7 @@ def collect_daily_report() -> str:
         f"· 退款：{money(day_refund)}（{len(refund)} 条）\n\n"
         f"👥 <b>用户</b>\n"
         f"· 新增：{new_users} 人\n"
-        f"· 会员总数：{members} 人\n\n"
+        f"· 有效会员：{members} 人（另有 {members_expired} 人已到期）\n\n"
         f"🎁 <b>抽奖发放（当日）</b>：{money(day_lottery)}（{len(lottery_rows)} 次）\n\n"
         f"🔍 <b>对账（全期累计）</b>\n"
         f"· 用户余额合计：{money(total_balance)}\n"

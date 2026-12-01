@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.7"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-01.8"))
 
 
 settings = Settings()
@@ -131,11 +131,11 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
     (
-        "2026-12-01.7",
+        "2026-12-01.8",
         [
-            "支付订单有效期默认改成 5 分钟（原来 24 小时）：超时即停扫，并提示用户重新下单",
-            "/支付期限 改成按分钟：/支付期限 5 = 5 分钟，/支付期限 2h = 2 小时（范围 1 分钟 ~ 7 天）",
-            "旧的 pay_timeout_hours 配置会自动换算成分钟，不用手工迁移",
+            "修日报「会员总数」口径：只算还在有效期内的，过期老会员单独列「已到期 N 人」",
+            "以前用 membership_expires_at IS NOT NULL，把过期会员也算进去，数字只涨不落",
+            "支付订单有效期默认 5 分钟（/支付期限 可调，按分钟计，范围 1 分钟~7 天）",
         ],
     ),
     (
