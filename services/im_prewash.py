@@ -33,8 +33,8 @@ import time
 # 这样上传目录被 cleanup_state 删掉之后合并状态还在。
 STATE_DIR = os.path.join(tempfile.gettempdir(), "dq_im_prewash")
 
-# library_size() 的缓存：几千万行的 count(*) 不能每次提交都跑
-_LIB_CACHE: dict[str, float] = {"ts": 0.0, "n": 0}
+# library_size() / has_apple_phones() 的缓存：几千万行的扫描不能每次提交都跑
+_LIB_CACHE: dict[str, float] = {"ts": 0.0, "n": 0, "has_ts": 0.0, "has": 0}
 LIB_CACHE_TTL = 600.0   # 秒；导入/清空库时会主动失效
 # 状态保留时长：群洗结果一般几分钟内回来，留 7 天足够排查
 STATE_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -103,10 +103,48 @@ def library_size(session, ttl: float | None = None) -> int:
     return n
 
 
+def has_apple_phones(session, ttl: float | None = None) -> bool:
+    """库里**有没有**苹果号（撞库前的兜底检查）。
+
+    这里只要「有没有」，不要「有多少」：
+    `SELECT 1 ... WHERE kind='苹果' LIMIT 1` 命中一行就返回，几千万行的库也是毫秒级；
+    而 `count(*)` 在没有索引时要扫全表 —— 之前 `/库优化` 删掉了 kind 索引，
+    提交洗数据时这个 count 直接卡住事件循环，用户看到就是「点了没反应」。
+
+    结果同样缓存 LIB_CACHE_TTL 秒，导入/清空库时由 invalidate_library_cache() 失效。
+    """
+    from sqlalchemy import select
+
+    from database import PhoneProfile
+
+    now = time.time()
+    ttl = LIB_CACHE_TTL if ttl is None else ttl
+    if ttl > 0 and _LIB_CACHE.get("has_ts") and now - _LIB_CACHE["has_ts"] < ttl:
+        return bool(_LIB_CACHE.get("has"))
+
+    try:
+        row = session.execute(
+            select(PhoneProfile.phone)
+            .where(PhoneProfile.kind == "苹果")
+            .limit(1)
+        ).first()
+        has = row is not None
+    except Exception:
+        # 查不出来就按「有」处理：宁可多送群，也不能把用户的苹果数据当安卓免费放走
+        return True
+
+    if ttl > 0:
+        _LIB_CACHE["has_ts"] = now
+        _LIB_CACHE["has"] = 1 if has else 0
+    return has
+
+
 def invalidate_library_cache() -> None:
-    """导入 / 清空号码库之后调用：下次 library_size 重新查库。"""
+    """导入 / 清空号码库之后调用：下次 library_size / has_apple_phones 重新查库。"""
     _LIB_CACHE["ts"] = 0.0
     _LIB_CACHE["n"] = 0
+    _LIB_CACHE["has_ts"] = 0.0
+    _LIB_CACHE["has"] = 0
 
 
 # ---------------- 号码读写 ----------------

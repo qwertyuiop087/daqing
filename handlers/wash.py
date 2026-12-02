@@ -2409,13 +2409,23 @@ async def _wash_submit_impl(
     prewash = None
     input_lines = total_lines  # 上传的原始行数（收费口径的基准）
     if svc_code == "im":
-        with SessionLocal() as session:
-            do_prewash = im_prewash.enabled(session)
-            # 本地库一个苹果号都没有时不能预分：那样会把整批都判成安卓、
-            # 免费放走而且根本送不进群。这种情况退回「整批送群洗」的老流程。
-            if do_prewash and im_prewash.library_size(session) <= 0:
-                do_prewash = False
-                print("[im-pre] 本地库没有苹果号，本次跳过预撞库（整批送群洗）")
+        # 这段是同步数据库检查：必须丢线程池，不能在事件循环里跑。
+        # 之前直接在循环里 `count(*) where kind='苹果'`，几千万行又没有 kind 索引，
+        # 一次要几秒到几十秒 —— 整个机器人被冻住，用户看到的就是「点了没反应」。
+        def _precheck() -> bool:
+            with SessionLocal() as session:
+                if not im_prewash.enabled(session):
+                    return False
+                # 只问「库里有没有苹果号」，命中一行就返回，不做全表 count
+                return im_prewash.has_apple_phones(session)
+
+        try:
+            do_prewash = await asyncio.to_thread(_precheck)
+        except Exception as e:
+            print(f"[im-pre] 预撞库检查失败，按关闭处理：{e}")
+            do_prewash = False
+        if not do_prewash:
+            print("[im-pre] 预撞库关闭或本地库没有苹果号，本次整批送群洗")
         if do_prewash:
             workdir = (await state.get_data()).get("workdir") or get_workdir(
                 cq.from_user.id
