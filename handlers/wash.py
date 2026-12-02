@@ -160,9 +160,25 @@ async def _alert_unmatched(bot, filename: str, code: str) -> None:
 
 
 def _washed_original_name(filename: str) -> str:
-    """去掉 7 位随机码前缀，还原给用户看的原文件名。"""
-    import re
-    return re.sub(r"^[a-zA-Z0-9]{7}_", "", filename or "").strip() or (filename or "unnamed")
+    """还原给用户看的原文件名：去掉随机码前缀 + `_苹果_17903-安卓_10489` 尾巴。
+
+    以前只剥 7 位前缀，客户会看到 `4klbOa_2.4_苹果_17903-苹果-10489.txt`
+    这种内部名（既难看，也等于把「我们做了拆分」摆到台面上）。
+    现在统一走 im_prewash.clean_stem，只留 `2.4`，再把扩展名补回来。
+    """
+    name = str(filename or "")
+    try:
+        from services import im_prewash
+
+        stem = im_prewash.clean_stem(name)
+    except Exception:
+        import re as _re
+
+        stem = _re.sub(r"^[a-zA-Z0-9]{5,10}_", "", name).strip() or name or "unnamed"
+    ext = os.path.splitext(name)[1] or ".txt"
+    if not stem or stem == "result":
+        return name or f"unnamed{ext}"
+    return f"{stem}{ext}"
 
 
 def _delivery_key(doc, filename: str) -> str:

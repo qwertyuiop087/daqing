@@ -39,7 +39,7 @@ LIB_CACHE_TTL = 600.0   # 秒；导入/清空库时会主动失效
 # 状态保留时长：群洗结果一般几分钟内回来，留 7 天足够排查
 STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 
-_PREFIX_RE = re.compile(r"^[a-zA-Z0-9]{7}_")
+_PREFIX_RE = re.compile(r"^[a-zA-Z0-9]{5,10}_")   # 随机码前缀（群回传名前面那串）
 _FIELD_SPLIT_RE = re.compile(r"[-_—－\s]+")
 _DIGITS_RE = re.compile(r"^\d+$")
 _CODE_RE = re.compile(r"^[A-Za-z0-9]{7}$")
@@ -163,12 +163,29 @@ def _write_lines(path: str, lines: list[str]) -> None:
         fh.write("\n".join(lines))
 
 
+_KNOWN_EXTS = (".txt", ".text", ".csv", ".xlsx", ".xls", ".zip", ".json")
+
+
+def _strip_ext(name: str) -> str:
+    """只去掉**认识的扩展名**。
+
+    不能用 `os.path.splitext`：用户把文件叫 `2.4.txt` 时，去掉前缀/后缀之后
+    名字是 `2.4`，splitext 会把 `.4` 当成扩展名，结果只剩 `2` ——
+    这就是「安卓那份文件名对不上原名」的原因。
+    """
+    low = name.lower()
+    for ext in _KNOWN_EXTS:
+        if low.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
 def file_stem(name: str) -> str:
     """取文件名主体（去掉扩展名与路径），最多 50 字，避免文件名过长。"""
     from services.file_ops import sanitize_filename
 
     base = os.path.basename(str(name or "").replace("\\", "/"))
-    stem = os.path.splitext(base)[0] or "result"
+    stem = _strip_ext(base) or "result"
     return (sanitize_filename(stem) or "result")[:50]
 
 
@@ -550,9 +567,24 @@ def is_android_result(
 
 
 def clean_stem(filename: str) -> str:
-    """去掉结果名里的 `_苹果_285-安卓_205` 尾巴，只留用户原本的名字。"""
-    tail = _PREFIX_RE.sub("", str(filename or ""))
-    stem = os.path.splitext(tail)[0]
-    stem = re.sub(r"[-_—]?\s*苹果[^0-9]{0,4}\d+(\s*[-_—]\s*安卓[^0-9]{0,4}\d+)?$", "", stem)
-    stem = re.sub(r"[-_—]?\s*安卓[^0-9]{0,4}\d+$", "", stem)
+    """去掉结果名里的 `_苹果_285-安卓_205` 尾巴，只留用户原本的名字。
+
+    群里的结果名可能是 `2.4_苹果_17903-苹果_10489`（两段都带计数），
+    所以下面两个正则要**反复剥**，直到名字不再变化为止。
+    """
+    tail = str(filename or "")
+    for _ in range(3):              # 历史数据里可能出现「旧码_新码_原名」，连着剥
+        new_tail = _PREFIX_RE.sub("", tail)
+        if new_tail == tail:
+            break
+        tail = new_tail
+    stem = _strip_ext(tail)          # 只剥真扩展名，别把 `2.4` 的 `.4` 当扩展名
+    for _ in range(4):               # 最多剥 4 段，够用了
+        new = re.sub(
+            r"[-_—]?\s*苹果[^0-9]{0,4}\d+(\s*[-_—]\s*安卓[^0-9]{0,4}\d+)?$", "", stem
+        )
+        new = re.sub(r"[-_—]?\s*安卓[^0-9]{0,4}\d+$", "", new)
+        if new == stem:
+            break
+        stem = new
     return file_stem(stem or tail)

@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.2"))
 
 
 settings = Settings()
@@ -131,11 +131,18 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
     (
+        "2026-12-02.2",
+        [
+            "修「安卓那份文件名对不上原名」：2.4.txt 以前被截成 2（splitext 把 .4 当扩展名）",
+            "客户看到的「原文件」不再带随机码前缀和 _苹果_17903-苹果-10489 这种内部尾巴",
+            "随机码前缀兼容 5~10 位；名字里的多段 _苹果_N / _安卓_N 会全部剥掉",
+        ],
+    ),
+    (
         "2026-12-02.1",
         [
             "修「开了预撞库后点洗数据没反应」：提交路径不再同步跑 count(*)，改成 LIMIT 1 判空 + 丢线程池",
-            "日报「会员总数」口径修正：只算有效期内的，过期人数单独列（属于 2026-12-01.8 的内容）",
-            "支付订单有效期默认 5 分钟（/支付期限 可调，按分钟计，范围 1 分钟~7 天）",
+            "预撞库判空查库异常时回落「有苹果号」，宁可多送群也不把苹果数据当安卓免费放走",
         ],
     ),
     (

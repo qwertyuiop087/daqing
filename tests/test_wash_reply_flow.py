@@ -88,10 +88,12 @@ class TestWashReplyFlow(unittest.TestCase):
                 self.assertEqual(chat_id, USER_ID)
                 self.assertIn("洗数据已完成", caption)
 
-            # 原文件名只保留文件名本身，不混入消息 caption
-            self.assertIn("原文件：r6EYSW0_123-苹果-927-苹果-898.txt", bot.sent[0][2])
+            # 原文件名只保留文件名本身：随机码前缀（可能叠了两层）和
+            # `-苹果-927-苹果-898` 这种内部尾巴都要剥掉，不混入消息 caption
+            self.assertIn("原文件：123.txt", bot.sent[0][2])
             self.assertNotIn("蓝号", bot.sent[0][2])
-            self.assertIn("原文件：r6EYSW0_123-苹果-927-安卓-29.txt", bot.sent[1][2])
+            self.assertNotIn("苹果", bot.sent[0][2])
+            self.assertIn("原文件：123.txt", bot.sent[1][2])
             self.assertNotIn("检测完成统计", bot.sent[1][2])
 
             # 扣费只发生一次：pending 已删，wash_code 保留（供后续文件继续匹配）
