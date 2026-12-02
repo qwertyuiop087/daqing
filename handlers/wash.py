@@ -447,6 +447,37 @@ def _save_apple_library(pairs: list) -> dict:
         return bulk_upsert_phone_profiles(session, pairs)
 
 
+def _downgrade_rejected_apples(phones: list) -> dict:
+    """线程里跑：把「本地库说苹果、群里判成不是苹果」的号降级成安卓。"""
+    from database import SessionLocal, downgrade_phone_profiles
+
+    with SessionLocal() as session:
+        return downgrade_phone_profiles(session, phones)
+
+
+async def _remember_rejected_apples(phones: list, code: str) -> None:
+    """群里洗完不是苹果的那批号：库里从「苹果」改成「安卓」。
+
+    不做的话，这 7000 个号下次还会被当苹果送群洗，白花钱。
+    只改状态不删行：以后要是又被洗成苹果，upsert 会自动改回来。
+    """
+    if not phones:
+        return
+    try:
+        with SessionLocal() as session:
+            flag = (get_config(session, "im_prewash_downgrade", "1") or "1").strip().lower()
+        if flag in ("0", "false", "off", "no", "关", "关闭"):
+            return
+        stat = await asyncio.to_thread(_downgrade_rejected_apples, phones)
+        if stat.get("downgraded"):
+            print(
+                f"[im-lib] {code} 群里判定不是苹果 {stat['checked']:,} 个，"
+                f"库里降级 {stat['downgraded']:,} 个（苹果→安卓）"
+            )
+    except Exception as e:
+        print(f"[im-lib] 降级号码失败（不影响交付）：{e}")
+
+
 async def _remember_washed_apples(bot, doc, code: str, phones: list | None = None) -> None:
     """把群里判定成「苹果」的号码自动写进本地号码库。
 
@@ -1950,9 +1981,25 @@ def _im_autosave_on() -> bool:
     return raw not in ("0", "false", "off", "no", "关", "关闭")
 
 
-def _im_prewash_status_text(on: bool, autosave: bool | None = None) -> str:
+def _im_downgrade_on() -> bool:
+    """群里判定不是苹果的号，是否在库里降级成安卓（默认开启）。"""
+    from database import get_config
+
+    try:
+        with SessionLocal() as session:
+            raw = (get_config(session, "im_prewash_downgrade", "1") or "").strip().lower()
+    except Exception:
+        return True
+    return raw not in ("0", "false", "off", "no", "关", "关闭")
+
+
+def _im_prewash_status_text(
+    on: bool, autosave: bool | None = None, downgrade: bool | None = None
+) -> str:
     if autosave is None:
         autosave = _im_autosave_on()
+    if downgrade is None:
+        downgrade = _im_downgrade_on()
     body = (
         "当前状态：<b>🟢 已开启</b>\n\n"
         "苹果 iMessage 洗数据会先用本地库拆成苹果 / 安卓：\n"
@@ -1969,10 +2016,16 @@ def _im_prewash_status_text(on: bool, autosave: bool | None = None) -> str:
         if autosave
         else "🔴 已关闭：洗完的苹果不写库"
     )
+    down_line = (
+        "🟢 已开启：本地库说苹果、群里说不是的号，会在库里改成「安卓」"
+        if downgrade
+        else "🔴 已关闭：库里的判断保持不动（这些号下次还会再送一次群）"
+    )
     return (
         f"⚙️ <b>苹果 iM 预撞库</b>\n\n{body}\n\n点下面的按钮一键切换。\n\n"
         "────────────\n"
-        f"🤖 <b>洗好的苹果自动入库</b>\n{save_line}"
+        f"🤖 <b>洗好的苹果自动入库</b>\n{save_line}\n\n"
+        f"🔄 <b>群里否掉的号自动降级</b>\n{down_line}"
     )
 
 
@@ -1982,7 +2035,9 @@ def _im_prewash_switch_kb() -> InlineKeyboardMarkup:
     b.button(text="🔴 关闭预撞库", callback_data="wash:im_prewash:off")
     b.button(text="🟢 开启自动入库", callback_data="wash:im_autosave:on")
     b.button(text="🔴 关闭自动入库", callback_data="wash:im_autosave:off")
-    b.adjust(2, 2)
+    b.button(text="🟢 开启自动降级", callback_data="wash:im_downgrade:on")
+    b.button(text="🔴 关闭自动降级", callback_data="wash:im_downgrade:off")
+    b.adjust(2, 2, 2)
     return b.as_markup()
 
 
@@ -2055,6 +2110,30 @@ async def im_autosave_switch_callback(cq: CallbackQuery):
     await _edit_or_answer(
         cq,
         _im_prewash_status_text(prewash_on, autosave=on),
+        reply_markup=_im_prewash_switch_kb(),
+    )
+
+
+@router.callback_query(
+    F.data.in_({"wash:im_downgrade:on", "wash:im_downgrade:off"})
+)
+async def im_downgrade_switch_callback(cq: CallbackQuery):
+    """群里判定不是苹果的号，要不要在库里从「苹果」降级成「安卓」。"""
+    from database import set_config
+    from utils.roles import is_admin
+
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    on = (cq.data or "").endswith(":on")
+    with SessionLocal() as session:
+        set_config(session, "im_prewash_downgrade", "1" if on else "0")
+        prewash_on = im_prewash.enabled(session)
+    print(f"[im-lib] 管理员 {cq.from_user.id} {'开启' if on else '关闭'}自动降级")
+    await cq.answer("已开启自动降级" if on else "已关闭自动降级")
+    await _edit_or_answer(
+        cq,
+        _im_prewash_status_text(prewash_on, downgrade=on),
         reply_markup=_im_prewash_switch_kb(),
     )
 
@@ -2852,6 +2931,8 @@ async def alt_user_reply(message: Message, bot: Bot):
                         )
                     added = im_prewash.add_washed_android(random_code, phones)
                     print(f"[im-pre] {random_code} 洗完安卓 +{added} 个（{filename}）")
+                    # 这些号本来是本地库判成苹果才送群的，群里却说不是 → 库里降级成安卓
+                    await _remember_rejected_apples(phones, random_code)
                     _schedule_im_finalize(bot, random_code)
                 except Exception as e:
                     print(f"[im-pre] 记录洗完安卓失败：{e}")

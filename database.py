@@ -9,7 +9,7 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete as sa_delete, BigInteger, DateTime, Integer, String, create_engine, func, select
+from sqlalchemy import delete as sa_delete, BigInteger, DateTime, Integer, String, create_engine, func, select, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from config import settings
@@ -430,6 +430,36 @@ def _invalidate_library_cache() -> None:
         im_prewash.invalidate_library_cache()
     except Exception:
         pass
+
+
+def downgrade_phone_profiles(session, phones, chunk: int = 5000) -> dict:
+    """把库里的「苹果」降级成「安卓」：群里洗完判定不是苹果的那批号。
+
+    场景：本地库说某 1.7 万个号是苹果，送去群洗只回来 1 万个苹果，
+    剩下 7000 个被群里判成不是苹果 —— 那它们就该在库里改成安卓，
+    否则下次还会被当苹果送群，白花钱、客户还等着。
+
+    只改 kind='苹果' 的行（已经是安卓的不动），返回 {"checked", "downgraded"}。
+    """
+    items = [p for p in dict.fromkeys(phones or []) if p]
+    if not items:
+        return {"checked": 0, "downgraded": 0}
+
+    updated = 0
+    for i in range(0, len(items), chunk):
+        part = items[i : i + chunk]
+        res = session.execute(
+            update(PhoneProfile)
+            .where(PhoneProfile.phone.in_(part), PhoneProfile.kind == "苹果")
+            .values(kind="安卓", updated_at=func.now())
+        )
+        session.commit()
+        rows = getattr(res, "rowcount", -1)
+        if isinstance(rows, int) and rows > 0:
+            updated += rows
+    if updated:
+        _invalidate_library_cache()
+    return {"checked": len(items), "downgraded": updated}
 
 
 def count_phone_profiles(session) -> dict:

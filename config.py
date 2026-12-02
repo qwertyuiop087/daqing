@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.3"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.4"))
 
 
 settings = Settings()
@@ -130,6 +130,14 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-02.4",
+        [
+            "新增「群里否掉的号自动降级」：本地库判成苹果、群里洗完说不是的那批，库里改成「安卓」",
+            "例：库说 1.7 万苹果，群里只洗回 1 万 → 剩下 7000 自动降级，下次不会再白送群",
+            "/预撞库 页面新增两个按钮：开启/关闭自动降级（配置键 im_prewash_downgrade，默认开）",
+        ],
+    ),
     (
         "2026-12-02.3",
         [
