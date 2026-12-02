@@ -179,7 +179,8 @@ class TestImPrewashSplit(unittest.TestCase):
         self.assertEqual(res["stats"]["android"], 2)
         self.assertEqual(len(res["apple_files"]), 1)
         self.assertEqual(len(res["android_files"]), 1)
-        self.assertEqual(res["apple_files"][0]["name"], "名单_苹果_2.txt")
+        # 送群的文件名不带「苹果」标记（群里自己会追加 -苹果-N，避免出现两个苹果）
+        self.assertEqual(res["apple_files"][0]["name"], "名单.txt")
         self.assertEqual(res["android_files"][0]["name"], "名单_安卓_2.txt")
         with open(res["apple_files"][0]["path"], encoding="utf-8") as fh:
             self.assertEqual(fh.read().split(), APPLE_PHONES)
@@ -372,7 +373,9 @@ class TestImPrewashSubmitFlow(unittest.TestCase):
         # 只有「苹果」那份发给小号，安卓不送群
         to_alt = [d for d in bot.docs if d[0] == ALT_ID]
         self.assertEqual(len(to_alt), 1, to_alt)
-        self.assertTrue(to_alt[0][1].endswith("_苹果_2.txt"), to_alt[0][1])
+        # 送群文件名 = 随机码_原名.txt（不带「苹果」），群里会补 -苹果-N
+        self.assertTrue(to_alt[0][1].endswith("_客户名单.txt"), to_alt[0][1])
+        self.assertNotIn("苹果", to_alt[0][1])
         self.assertTrue(to_alt[0][1].startswith(f"{code}_"), to_alt[0][1])
         self.assertEqual(to_alt[0][2], "im")
 

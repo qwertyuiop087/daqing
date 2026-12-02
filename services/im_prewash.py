@@ -241,6 +241,7 @@ def split_files(files: list, workdir: str) -> dict:
             kinds = lookup_phone_profiles(session, phones)
 
         stem = file_stem(f.get("name") or "input.txt")
+        base = stem.strip(" -_—.") or "result"   # 剥掉尾部残留分隔符，文件名好看点
         apple = [p for p in phones if kinds.get(p) == "苹果"]
         # 不去重：用户给多少行就洗多少行、算多少行的钱，重复号码照洗。
         # （去重只发生在「洗好的苹果自动入库」那一步，见 bulk_upsert_phone_profiles）
@@ -250,8 +251,11 @@ def split_files(files: list, workdir: str) -> dict:
         android_all.extend(android)
         del phones
         if apple:
-            name = _unique_name(f"{stem}_苹果_{len(apple)}.txt", used_names)
-            path = os.path.join(workdir, f"pre{idx}_苹果_{name}")
+            # 送群的文件名**不带「苹果」标记**：群里会自己再追加 `-苹果-N`，
+            # 我们再加一遍就变成 `12.2-_苹果_16494-苹果-5060.txt`（两个苹果），
+            # 客户下载到的文件名也跟着难听。这里只用原名（同名自动加 (2)）。
+            name = _unique_name(f"{base}.txt", used_names)
+            path = os.path.join(workdir, f"pre{idx}_{name}")
             _write_lines(path, apple)
             apple_files.append(
                 {
@@ -265,7 +269,7 @@ def split_files(files: list, workdir: str) -> dict:
                 }
             )
         if android:
-            name = _unique_name(f"{stem}_安卓_{len(android)}.txt", used_names)
+            name = _unique_name(f"{base}_安卓_{len(android)}.txt", used_names)
             path = os.path.join(workdir, f"pre{idx}_安卓_{name}")
             _write_lines(path, android)
             android_files.append(
@@ -587,4 +591,5 @@ def clean_stem(filename: str) -> str:
         if new == stem:
             break
         stem = new
+    stem = stem.strip(" -_—.")      # 剥完可能剩个尾巴分隔符，比如 `12.2-`
     return file_stem(stem or tail)

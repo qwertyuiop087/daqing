@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.2"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.3"))
 
 
 settings = Settings()
@@ -131,11 +131,12 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
     (
-        "2026-12-02.2",
+        "2026-12-02.3",
         [
-            "修「安卓那份文件名对不上原名」：2.4.txt 以前被截成 2（splitext 把 .4 当扩展名）",
-            "客户看到的「原文件」不再带随机码前缀和 _苹果_17903-苹果-10489 这种内部尾巴",
-            "随机码前缀兼容 5~10 位；名字里的多段 _苹果_N / _安卓_N 会全部剥掉",
+            "预撞库送群的文件名不再带「苹果」：群里自己会补 -苹果-N，以前就变成「两个苹果」",
+            "客户收到的名字从 uoxPdwA_12.2-_苹果_16494-苹果-5060.txt 变成 uoxPdwA_12.2-苹果-5060.txt",
+            "顺带修：安卓那份不再叫 2_安卓_N（2.4.txt 被截成 2），本地拆分文件名的尾部 -_ 也被清掉",
+            "客户看到的「原文件」只留原名（2.4.txt），不再出现随机码前缀和内部计数",
         ],
     ),
     (
