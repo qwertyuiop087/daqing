@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import string
+import time
 import uuid
 
 from aiogram import Bot, F, Router
@@ -1596,121 +1597,234 @@ async def wash_submit_confirm_im(cq: CallbackQuery, state: FSMContext, bot: Bot)
             pass
 
 
-async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: list) -> None:
-    """苹果iM撞库：逐文件查本地号码库，输出「原名_苹果_N.txt / 原名_安卓_N.txt」。"""
-    from services.file_ops import decode_bytes, read_file, sanitize_filename
+_COLLISION_BUSY: dict[int, dict] = {}
+COLLISION_LOOKUP_CHUNK = 50000     # 撞库分批查库，顺便报进度
+
+
+def _progress_bar(pct: float, width: int = 12) -> str:
+    """纯文本进度条：██████░░░░░░ 50%"""
+    pct = max(0.0, min(100.0, float(pct or 0)))
+    filled = int(round(pct / 100 * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _collision_progress_text(prog: dict) -> str:
+    """撞库过程中的进度文案（每 2~3 秒刷新一次）。"""
+    total = int(prog.get("total") or 0)
+    done = int(prog.get("done") or 0)
+    pct = (done / total * 100) if total else 0.0
+    stage = prog.get("stage") or "准备中"
+    elapsed = max(0.0, time.time() - float(prog.get("start") or time.time()))
+    lines = [
+        "🍎 <b>苹果iM撞库 · 处理中</b>",
+        "",
+        f"{_progress_bar(pct)} <b>{pct:.0f}%</b>",
+        f"阶段：{stage}",
+    ]
+    if total:
+        lines.append(f"已处理：<b>{done:,}</b> / {total:,} 个")
+    lines.append(f"已用：{_fmt_duration(elapsed)}")
+    lines.append("")
+    lines.append("⚠️ <b>请不要重复点击</b>，处理完会自动发送结果。")
+    return "\n".join(lines)
+
+
+def _collision_prepare(files: list, prog: dict) -> list:
+    """线程里跑：逐文件读取并提取号码（大文件很慢，绝不能占着事件循环）。"""
+    from services.file_ops import decode_bytes, read_file
     from utils.phone_db import extract_phones
 
-    user_id = cq.from_user.id
-
-    # 1) 逐个文件读号码（每个文件单独出结果）
     batches: list[tuple[str, list[str]]] = []
-    for f in files:
+    prog["stage"] = "读取文件"
+    prog["total"] = len(files)
+    prog["done"] = 0
+    for idx, f in enumerate(files, 1):
         name = f.get("name") or "input.txt"
         try:
             text = decode_bytes(read_file(f["path"]))
             phones = extract_phones(text)
+            uniq = list(dict.fromkeys(p for p in phones if p))
+            if uniq:
+                batches.append((name, uniq))
         except Exception as e:
             print(f"[imdb] 读取失败 {name}：{e}")
-            continue
-        uniq = list(dict.fromkeys(p for p in phones if p))
-        if uniq:
-            batches.append((name, uniq))
+        prog["done"] = idx
+    return batches
 
-    if not batches:
-        await _edit_or_answer(
-            cq, "⚠️ 文件里没有识别到手机号。", reply_markup=menu_kb(user_id)
-        )
-        await cleanup_state(state)
-        return
 
-    all_phones = [p for _name, lst in batches for p in lst]
-
+def _collision_lookup(all_phones: list, prog: dict) -> dict:
+    """线程里跑：分批查本地号码库，返回 {号码: 类型}。分批是为了报进度。"""
     from database import lookup_phone_profiles
 
-    with SessionLocal() as session:
-        kinds = lookup_phone_profiles(session, all_phones)
-        per_wan = float(get_wash_svc_prices(session).get("IMDB", 20.0) or 0)
-        balance = get_wash_balance(session, user_id)
+    kinds: dict[str, str] = {}
+    total = len(all_phones)
+    prog["stage"] = "查询本地号码库"
+    prog["total"] = total
+    prog["done"] = 0
+    for i in range(0, total, COLLISION_LOOKUP_CHUNK):
+        part = all_phones[i : i + COLLISION_LOOKUP_CHUNK]
+        with SessionLocal() as session:
+            kinds.update(lookup_phone_profiles(session, part))
+        prog["done"] = min(i + len(part), total)
+    return kinds
 
-    apple_total = sum(1 for p in all_phones if p in kinds)
-    android_total = len(all_phones) - apple_total
-    # 按「提交的号码数」计费，命中与否同价
-    submitted = len(all_phones)
-    cost = round(per_wan * submitted / 10000.0, 4)
 
-    if cost > 0 and balance < cost:
-        await _edit_or_answer(
-            cq,
-            "⚠️ 余额不足！\n\n"
-            f"提交号码：{submitted:,} 个\n"
-            f"本次费用：¥{cost:.4f} 元\n当前余额：¥{balance:.4f} 元\n\n"
-            "撞库按提交数量计费。",
-            reply_markup=wash_main_kb(balance),
+async def _collision_watch(prog: dict, msg) -> None:
+    """后台每 2.5 秒把进度刷到消息上，直到 prog["finished"] 置位。"""
+    while not prog.get("finished"):
+        await asyncio.sleep(2.5)
+        if prog.get("finished"):
+            return
+        try:
+            await msg.edit_text(_collision_progress_text(prog), parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: list) -> None:
+    """苹果iM撞库：逐文件查本地号码库，输出「原名_苹果_N.txt / 原名_安卓_N.txt」。
+
+    大文件（几十万、上百万行）原来是在事件循环里同步跑：读文件、提号码、几千次查库，
+    一次要几十秒，期间整个机器人卡住，用户以为没反应就反复点。
+    现在全部丢线程池 + 实时进度条，重复点击会直接被挡掉。
+    """
+    import os as _os
+
+    from services.file_ops import sanitize_filename
+
+    user_id = cq.from_user.id
+
+    # 同一个用户不允许并发撞库（他连点十下也只会跑一次）
+    busy = _COLLISION_BUSY.get(user_id)
+    if busy is not None:
+        pct = 0.0
+        total = int(busy.get("total") or 0)
+        if total:
+            pct = int(busy.get("done") or 0) / total * 100
+        await cq.answer(
+            f"正在撞库中（{pct:.0f}%），请不要重复点击，处理完会自动发结果。",
+            show_alert=True,
         )
-        await cleanup_state(state)
         return
 
-    if cost > 0:
-        from database import WashOrder, deduct_wash_balance
+    prog: dict = {"start": time.time(), "stage": "读取文件", "done": 0, "total": 0}
+    _COLLISION_BUSY[user_id] = prog
+    watcher = None
+    try:
+        # 先把「处理中」消息摆出来，用户马上有反馈
+        await _edit_or_answer(cq, _collision_progress_text(prog))
+        try:
+            msg = cq.message
+        except Exception:
+            msg = None
+        if msg is not None:
+            watcher = asyncio.create_task(_collision_watch(prog, msg))
+
+        batches = await asyncio.to_thread(_collision_prepare, files, prog)
+        if not batches:
+            prog["finished"] = True
+            await _edit_or_answer(
+                cq, "⚠️ 文件里没有识别到手机号。", reply_markup=menu_kb(user_id)
+            )
+            await cleanup_state(state)
+            return
+
+        all_phones = [p for _name, lst in batches for p in lst]
+
+        kinds = await asyncio.to_thread(_collision_lookup, all_phones, prog)
+        prog["finished"] = True
 
         with SessionLocal() as session:
-            if not deduct_wash_balance(session, user_id, cost):
-                await _edit_or_answer(
-                    cq, "⚠️ 扣费失败（余额不足），请充值后重试。",
-                    reply_markup=wash_main_kb(balance),
-                )
-                await cleanup_state(state)
-                return
-            session.add(
-                WashOrder(
-                    user_id=user_id,
-                    filename=f"苹果iM撞库 {len(batches)}个文件 {submitted}个号码",
-                    row_count=submitted,
-                    cost=cost,
-                    type="deduct",
-                )
+            per_wan = float(get_wash_svc_prices(session).get("IMDB", 20.0) or 0)
+            balance = get_wash_balance(session, user_id)
+
+        apple_total = sum(1 for p in all_phones if p in kinds)
+        android_total = len(all_phones) - apple_total
+        # 按「提交的号码数」计费，命中与否同价
+        submitted = len(all_phones)
+        cost = round(per_wan * submitted / 10000.0, 4)
+
+        if cost > 0 and balance < cost:
+            await _edit_or_answer(
+                cq,
+                "⚠️ 余额不足！\n\n"
+                f"提交号码：{submitted:,} 个\n"
+                f"本次费用：¥{cost:.4f} 元\n当前余额：¥{balance:.4f} 元\n\n"
+                "撞库按提交数量计费。",
+                reply_markup=wash_main_kb(balance),
             )
-            session.commit()
+            await cleanup_state(state)
+            return
 
-    workdir = (await state.get_data()).get("workdir") or get_workdir(user_id)
-    os.makedirs(workdir, exist_ok=True)
+        if cost > 0:
+            from database import WashOrder, deduct_wash_balance
 
-    # 2) 每个源文件出两个结果：原名_苹果_N / 原名_安卓_N
-    for name, uniq in batches:
-        stem = (sanitize_filename(os.path.splitext(name)[0]) or "result")[:50]
-        apple = [p for p in uniq if p in kinds]
-        android = [p for p in uniq if p not in kinds]
-        for label, rows in (("苹果", apple), ("安卓", android)):
-            if not rows:
-                continue
-            fname = f"{stem}_{label}_{len(rows)}.txt"
-            path = os.path.join(workdir, fname)
-            try:
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(rows))
-                await bot.send_document(
-                    chat_id=cq.message.chat.id,
-                    document=FSInputFile(path, filename=fname),
-                    caption=f"{label} {len(rows):,} 个",
+            with SessionLocal() as session:
+                if not deduct_wash_balance(session, user_id, cost):
+                    await _edit_or_answer(
+                        cq, "⚠️ 扣费失败（余额不足），请充值后重试。",
+                        reply_markup=wash_main_kb(balance),
+                    )
+                    await cleanup_state(state)
+                    return
+                session.add(
+                    WashOrder(
+                        user_id=user_id,
+                        filename=f"苹果iM撞库 {len(batches)}个文件 {submitted}个号码",
+                        row_count=submitted,
+                        cost=cost,
+                        type="deduct",
+                    )
                 )
-            except Exception as e:
-                print(f"[imdb] 发送 {fname} 失败：{e}")
+                session.commit()
 
-    total = len(all_phones)
-    rate = (apple_total / total * 100) if total else 0
-    await _edit_or_answer(
-        cq,
-        "🍎 <b>苹果iM撞库完成</b>\n\n"
-        f"提交文件：{len(batches)} 个 / 号码 {total:,} 个\n"
-        f"苹果：{apple_total:,} 个\n"
-        f"安卓：{android_total:,} 个\n"
-        f"苹果占比：{rate:.1f}%\n\n"
-        f"费用：¥{cost:.4f}（按提交 {submitted:,} 个计）\n\n"
-        "文件已按「原名_苹果_数量 / 原名_安卓_数量」发出。",
-        reply_markup=menu_kb(user_id),
-    )
-    await cleanup_state(state)
+        workdir = (await state.get_data()).get("workdir") or get_workdir(user_id)
+        _os.makedirs(workdir, exist_ok=True)
+
+        # 2) 每个源文件出两个结果：原名_苹果_N / 原名_安卓_N
+        prog["stage"] = "生成并发送结果文件"
+        prog["total"] = len(batches)
+        prog["done"] = 0
+        for idx, (name, uniq) in enumerate(batches, 1):
+            stem = (sanitize_filename(_os.path.splitext(name)[0]) or "result")[:50]
+            apple = [p for p in uniq if p in kinds]
+            android = [p for p in uniq if p not in kinds]
+            for label, rows in (("苹果", apple), ("安卓", android)):
+                if not rows:
+                    continue
+                fname = f"{stem}_{label}_{len(rows)}.txt"
+                path = _os.path.join(workdir, fname)
+                try:
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(rows))
+                    await bot.send_document(
+                        chat_id=cq.message.chat.id,
+                        document=FSInputFile(path, filename=fname),
+                        caption=f"{label} {len(rows):,} 个",
+                    )
+                except Exception as e:
+                    print(f"[imdb] 发送 {fname} 失败：{e}")
+            prog["done"] = idx
+
+        total = len(all_phones)
+        rate = (apple_total / total * 100) if total else 0
+        await _edit_or_answer(
+            cq,
+            "🍎 <b>苹果iM撞库完成</b>\n\n"
+            f"提交文件：{len(batches)} 个 / 号码 {total:,} 个\n"
+            f"苹果：{apple_total:,} 个\n"
+            f"安卓：{android_total:,} 个\n"
+            f"苹果占比：{rate:.1f}%\n\n"
+            f"费用：¥{cost:.4f}（按提交 {submitted:,} 个计）\n\n"
+            "文件已按「原名_苹果_数量 / 原名_安卓_数量」发出。",
+            reply_markup=menu_kb(user_id),
+        )
+        await cleanup_state(state)
+    finally:
+        prog["finished"] = True
+        _COLLISION_BUSY.pop(user_id, None)
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
 
 
 # 导入必须串行：多个文件同时写同一张表会抢锁、拖死数据库

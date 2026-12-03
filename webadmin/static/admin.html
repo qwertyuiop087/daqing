@@ -884,7 +884,7 @@ async function loadMembers(){
       return `<tr>
         <td>${u.id}</td>
         <td>${esc(name)}</td>
-        <td>${u.note?esc(u.note):'<span style="color:var(--ink-3)">—</span>'}</td>
+        <td>${u.note?'🔖 '+esc(u.note):'<span style="color:var(--ink-3)">—</span>'}</td>
         <td>${esc(u.member_text)}${u.expires?'<br><span style="color:var(--ink-2);font-size:12px">'+esc(u.expires)+'</span>':''}</td>
         <td>¥${Number(u.wash_balance).toFixed(4)}</td>
         <td>¥${Number(u.cash_balance||0).toFixed(4)}</td>
@@ -907,7 +907,8 @@ document.addEventListener('click',e=>{
 
 function openAdjust(id,name){
   adjustUserId=id;
-  $('adjust-title').textContent='调整用户：'+name;
+  const cur=CURRENT_NOTES[id]||'';
+  $('adjust-title').textContent='调整用户：'+name+(cur?' · 📝 '+cur:'');
   $('adjust-days').value=0;
   $('adjust-balance').value=0;
   if($('adjust-cash')) $('adjust-cash').value=0;

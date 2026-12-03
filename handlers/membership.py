@@ -2241,6 +2241,61 @@ async def admin_wash_balance_input(message: Message, state: FSMContext, bot: Bot
 
 # ---------------- 小号登录 ----------------
 
+@router.message(Command("备注", "note"))
+async def admin_note_cmd(message: Message):
+    """管理员：查看 / 设置某个用户的备注（后台那个备注字段，同一个）。
+
+    用法：
+    /备注 8253614014          看这个用户的备注和概况
+    /备注 8253614014 老客户    设置备注（发空内容就是清空：/备注 8253614014 -）
+    """
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 2:
+        await message.answer(
+            "📝 <b>用户备注</b>\n\n"
+            "查看：<code>/备注 8253614014</code>\n"
+            "设置：<code>/备注 8253614014 老客户/渠道A</code>\n"
+            "清空：<code>/备注 8253614014 -</code>\n\n"
+            "备注会显示在：后台成员列表、<code>/交付</code> 查单、"
+            "调整余额/天数时发给用户的通知里。",
+            parse_mode="HTML",
+        )
+        return
+
+    key = parts[1].strip()
+    new_note = parts[2].strip() if len(parts) > 2 else None
+    if new_note == "-":
+        new_note = ""
+
+    with SessionLocal() as session:
+        user = find_user(session, key)
+        if user is None:
+            await message.answer(
+                f"❌ 找不到用户 <b>{html.escape(key)}</b>（用户需先使用过机器人）。",
+                parse_mode="HTML",
+            )
+            return
+        if new_note is not None:
+            user.note = str(new_note)[:255]
+            session.commit()
+        note = (user.note or "").strip()
+        uid = user.id
+        member = f"{remaining_days(user)} 天" if is_member(user) else "无会员"
+        wash = float(user.wash_balance or 0)
+        cash = float(user.cash_balance or 0)
+
+    head = f"📝 <b>用户 {uid}</b>\n\n· 会员：{member}\n· 洗数据余额：¥{wash:.4f}\n· 用户余额：¥{cash:.4f}"
+    if new_note is not None:
+        head += f"\n\n✅ 备注已{'清空' if note == '' else '保存'}：{html.escape(note) or '（空）'}"
+    else:
+        head += f"\n\n📝 当前备注：{html.escape(note) if note else '（还没写）'}"
+        head += "\n\n要改就发：<code>/备注 " + str(uid) + " 内容</code>"
+    await message.answer(head, parse_mode="HTML")
+
+
 @router.message(Command("userbot", "小号"))
 async def cmd_userbot(message: Message):
     """小号状态与强制接管（管理员）。"""

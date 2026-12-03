@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.5"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.7"))
 
 
 settings = Settings()
@@ -130,6 +130,21 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-03.7",
+        [
+            "苹果iM撞库加进度条：处理中显示 ██████░░░░ 48% + 阶段 + 已处理/总数 + 已用时间，每 2.5 秒刷新",
+            "撞库的读文件/提号码/查库全部挪进线程池，不再卡住整个机器人（以前大文件一次卡几十秒）",
+            "同一用户重复点击会被直接拦下并提示当前进度，不会重复扣费",
+        ],
+    ),
+    (
+        "2026-12-03.6",
+        [
+            "新增 /备注 命令：/备注 用户ID 查看，/备注 用户ID 内容 设置，末尾加 - 清空（和后台同一个字段）",
+            "后台成员列表的备注加了 🔖 前缀，调整弹窗标题也会显示已有备注，一眼看得见",
+        ],
+    ),
     (
         "2026-12-03.5",
         [
