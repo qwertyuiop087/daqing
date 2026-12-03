@@ -490,18 +490,46 @@ async def members_adjust_api(request: web.Request):
             raise web.HTTPBadRequest(text=str(e))
         detail = "、".join(result.get("changed") or [])
         database.log_audit(session, admin, "member_adjust", f"用户 {user_id}：{detail}")
-    if _bot and (days_delta > 0 or balance_delta > 0):
+    # 通知用户：加钱/加天数叫「到账通知」，扣钱/扣天数叫「账户调整通知」；
+    # 带了备注就把备注一起发过去（老板要求：扣费 10 元的通知里要看到备注）。
+    if _bot and (days_delta or balance_delta or cash_delta):
         parts = []
         if days_delta > 0:
-            parts.append(f"会员 <b>{days_delta}</b> 天")
+            parts.append(f"· 会员 +<b>{days_delta}</b> 天")
+        elif days_delta < 0:
+            parts.append(f"· 会员 −<b>{-days_delta}</b> 天")
         if balance_delta > 0:
-            parts.append(f"洗数据余额 <b>¥{balance_delta:.4f}</b>")
+            parts.append(f"· 洗数据余额 +<b>¥{balance_delta:.4f}</b>")
+        elif balance_delta < 0:
+            parts.append(f"· 洗数据余额 −<b>¥{-balance_delta:.4f}</b>")
+        if cash_delta > 0:
+            parts.append(f"· 用户余额 +<b>¥{cash_delta:.4f}</b>")
+        elif cash_delta < 0:
+            parts.append(f"· 用户余额 −<b>¥{-cash_delta:.4f}</b>")
+
         if parts:
+            plus_only = all(
+                d > 0 for d in (days_delta, balance_delta, cash_delta) if d
+            )
+            title = "🎉 <b>到账通知</b>" if plus_only else "🔔 <b>账户调整通知</b>"
+            head = "管理员为你添加了：" if plus_only else "管理员调整了你的账户："
+            lines = [title, "", head, *parts]
+
+            note_text = (result.get("note") or "").strip()
+            if note_text:
+                lines += ["", f"📝 备注：{note_text}"]
+
+            tail = []
+            if balance_delta:
+                tail.append(f"洗数据余额：¥{float(result.get('wash_balance') or 0):.4f}")
+            if cash_delta:
+                tail.append(f"用户余额：¥{float(result.get('cash_balance') or 0):.4f}")
+            if tail:
+                lines += ["", *tail]
+
             try:
                 await _bot.send_message(
-                    user_id,
-                    "🎉 <b>到账通知</b>\n\n管理员为你添加了：\n" + "\n".join(parts) + "\n\n感谢使用～",
-                    parse_mode="HTML",
+                    user_id, "\n".join(lines), parse_mode="HTML"
                 )
             except Exception:
                 pass

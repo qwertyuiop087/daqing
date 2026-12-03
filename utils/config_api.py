@@ -599,6 +599,7 @@ def adjust_member(
         "member_text": member_text,
         "expires": expires,
         "wash_balance": round(user.wash_balance or 0, 4),
+        "cash_balance": round(user.cash_balance or 0, 4),
         "note": user.note or "",
         "changed": changed,
     }

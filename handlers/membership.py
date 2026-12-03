@@ -757,14 +757,16 @@ async def admin_add_input(message: Message, state: FSMContext, bot: Bot):
             await message.answer(f"❌ 找不到用户 <b>{html.escape(key)}</b>（用户需先使用过机器人）。")
             return
         text = add_user_days(session, user, days)
-        if user.note:
+        note_text = (user.note or "").strip()
+        if note_text:
             # 备注跟着走：管理员每次动这个用户都能看到自己之前写的备注
-            text += f"\n📝 备注：{html.escape(user.note)}"
+            text += f"\n📝 备注：{html.escape(note_text)}"
         notify_text = (
             "🎉 <b>会员到账通知</b>\n\n"
             f"管理员为你增加了 <b>{days} 天</b> 会员时长！\n"
             f"当前会员到期时间：<b>{beijing_str(user.membership_expires_at)}</b>（北京时间）\n\n"
-            "感谢你的使用，祝你愉快～"
+            + (f"📝 备注：{html.escape(note_text)}\n\n" if note_text else "")
+            + "感谢你的使用，祝你愉快～"
         )
     await message.answer(text)
     # 通知用户本人（用户屏蔽机器人时静默忽略）
@@ -789,7 +791,7 @@ async def admin_deduct_start(cq: CallbackQuery, state: FSMContext):
 
 
 @router.message(AdminStates.adjust_deduct, F.text)
-async def admin_deduct_input(message: Message, state: FSMContext):
+async def admin_deduct_input(message: Message, state: FSMContext, bot: Bot):
     if not is_admin(message.from_user.id):
         await message.answer("⛔ 无权限")
         await cleanup_state(state)
@@ -805,7 +807,21 @@ async def admin_deduct_input(message: Message, state: FSMContext):
             await message.answer(f"❌ 找不到用户 <b>{html.escape(key)}</b>（用户需先使用过机器人）。")
             return
         text = deduct_user_days(session, user, days)
+        note_text = (user.note or "").strip()
+        if note_text:
+            text += f"\n📝 备注：{html.escape(note_text)}"
+        user_tg_id = user.id
     await message.answer(text)
+    # 也通知用户本人一声（带备注），屏蔽了机器人就静默跳过
+    notice = (
+        "🔔 <b>会员调整通知</b>\n\n"
+        f"管理员扣除了你 <b>{days}</b> 天会员时长。\n"
+        + (f"\n📝 备注：{html.escape(note_text)}\n" if note_text else "")
+    )
+    try:
+        await bot.send_message(user_tg_id, notice, parse_mode="HTML")
+    except Exception:
+        pass
     await cleanup_state(state)
 
 

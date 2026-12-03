@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.4"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.5"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-03.5",
+        [
+            "调整通知带上备注：后台扣 ¥10 / 加天数，发给用户的通知里会多一行「📝 备注：…」",
+            "扣钱也发通知了（以前只通知加钱），标题区分「到账通知 / 账户调整通知」，末尾附调整后余额",
+        ],
+    ),
     (
         "2026-12-03.4",
         [
