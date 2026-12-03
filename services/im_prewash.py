@@ -227,6 +227,7 @@ def split_files(files: list, workdir: str) -> dict:
     android_all: list[str] = []
     used_names: set = set()
     apple_total = 0
+    apple_all: list[str] = []
     phone_total = 0
 
     for idx, f in enumerate(files):
@@ -248,6 +249,7 @@ def split_files(files: list, workdir: str) -> dict:
         android = [p for p in phones if kinds.get(p) != "苹果"]
         bill_lines = len(phones)
         apple_total += len(apple)
+        apple_all.extend(apple)
         android_all.extend(android)
         del phones
         if apple:
@@ -283,6 +285,7 @@ def split_files(files: list, workdir: str) -> dict:
 
     return {
         "apple_files": apple_files,
+        "apple": list(dict.fromkeys(apple_all)),
         "android_files": android_files,
         "android": android_all,
         "stats": {
@@ -308,6 +311,98 @@ def _paths(code: str) -> tuple[str, str, str]:
         os.path.join(STATE_DIR, f"{code}.pre.txt"),
         os.path.join(STATE_DIR, f"{code}.post.txt"),
     )
+
+
+def _sent_path(code: str) -> str:
+    return os.path.join(STATE_DIR, f"{code}.sent.txt")
+
+
+def _got_path(code: str) -> str:
+    return os.path.join(STATE_DIR, f"{code}.got.txt")
+
+
+# ---------------- 降级对账：送群的苹果 vs 群里判定的苹果 ----------------
+
+def save_sent(code: str, phones: list) -> int:
+    """记下这一批**实际送群**的号码（本地库判定为苹果的那部分）。
+
+    有了它才能算「群里到底否掉了哪些」：送群的减去回来的苹果，
+    剩下的就是被否掉的 —— 不依赖群里是否单独回一份「安卓」结果。
+    """
+    code = _safe_code(code)
+    if not code:
+        return 0
+    items = list(dict.fromkeys(p for p in (phones or []) if p))
+    if not items:
+        return 0
+    try:
+        _ensure_dir()
+        _write_lines(_sent_path(code), items)
+        return len(items)
+    except Exception as e:
+        print(f"[im-pre] 记录送群号码失败 {code}: {e}")
+        return 0
+
+
+def add_got(code: str, phones: list) -> int:
+    """记下群里**判定成苹果**、已经回到我们手上的号码（可多次累加）。"""
+    code = _safe_code(code)
+    if not code:
+        return 0
+    items = [p for p in (phones or []) if p]
+    if not items:
+        return 0
+    try:
+        _ensure_dir()
+        path = _got_path(code)
+        existing = set(_read_lines(path)) if os.path.exists(path) else set()
+        new = [p for p in dict.fromkeys(items) if p not in existing]
+        if new:
+            with open(path, "a", encoding="utf-8") as fh:
+                for p in new:
+                    fh.write(p + "\n")
+        return len(new)
+    except Exception as e:
+        print(f"[im-pre] 记录已回苹果失败 {code}: {e}")
+        return 0
+
+
+def reconcile_rejects(code: str) -> dict:
+    """算出「送群了但没回成苹果」的号码：这些就是该降级的。
+
+    返回 {"sent": N, "got": M, "rejects": [...], "unexpected": [...]}；
+    unexpected 是「回来的苹果里有、但我们没送过的号」——出现这种情况说明数据对不上
+    （混了任务、或者号被改过），调用方应当跳过这次降级。
+    """
+    code = _safe_code(code)
+    if not code:
+        return {"sent": 0, "got": 0, "rejects": [], "unexpected": []}
+    sent_path = _sent_path(code)
+    if not os.path.exists(sent_path):
+        return {"sent": 0, "got": 0, "rejects": [], "unexpected": []}
+    sent = _read_lines(sent_path)
+    sent_set = set(sent)
+    got = set(_read_lines(_got_path(code))) if os.path.exists(_got_path(code)) else set()
+    rejects = [p for p in sent if p not in got]
+    unexpected = [p for p in got if p not in sent_set]
+    return {
+        "sent": len(sent),
+        "got": len(got),
+        "rejects": rejects,
+        "unexpected": unexpected,
+    }
+
+
+def clear_rejects(code: str) -> None:
+    """降级完把对账文件删掉，避免下次重复处理。"""
+    code = _safe_code(code)
+    if not code:
+        return
+    for path in (_sent_path(code), _got_path(code)):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _ensure_dir() -> None:

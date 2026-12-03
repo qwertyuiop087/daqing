@@ -416,6 +416,8 @@ async def _im_finalize_later(bot, code: str) -> None:
     try:
         await asyncio.sleep(IM_FINALIZE_QUIET_SECONDS)
         await _send_im_android_total(bot, code)
+        # 结果齐了：算一下「送群了但没回成苹果」的号码，从苹果降级成安卓
+        await _reconcile_rejected_apples(code)
     except asyncio.CancelledError:
         return
     except Exception as e:
@@ -423,6 +425,46 @@ async def _im_finalize_later(bot, code: str) -> None:
     finally:
         if _im_finalize_tasks.get(code) is me:
             _im_finalize_tasks.pop(code, None)
+
+
+async def _reconcile_rejected_apples(code: str) -> None:
+    """送群苹果 − 群里回来的苹果 = 被否掉的号 → 库里降级成安卓。
+
+    比「等群里单独回一份安卓结果」可靠：群里只回苹果也能算出来。
+    """
+    try:
+        with SessionLocal() as session:
+            flag = (get_config(session, "im_prewash_downgrade", "1") or "1").strip().lower()
+        if flag in ("0", "false", "off", "no", "关", "关闭"):
+            return
+        stat = await asyncio.to_thread(im_prewash.reconcile_rejects, code)
+        rejects = stat.get("rejects") or []
+        if not rejects:
+            return
+        if not stat.get("got"):
+            # 一个苹果都没回来（结果没解析出来/下载失败）：不能把整批都判成“被否”，
+            # 那样会把好号全降级。宁可这次不降，等下次再对账。
+            print(f"[im-pre] {code} 对账跳过：没有记录到回来的苹果")
+            return
+        if stat.get("unexpected"):
+            # 回来的号里有我们没送过的 → 数据对不上，跳过，别误降级
+            print(
+                f"[im-pre] {code} 对账跳过：有 {len(stat['unexpected']):,} 个"
+                "回来的号不在送群名单里"
+            )
+            return
+        print(
+            f"[im-pre] {code} 对账：送群 {stat['sent']:,} / 回来苹果 {stat['got']:,}"
+            f" → 被否 {len(rejects):,}"
+        )
+        res = await asyncio.to_thread(_downgrade_rejected_apples, rejects)
+        if res.get("downgraded"):
+            print(
+                f"[im-lib] {code} 对账降级 {res['downgraded']:,} 个（苹果→安卓）"
+            )
+        await asyncio.to_thread(im_prewash.clear_rejects, code)
+    except Exception as e:
+        print(f"[im-pre] 对账降级失败 {code}: {e}")
 
 
 async def _send_im_android_total(bot, code: str) -> None:
@@ -2936,6 +2978,13 @@ async def _wash_submit_impl(
             f"[im-pre] {random_code} 撞库安卓 {stats['android']:,} 个，"
             f"状态{'已登记' if ok_state else '登记失败'}"
         )
+        # 记下「送群的苹果号码」：以后用「送的 − 回来的苹果」算出被否掉的那批，
+        # 这样即使群里只回一份苹果、不回安卓结果，也能降级。
+        saved_sent = await asyncio.to_thread(
+            im_prewash.save_sent, random_code, prewash.get("apple") or []
+        )
+        if saved_sent:
+            print(f"[im-pre] {random_code} 已登记送群苹果 {saved_sent:,} 个（降级对账用）")
 
     # 文案保持原样（用户要求别在提交成功的消息里加撞库解释）
     await _edit_or_answer(
@@ -3092,6 +3141,9 @@ async def alt_user_reply(message: Message, bot: Bot):
                 is_android = False
 
         if not is_android:
+            if phones is None:
+                # 要拿回传的苹果号码做「送群 − 回来」对账，所以这里也取一次
+                phones = await _download_result_phones(bot, doc)
             ok = await _send_document_retry(
                 bot,
                 user_id,
@@ -3112,6 +3164,14 @@ async def alt_user_reply(message: Message, bot: Bot):
             )
             # 洗完的苹果自动入库：下次别人送来同样的号，本地撞库直接命中
             await _remember_washed_apples(bot, doc, random_code, phones)
+            # 记下「群里判定成苹果、已经回来了」的号码，用于算被否掉的那批
+            if phones:
+                try:
+                    await asyncio.to_thread(
+                        im_prewash.add_got, random_code, phones
+                    )
+                except Exception as e:
+                    print(f"[im-pre] 记录已回苹果失败：{e}")
         else:
             print(f"🧮 安卓那份先收着，等结果齐了合成「安卓合计」再发: {filename}")
 
