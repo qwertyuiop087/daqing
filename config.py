@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.3"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.4"))
 
 
 settings = Settings()
@@ -131,10 +131,10 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
     (
-        "2026-12-03.3",
+        "2026-12-03.4",
         [
-            "后台「调整用户」新增备注：写了以后成员列表有备注列、可按备注搜索、机器人动这个用户时会带上备注",
-            "/交付 查任务时也会显示该用户的备注；备注最长 255 字，留空表示不改、填内容覆盖",
+            "「提交记录已随任务结算清理」单独说明，不再让人误以为任务码错了",
+            "结论区分「有消息ID可实查」和「老任务无消息ID只能看服务端记录」，避免把服务端记录当成 100% 送达证明",
         ],
     ),
     (

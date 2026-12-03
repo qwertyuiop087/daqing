@@ -3223,8 +3223,11 @@ def _delivery_report_parts(code: str) -> tuple[list[str], list[dict]]:
             f"¥{float(meta.get('cost') or 0):.4f}"
         )
         lines.append(f"· 提交时间：{_when(meta.get('ts'))}")
+    elif user_id != "?":
+        # 任务结算完会删掉 wash_meta，这是正常现象，别让人以为码错了
+        lines.append("· 提交记录：已随任务结算清理（正常现象）")
     else:
-        lines.append("· （没有提交记录：任务码可能不对，或数据已过期）")
+        lines.append("· （查不到这个任务：任务码可能不对，或数据已过期）")
 
     lines.append(f"· 服务端记录：<b>{sent_counts}</b> 个结果已投递（日志 {len(file_rows)} 条）")
     for row in file_rows[:12]:
@@ -3257,8 +3260,13 @@ def _delivery_report_parts(code: str) -> tuple[list[str], list[dict]]:
         verdict = "⚠️ 有回传记录但一个都没发出去（补发扫描每 60 秒会重试一次）"
     elif pending:
         verdict = "🔸 部分已送达，任务还没结算完（等剩余结果回传）"
+    elif not any(f.get("msg_id") for f in files):
+        verdict = (
+            "✅ 服务端记录：都已发出（但这单没有消息 ID，没法去 Telegram 实查；"
+            "新任务会自动存，到时候能实查）"
+        )
     else:
-        verdict = "✅ 服务端记录：所有已回传的结果都发出去了"
+        verdict = "✅ 服务端记录：所有已回传的结果都发出去了（见下面 Telegram 实查）"
     lines.append("")
     lines.append(verdict)
     return lines, files
