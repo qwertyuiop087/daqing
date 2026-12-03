@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-02.4"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.1"))
 
 
 settings = Settings()
@@ -130,6 +130,14 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-03.1",
+        [
+            "新增 /交付 <任务码>（别名 /delivery /查交付）：查某个洗数据任务发没发出去、发了几份、哪份没发",
+            "不带参数时列出最近 10 个任务码，方便照着查",
+            "投递成功时额外记一条可读日志（wash_file:{码}:{摘要} = 文件名+时间），跟着任务过期一起清",
+        ],
+    ),
     (
         "2026-12-02.4",
         [

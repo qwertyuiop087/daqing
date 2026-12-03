@@ -1296,7 +1296,9 @@ def get_washed_breakdown(session) -> tuple[int, int]:
     if expired_codes:
         for row in session.scalars(
             select(AppConfig).where(
-                AppConfig.key.like("wash_sent:%") | AppConfig.key.like("im_prewash_sent:%")
+                AppConfig.key.like("wash_sent:%")
+                | AppConfig.key.like("im_prewash_sent:%")
+                | AppConfig.key.like("wash_file:%")
             )
         ):
             key = row.key or ""

@@ -233,6 +233,21 @@ def _remember_delivery(code: str, key: str) -> None:
             if get_config(session, row_key, ""):
                 return
             set_config(session, row_key, "1")
+            # 再记一条人能看懂的日志：哪个结果文件、什么时候发出去的。
+            # 去重键是 sha1 摘要，光看它没法回答「这份文件到底发了没」。
+            try:
+                import time as _time
+
+                set_config(
+                    session,
+                    f"wash_file:{code}:{row_key.rsplit(':', 1)[-1]}",
+                    json.dumps(
+                        {"key": key, "ts": _time.time(), "ok": 1},
+                        ensure_ascii=False,
+                    ),
+                )
+            except Exception:
+                pass
     except Exception:
         # 并发写同一个键时可能撞唯一约束，说明别的任务已经记过了，忽略即可
         pass
@@ -2997,6 +3012,167 @@ async def alt_user_reply(message: Message, bot: Bot):
         except Exception:
             pass
         return
+
+
+@router.message(Command("交付", "delivery", "查交付"))
+async def wash_delivery_query(message: Message):
+    """管理员：查某个任务（随机码）的结果到底发出去没有。
+
+    不带参数时列出最近 10 个任务，方便照着码查。
+    """
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    code = parts[1].strip().lstrip("#") if len(parts) > 1 else ""
+
+    if not code:
+        await message.answer(
+            "🔎 <b>查交付</b>\n\n"
+            "用法：<code>/交付 4klbOa</code>"
+            "（任务随机码，就是结果文件名开头那串）\n\n"
+            f"{await asyncio.to_thread(_recent_tasks_text)}",
+            parse_mode="HTML",
+        )
+        return
+
+    if not re.fullmatch(r"[A-Za-z0-9]{5,10}", code):
+        await message.answer("⚠️ 任务码格式不对，应该是 5~10 位字母数字。")
+        return
+
+    await message.answer(
+        await asyncio.to_thread(_delivery_report_text, code), parse_mode="HTML"
+    )
+
+
+def _recent_tasks_text(limit: int = 10) -> str:
+    """最近若干个洗数据任务（按 wash_code 里的时间戳倒序）。"""
+    import datetime as _dt
+
+    from database import AppConfig
+
+    rows: list[tuple[float, str, str]] = []
+    try:
+        with SessionLocal() as session:
+            for row in session.scalars(
+                select(AppConfig).where(AppConfig.key.like("wash_code:%"))
+            ):
+                key = row.key or ""
+                code = key.split(":", 1)[-1]
+                parts = (row.value or "").split(":")
+                ts = float(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 0.0
+                rows.append((ts, code, parts[0] if parts else ""))
+    except Exception as e:
+        return f"⚠️ 读取任务列表失败：{type(e).__name__}"
+    if not rows:
+        return "（还没有洗数据任务）"
+    rows.sort(reverse=True)
+    out = ["<b>最近任务</b>（时间 · 任务码 · 用户）"]
+    for ts, code, uid in rows[:limit]:
+        when = _dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "—"
+        out.append(f"· {when} · <code>{code}</code> · {uid or '?'}")
+    return "\n".join(out)
+
+
+def _delivery_report_text(code: str) -> str:
+    """一个任务交付情况的完整说明：谁、提交了什么、发了几个、还差什么。"""
+    import datetime as _dt
+
+    from sqlalchemy import func as _func
+
+    from database import AppConfig, get_config
+
+    with SessionLocal() as session:
+        owner = get_config(session, f"wash_code:{code}", "")
+        meta_raw = get_config(session, f"wash_meta:{code}", "")
+        pending = get_config(session, f"wash_pending:{code}", "")
+        sent_counts = int(
+            session.scalar(
+                select(_func.count())
+                .select_from(AppConfig)
+                .where(AppConfig.key.like(f"wash_sent:{code}:%"))
+            )
+            or 0
+        )
+        file_rows = list(
+            session.scalars(
+                select(AppConfig)
+                .where(AppConfig.key.like(f"wash_file:{code}:%"))
+                .order_by(AppConfig.key)
+            )
+        )
+        prog = int(
+            session.scalar(
+                select(_func.count())
+                .select_from(AppConfig)
+                .where(AppConfig.key.like(f"wash_prog:{code}:%"))
+            )
+            or 0
+        )
+
+    user_id = (owner.split(":")[0] if owner else "") or "?"
+    meta: dict = {}
+    try:
+        meta = json.loads(meta_raw) if meta_raw else {}
+    except Exception:
+        meta = {}
+
+    def _when(ts) -> str:
+        try:
+            return _dt.datetime.fromtimestamp(float(ts)).strftime("%m-%d %H:%M:%S")
+        except Exception:
+            return "—"
+
+    lines = [f"🔎 <b>任务 {code}</b>", "", f"· 用户：<code>{user_id}</code>"]
+    if meta:
+        lines.append(
+            f"· 类型：{html.escape(str(meta.get('service') or '?'))}｜"
+            f"提交 {int(meta.get('files') or 0)} 个文件 / "
+            f"{int(meta.get('lines') or 0):,} 行 / "
+            f"¥{float(meta.get('cost') or 0):.4f}"
+        )
+        lines.append(f"· 提交时间：{_when(meta.get('ts'))}")
+    else:
+        lines.append("· （没有提交记录：任务码可能不对，或数据已过期）")
+
+    lines.append(f"· 已投递结果文件：<b>{sent_counts}</b> 个（日志 {len(file_rows)} 条）")
+    for row in file_rows[:12]:
+        try:
+            data = json.loads(row.value or "{}")
+            name = str(data.get("key") or "").split("|")[0]
+            lines.append(
+                f"   - <code>{html.escape(name)}</code> ✅ {_when(data.get('ts'))}"
+            )
+        except Exception:
+            continue
+    if len(file_rows) > 12:
+        lines.append(f"   - … 还有 {len(file_rows) - 12} 个")
+
+    lines.append(f"· 进度推送记录：{prog} 条")
+    if pending:
+        bits = pending.split(":")
+        lines.append(f"· 结算：<b>未完待续</b>（剩余 {bits[2] if len(bits) > 2 else '?'}）")
+
+    if not meta and not sent_counts:
+        verdict = "❓ 查不到这个任务（码错了，或超过保留期被清掉）"
+    elif sent_counts == 0 and prog == 0:
+        verdict = "⏳ 还没收到任何结果（可能仍在洗，或群里没回传）"
+    elif sent_counts == 0:
+        verdict = "⚠️ 有回传记录但一个都没发出去（补发扫描每 60 秒会重试一次）"
+    elif pending:
+        verdict = "🔸 部分已送达，任务还没结算完（等剩余结果回传）"
+    else:
+        verdict = "✅ 已送达（所有已回传的结果都发到用户手里了）"
+    lines += [
+        "",
+        verdict,
+        "",
+        "<i>「已投递」= 结果文件成功发到用户聊天；"
+        "没发出去的重试由补发扫描负责。</i>",
+    ]
+    return "\n".join(lines)
 
 
 @router.message(Command("resend", "补发"))
