@@ -3188,6 +3188,17 @@ def _delivery_report_parts(code: str) -> tuple[list[str], list[dict]]:
         )
 
     user_id = (owner.split(":")[0] if owner else "") or "?"
+    # 带上管理员给这个用户写的备注，查单时一眼知道是谁
+    user_note = ""
+    try:
+        if user_id.isdigit():
+            from database import User as _User
+
+            with SessionLocal() as session:
+                u = session.get(_User, int(user_id))
+                user_note = (u.note or "") if u is not None else ""
+    except Exception:
+        user_note = ""
     meta: dict = {}
     try:
         meta = json.loads(meta_raw) if meta_raw else {}
@@ -3202,6 +3213,8 @@ def _delivery_report_parts(code: str) -> tuple[list[str], list[dict]]:
 
     files: list[dict] = []
     lines = [f"🔎 <b>任务 {code}</b>", "", f"· 用户：<code>{user_id}</code>"]
+    if user_note:
+        lines.append(f"· 备注：{html.escape(user_note)}")
     if meta:
         lines.append(
             f"· 类型：{html.escape(str(meta.get('service') or '?'))}｜"

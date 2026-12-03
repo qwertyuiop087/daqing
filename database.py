@@ -87,6 +87,7 @@ class User(Base):
     cash_balance: Mapped[float] = mapped_column(default=0.0)  # 用户余额（元，可提现）
     inviter_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # 邀请人 tg id
     invite_code: Mapped[str] = mapped_column(String(16), default="", index=True)  # 自己的邀请码
+    note: Mapped[str] = mapped_column(String(255), default="")  # 管理员备注（到处显示）
 
 
 class CardKey(Base):
@@ -643,6 +644,10 @@ def _auto_migrate() -> None:
         if "cash_balance" not in cols:
             with engine.connect() as conn:
                 conn.execute(text("ALTER TABLE users ADD COLUMN cash_balance FLOAT DEFAULT 0.0"))
+                conn.commit()
+        if "note" not in cols:
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE users ADD COLUMN note VARCHAR(255) DEFAULT ''"))
                 conn.commit()
 
 

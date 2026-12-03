@@ -757,6 +757,9 @@ async def admin_add_input(message: Message, state: FSMContext, bot: Bot):
             await message.answer(f"❌ 找不到用户 <b>{html.escape(key)}</b>（用户需先使用过机器人）。")
             return
         text = add_user_days(session, user, days)
+        if user.note:
+            # 备注跟着走：管理员每次动这个用户都能看到自己之前写的备注
+            text += f"\n📝 备注：{html.escape(user.note)}"
         notify_text = (
             "🎉 <b>会员到账通知</b>\n\n"
             f"管理员为你增加了 <b>{days} 天</b> 会员时长！\n"

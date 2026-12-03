@@ -474,13 +474,18 @@ async def members_adjust_api(request: web.Request):
         raise web.HTTPBadRequest(text="数值格式错误")
     if abs(days_delta) > 365000 or abs(balance_delta) > 1e9 or abs(cash_delta) > 1e9:
         raise web.HTTPBadRequest(text="调整数值超出允许范围")
+    note = data.get("note", None)
+    if note is not None:
+        note = str(note)[:255]
     if not user_id:
         raise web.HTTPBadRequest(text="缺少用户")
-    if not days_delta and not balance_delta and not cash_delta:
+    if not days_delta and not balance_delta and not cash_delta and note is None:
         raise web.HTTPBadRequest(text="调整值不能为空")
     with database.SessionLocal() as session:
         try:
-            result = config_api.adjust_member(session, user_id, days_delta, balance_delta, cash_delta)
+            result = config_api.adjust_member(
+                session, user_id, days_delta, balance_delta, cash_delta, note=note
+            )
         except ValueError as e:
             raise web.HTTPBadRequest(text=str(e))
         detail = "、".join(result.get("changed") or [])

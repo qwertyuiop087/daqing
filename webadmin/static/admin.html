@@ -429,7 +429,7 @@ table{min-width:100%}
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>用户</th><th>会员</th><th>洗数据余额</th><th>用户余额</th><th>高级券</th><th>操作</th></tr></thead>
+            <thead><tr><th>ID</th><th>用户</th><th>备注</th><th>会员</th><th>洗数据余额</th><th>用户余额</th><th>高级券</th><th>操作</th></tr></thead>
             <tbody id="member-rows"><tr><td colspan="6" style="color:var(--ink-2)">加载中</td></tr></tbody>
           </table>
         </div>
@@ -717,6 +717,8 @@ table{min-width:100%}
   <input id="adjust-balance" type="number" step="0.0001" value="0">
   <label>用户余额（可提现；正数增加，负数扣减，单位元）</label>
   <input id="adjust-cash" type="number" step="0.0001" value="0">
+  <label>备注（会显示在成员列表 / 账单 / 机器人里，留空表示不改）</label>
+  <input id="adjust-note" type="text" maxlength="255" placeholder="例如：老客户 / 渠道A / 已核对身份证">
   <div class="row">
     <button onclick="doAdjust()">保存</button>
     <button class="ghost" onclick="document.getElementById('adjust-dialog').close()">取消</button>
@@ -869,16 +871,20 @@ async function reset(key){
 
 const esc=t=>String(t??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
 let adjustUserId=null;
+let CURRENT_NOTES={};
 
 async function loadMembers(){
   const q=$('member-q').value.trim();
   try{
     const d=await api('/api/members?q='+encodeURIComponent(q));
+    CURRENT_NOTES={};
     const rows=d.items.map(u=>{
+      CURRENT_NOTES[u.id]=u.note||'';
       const name=[u.username?'@'+u.username:'',u.first_name].filter(Boolean).join(' / ')||String(u.id);
       return `<tr>
         <td>${u.id}</td>
         <td>${esc(name)}</td>
+        <td>${u.note?esc(u.note):'<span style="color:var(--ink-3)">—</span>'}</td>
         <td>${esc(u.member_text)}${u.expires?'<br><span style="color:var(--ink-2);font-size:12px">'+esc(u.expires)+'</span>':''}</td>
         <td>¥${Number(u.wash_balance).toFixed(4)}</td>
         <td>¥${Number(u.cash_balance||0).toFixed(4)}</td>
@@ -886,7 +892,7 @@ async function loadMembers(){
         <td><button class="ghost adjust-btn" style="height:32px;padding:0 12px" data-id="${u.id}" data-name="${esc(name)}">调整</button></td>
       </tr>`;
     }).join('');
-    $('member-rows').innerHTML=rows||'<tr><td colspan="7" style="color:var(--ink-2)">没有找到用户</td></tr>';
+    $('member-rows').innerHTML=rows||'<tr><td colspan="8" style="color:var(--ink-2)">没有找到用户</td></tr>';
   }catch(e){toast(e.message,false);}
 }
 
@@ -905,6 +911,7 @@ function openAdjust(id,name){
   $('adjust-days').value=0;
   $('adjust-balance').value=0;
   if($('adjust-cash')) $('adjust-cash').value=0;
+  if($('adjust-note')) $('adjust-note').value=CURRENT_NOTES[id]||'';
   document.getElementById('adjust-dialog').showModal();
 }
 
@@ -912,9 +919,10 @@ async function doAdjust(){
   const days=parseInt($('adjust-days').value||'0');
   const balance=parseFloat($('adjust-balance').value||'0');
   const cash=parseFloat(($('adjust-cash')?.value)||'0');
-  if(!days&&!balance&&!cash){toast('请填写调整数值',false);return;}
+  const note=$('adjust-note')?$('adjust-note').value:null;
+  if(!days&&!balance&&!cash&&(note===null||note.trim()==='')){toast('请填写调整数值或备注',false);return;}
   try{
-    const d=await api('/api/members/adjust',{method:'POST',body:JSON.stringify({user_id:adjustUserId,days_delta:days,balance_delta:balance,cash_delta:cash})});
+    const d=await api('/api/members/adjust',{method:'POST',body:JSON.stringify({user_id:adjustUserId,days_delta:days,balance_delta:balance,cash_delta:cash,note:note})});
     toast((d.result.changed||[]).join('，')||'已保存');
     document.getElementById('adjust-dialog').close();
     loadMembers();

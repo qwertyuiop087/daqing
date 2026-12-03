@@ -450,6 +450,7 @@ def search_members(session, q: str = "", limit: int = 100) -> list[dict]:
                 or_(
                     database.User.username.ilike(like),
                     database.User.first_name.ilike(like),
+                    database.User.note.ilike(like),   # 备注也能搜到人
                 )
             )
     users = list(session.scalars(query.limit(limit)))
@@ -472,6 +473,7 @@ def search_members(session, q: str = "", limit: int = 100) -> list[dict]:
                 "wash_balance": round(u.wash_balance or 0, 4),
                 "cash_balance": round(u.cash_balance or 0, 4),
                 "lottery_tickets": int(u.lottery_tickets or 0),
+                "note": u.note or "",
             }
         )
     return out
@@ -483,9 +485,11 @@ def adjust_member(
     days_delta: int = 0,
     balance_delta: float = 0.0,
     cash_delta: float = 0.0,
+    note: str | None = None,
 ) -> dict:
-    """调整用户会员天数 / 洗数据余额 / 用户余额。正数增加、负数扣减。
+    """调整用户会员天数 / 洗数据余额 / 用户余额，并可顺带写备注。
 
+    正数增加、负数扣减；note 传 None 表示不动备注，传空字符串表示清空备注。
     天数扣到 0 以下按到期处理；余额扣减时不足会抛 ValueError。
     洗数据余额变动写 WashOrder 账单；用户余额变动写 CashTransaction 流水。
     返回调整后的用户状态。
@@ -575,6 +579,14 @@ def adjust_member(
             session.commit()
             changed.append(f"用户余额 -¥{need:.4f}")
 
+    # 备注：None = 不动，'' = 清空，其它 = 覆盖（超长截断，避免把库写爆）
+    if note is not None:
+        clean_note = str(note).strip()[:255]
+        if clean_note != (user.note or ""):
+            user.note = clean_note
+            session.commit()
+            changed.append("备注：" + (clean_note or "（已清空）"))
+
     now = database.utcnow()
     if user.membership_expires_at and user.membership_expires_at > now:
         member_text = f"{database.remaining_days(user)} 天"
@@ -587,6 +599,7 @@ def adjust_member(
         "member_text": member_text,
         "expires": expires,
         "wash_balance": round(user.wash_balance or 0, 4),
+        "note": user.note or "",
         "changed": changed,
     }
 
