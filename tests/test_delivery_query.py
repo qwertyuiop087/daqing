@@ -47,17 +47,17 @@ class TestDeliveryQuery(unittest.TestCase):
         w._remember_delivery("Ab12Cd3", "Ab12Cd3_2.4-苹果-10489.txt|uniq1")
         w._remember_delivery("Ab12Cd3", "2.4_安卓_13614.txt|uniq2")
         text = w._delivery_report_text("Ab12Cd3")
-        self.assertIn("已投递结果文件：<b>2</b>", text)
+        self.assertIn("服务端记录：<b>2</b>", text)
         self.assertIn("Ab12Cd3_2.4-苹果-10489.txt", text)
         self.assertIn("2.4_安卓_13614.txt", text)
-        self.assertIn("✅ 已送达", text)
+        self.assertIn("✅ 服务端记录", text)
         self.assertIn("123456", text)
 
     def test_shows_pending_when_nothing_delivered(self):
         self._meta("Zz99Yy8")
         text = w._delivery_report_text("Zz99Yy8")
-        self.assertIn("已投递结果文件：<b>0</b>", text)
-        self.assertIn("还没收到任何结果", text)
+        self.assertIn("服务端记录：<b>0</b>", text)
+        self.assertIn("服务端没有收到任何结果", text)
 
     def test_unknown_code(self):
         text = w._delivery_report_text("Nope123")
@@ -80,6 +80,61 @@ class TestDeliveryQuery(unittest.TestCase):
         data = json.loads(all_rows[0].value)
         self.assertEqual(data["key"].split("|")[0], "某名单_苹果_5.txt")
         self.assertIn("ts", data)
+
+
+class TestTelegramProbe(unittest.TestCase):
+    """实查部分：拿 message_id 去 Telegram 试一下消息还在不在。"""
+
+    class _Bot:
+        def __init__(self, mode):
+            self.mode = mode
+
+        async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+            from aiogram.exceptions import TelegramBadRequest
+
+            if self.mode == "ok":
+                return True
+            if self.mode == "not_modified":
+                raise TelegramBadRequest(method=None, message="Bad Request: message is not modified")
+            if self.mode == "gone":
+                raise TelegramBadRequest(
+                    method=None, message="Bad Request: message to edit not found"
+                )
+            if self.mode == "blocked":
+                raise TelegramBadRequest(
+                    method=None, message="Forbidden: bot was blocked by the user"
+                )
+            raise RuntimeError("boom")
+
+    def test_probe_alive(self):
+        import asyncio
+
+        out = asyncio.run(w._probe_message(self._Bot("ok"), 1, 2))
+        self.assertIn("还在", out)
+
+    def test_probe_not_modified_counts_as_alive(self):
+        import asyncio
+
+        out = asyncio.run(w._probe_message(self._Bot("not_modified"), 1, 2))
+        self.assertIn("还在", out)
+
+    def test_probe_message_deleted(self):
+        import asyncio
+
+        out = asyncio.run(w._probe_message(self._Bot("gone"), 1, 2))
+        self.assertIn("找不到这条消息", out)
+
+    def test_probe_blocked(self):
+        import asyncio
+
+        out = asyncio.run(w._probe_message(self._Bot("blocked"), 1, 2))
+        self.assertIn("拉黑", out)
+
+    def test_probe_other_error(self):
+        import asyncio
+
+        out = asyncio.run(w._probe_message(self._Bot("boom"), 1, 2))
+        self.assertIn("实查失败", out)
 
 
 if __name__ == "__main__":

@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.2"))
 
 
 settings = Settings()
@@ -131,9 +131,17 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
     (
+        "2026-12-03.2",
+        [
+            "/交付 现在会**真去 Telegram 实查**：拿发送时的 message_id 探一下那条消息还在不在客户聊天里",
+            "实查结论分四种：消息还在 / 找不到（被删或没发进去）/ 用户拉黑 / 查询失败",
+            "发结果时把 message_id 和 chat_id 一起记进交付日志；老任务没有 message_id 就标注「实查跳过」",
+        ],
+    ),
+    (
         "2026-12-03.1",
         [
-            "新增 /交付 <任务码>（别名 /delivery /查交付）：查某个洗数据任务发没发出去、发了几份、哪份没发",
+            "新增 /交付 <任务码>（别名 /delivery /查交付）：查某个洗数据任务发没发出去、发了几份",
             "不带参数时列出最近 10 个任务码，方便照着查",
             "投递成功时额外记一条可读日志（wash_file:{码}:{摘要} = 文件名+时间），跟着任务过期一起清",
         ],

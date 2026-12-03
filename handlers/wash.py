@@ -106,19 +106,24 @@ def gen_wash_code() -> str:
 wash_reply_router = Router(name="wash_reply")
 
 
-async def _send_document_retry(bot, chat_id: int, document, caption: str, attempts: int = 3) -> bool:
-    """把结果文件发给用户，带重试。
+async def _send_document_retry(bot, chat_id: int, document, caption: str, attempts: int = 3):
+    """把结果文件发给用户，带重试。成功返回 Telegram 的 Message（失败返回 None）。
 
-    同一任务的多个结果文件几乎同时回传，连续发送偶尔会触发 Telegram
-    限流（429）或网络抖动；这里自动等待重试，避免文件静默丢失。
+    返回 Message 是为了**事后实查**：机器人可以拿 message_id 去跟 Telegram 核对
+    「这条消息还在不在」，而不是只看我们自己服务器上的记录。
+    调用方按布尔值用也没问题（Message 为真、None 为假）。
     """
     from aiogram.exceptions import TelegramRetryAfter
 
     delay = 2.0
     for i in range(attempts):
         try:
-            await bot.send_document(chat_id=chat_id, document=document, caption=caption)
-            return True
+            msg = await bot.send_document(
+                chat_id=chat_id, document=document, caption=caption
+            )
+            # 正常返回 Message；万一上层包了一层返回 None，也按「发成功」处理
+            # （没抛异常就是发出去了），否则会把成功当失败去退款/告警。
+            return msg if msg is not None else True
         except TelegramRetryAfter as e:
             wait = float(getattr(e, "retry_after", 5)) + 1
             print(f"⏳ Telegram 限流，{wait:.0f}s 后重试发送给 {chat_id}")
@@ -126,10 +131,10 @@ async def _send_document_retry(bot, chat_id: int, document, caption: str, attemp
         except Exception as e:
             if i == attempts - 1:
                 print(f"❌ 发送给 {chat_id} 最终失败: {e}")
-                return False
+                return None
             await asyncio.sleep(delay)
             delay *= 2
-    return False
+    return None
 
 
 _last_unmatched_alert = 0.0
@@ -224,7 +229,9 @@ def _delivery_keys(code: str) -> list:
         return []
 
 
-def _remember_delivery(code: str, key: str) -> None:
+def _remember_delivery(
+    code: str, key: str, msg_id: int | None = None, chat_id: int | None = None
+) -> None:
     from database import set_config
 
     row_key = _delivery_row_key(code, key)
@@ -233,8 +240,9 @@ def _remember_delivery(code: str, key: str) -> None:
             if get_config(session, row_key, ""):
                 return
             set_config(session, row_key, "1")
-            # 再记一条人能看懂的日志：哪个结果文件、什么时候发出去的。
-            # 去重键是 sha1 摘要，光看它没法回答「这份文件到底发了没」。
+            # 再记一条人能看懂的日志：哪个结果文件、什么时候发出去的、消息 ID 是多少。
+            # 去重键是 sha1 摘要，光看它没法回答「这份文件到底发了没」；
+            # 存了 message_id 以后，/交付 还能拿它去 Telegram 实查那条消息还在不在。
             try:
                 import time as _time
 
@@ -242,7 +250,13 @@ def _remember_delivery(code: str, key: str) -> None:
                     session,
                     f"wash_file:{code}:{row_key.rsplit(':', 1)[-1]}",
                     json.dumps(
-                        {"key": key, "ts": _time.time(), "ok": 1},
+                        {
+                            "key": key,
+                            "ts": _time.time(),
+                            "ok": 1,
+                            "msg_id": int(msg_id) if msg_id else 0,
+                            "chat_id": int(chat_id) if chat_id else 0,
+                        },
                         ensure_ascii=False,
                     ),
                 )
@@ -446,6 +460,13 @@ async def _send_im_android_total(bot, code: str) -> None:
         await _alert_undelivered(bot, merged["name"], code, user_id)
         return
     im_prewash.mark_sent(code)
+    # 记一条可读交付日志（带 message_id），/交付 可以拿它去 Telegram 实查
+    _remember_delivery(
+        code,
+        f"{merged['name']}|merged",
+        msg_id=getattr(ok, "message_id", None),
+        chat_id=user_id,
+    )
     print(
         f"[im-pre] 已发安卓 {merged['name']} → {user_id}"
         f"（撞库 {merged['pre']:,} + 群洗 {merged['post']:,} = {merged['total']:,}）"
@@ -2968,6 +2989,13 @@ async def alt_user_reply(message: Message, bot: Bot):
                 await _alert_undelivered(bot, filename, random_code, user_id)
                 return
             print(f"✅ 已把洗好的苹果发给用户 {user_id}")
+            # 记下 message_id：以后可以在 /交付 里拿它去 Telegram 实查消息还在不在
+            _remember_delivery(
+                random_code,
+                dkey,
+                msg_id=getattr(ok, "message_id", None),
+                chat_id=user_id,
+            )
             # 洗完的苹果自动入库：下次别人送来同样的号，本地撞库直接命中
             await _remember_washed_apples(bot, doc, random_code, phones)
         else:
@@ -3015,8 +3043,8 @@ async def alt_user_reply(message: Message, bot: Bot):
 
 
 @router.message(Command("交付", "delivery", "查交付"))
-async def wash_delivery_query(message: Message):
-    """管理员：查某个任务（随机码）的结果到底发出去没有。
+async def wash_delivery_query(message: Message, bot: Bot):
+    """管理员：查某个任务的结果到底发出去没有 —— **会去 Telegram 实查那条消息还在不在**。
 
     不带参数时列出最近 10 个任务，方便照着码查。
     """
@@ -3042,9 +3070,56 @@ async def wash_delivery_query(message: Message):
         await message.answer("⚠️ 任务码格式不对，应该是 5~10 位字母数字。")
         return
 
-    await message.answer(
-        await asyncio.to_thread(_delivery_report_text, code), parse_mode="HTML"
+    lines, files = await asyncio.to_thread(_delivery_report_parts, code)
+
+    # 真去 Telegram 核一遍：拿 message_id 试探那条消息还在不在
+    probe_lines: list[str] = []
+    for item in files:
+        name = item.get("name") or "?"
+        chat_id = int(item.get("chat_id") or 0)
+        msg_id = int(item.get("msg_id") or 0)
+        if not (chat_id and msg_id):
+            probe_lines.append(f"   - <code>{html.escape(name)}</code>：实查跳过（老任务没存消息 ID）")
+            continue
+        verdict = await _probe_message(bot, chat_id, msg_id)
+        probe_lines.append(
+            f"   - <code>{html.escape(name)}</code>：{verdict}（chat {chat_id} / msg {msg_id}）"
+        )
+
+    text = "\n".join(
+        lines + (["", "🔍 <b>Telegram 实查</b>", *probe_lines] if probe_lines else [])
     )
+    await message.answer(text, parse_mode="HTML")
+
+
+async def _probe_message(bot, chat_id: int, message_id: int) -> str:
+    """拿 Telegram 实查：这条消息现在还在不在客户聊天里。
+
+    用「把回复键盘设成空」这种无副作用的编辑去试探：
+    · 成功 / message is not modified → 消息还在；
+    · message to edit not found → 消息不在了（被删、被撤回，或压根没发进去）；
+    · chat not found / bot was blocked → 用户把机器人拉黑了，聊天不可用。
+    """
+    from aiogram.exceptions import TelegramBadRequest
+
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=chat_id, message_id=message_id, reply_markup=None
+        )
+        return "✅ 实查：消息还在客户聊天里"
+    except TelegramBadRequest as e:
+        msg = str(e).lower()
+        if "message is not modified" in msg:
+            return "✅ 实查：消息还在客户聊天里"
+        if "message to edit not found" in msg or "message not found" in msg:
+            return "❌ 实查：聊天里找不到这条消息（被删/撤回，或没发进去）"
+        if "chat not found" in msg:
+            return "⚠️ 实查：聊天查不到（用户可能注销/删了会话）"
+        if "blocked" in msg:
+            return "⚠️ 实查：用户把机器人拉黑了，消息送不到"
+        return f"⚠️ 实查失败：{str(e)[:60]}"
+    except Exception as e:
+        return f"⚠️ 实查失败：{type(e).__name__}: {str(e)[:40]}"
 
 
 def _recent_tasks_text(limit: int = 10) -> str:
@@ -3076,8 +3151,8 @@ def _recent_tasks_text(limit: int = 10) -> str:
     return "\n".join(out)
 
 
-def _delivery_report_text(code: str) -> str:
-    """一个任务交付情况的完整说明：谁、提交了什么、发了几个、还差什么。"""
+def _delivery_report_parts(code: str) -> tuple[list[str], list[dict]]:
+    """服务器侧的交付记录（谁、提交了什么、发了几份），外加每条文件的可查信息。"""
     import datetime as _dt
 
     from sqlalchemy import func as _func
@@ -3125,6 +3200,7 @@ def _delivery_report_text(code: str) -> str:
         except Exception:
             return "—"
 
+    files: list[dict] = []
     lines = [f"🔎 <b>任务 {code}</b>", "", f"· 用户：<code>{user_id}</code>"]
     if meta:
         lines.append(
@@ -3137,13 +3213,18 @@ def _delivery_report_text(code: str) -> str:
     else:
         lines.append("· （没有提交记录：任务码可能不对，或数据已过期）")
 
-    lines.append(f"· 已投递结果文件：<b>{sent_counts}</b> 个（日志 {len(file_rows)} 条）")
+    lines.append(f"· 服务端记录：<b>{sent_counts}</b> 个结果已投递（日志 {len(file_rows)} 条）")
     for row in file_rows[:12]:
         try:
             data = json.loads(row.value or "{}")
             name = str(data.get("key") or "").split("|")[0]
-            lines.append(
-                f"   - <code>{html.escape(name)}</code> ✅ {_when(data.get('ts'))}"
+            lines.append(f"   - <code>{html.escape(name)}</code> · {_when(data.get('ts'))}")
+            files.append(
+                {
+                    "name": name,
+                    "msg_id": data.get("msg_id") or 0,
+                    "chat_id": data.get("chat_id") or 0,
+                }
             )
         except Exception:
             continue
@@ -3158,20 +3239,21 @@ def _delivery_report_text(code: str) -> str:
     if not meta and not sent_counts:
         verdict = "❓ 查不到这个任务（码错了，或超过保留期被清掉）"
     elif sent_counts == 0 and prog == 0:
-        verdict = "⏳ 还没收到任何结果（可能仍在洗，或群里没回传）"
+        verdict = "⏳ 服务端没有收到任何结果（可能仍在洗，或群里没回传）"
     elif sent_counts == 0:
         verdict = "⚠️ 有回传记录但一个都没发出去（补发扫描每 60 秒会重试一次）"
     elif pending:
         verdict = "🔸 部分已送达，任务还没结算完（等剩余结果回传）"
     else:
-        verdict = "✅ 已送达（所有已回传的结果都发到用户手里了）"
-    lines += [
-        "",
-        verdict,
-        "",
-        "<i>「已投递」= 结果文件成功发到用户聊天；"
-        "没发出去的重试由补发扫描负责。</i>",
-    ]
+        verdict = "✅ 服务端记录：所有已回传的结果都发出去了"
+    lines.append("")
+    lines.append(verdict)
+    return lines, files
+
+
+def _delivery_report_text(code: str) -> str:
+    """只要文本的老接口（测试与旧调用用）。"""
+    lines, _files = _delivery_report_parts(code)
     return "\n".join(lines)
 
 
