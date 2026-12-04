@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.2"))
 
 
 settings = Settings()
@@ -130,6 +130,14 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.2",
+        [
+            "控制台改成实时刷新：任务列表 5 秒自动轮询、余额/会员 10 秒刷新，右上角显示「● 实时 · 时:分:秒」",
+            "处理中的任务会显示进度条和「进行中 2/5 份」，状态一变自动更新，不用手动刷新",
+            "标签页在后台自动暂停轮询，切回来立刻拉一次；任务接口加了 2 秒缓存，避免多人同时刷打库",
+        ],
+    ),
     (
         "2026-12-05.1",
         [

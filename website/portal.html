@@ -64,6 +64,9 @@
   a.dl{color:#2f6fd0;text-decoration:none;font-weight:600}
   a.dl:hover{text-decoration:underline}
   .empty{color:#7b8aa3;font-size:13px;padding:8px 0}
+  tr.flash td{background:rgba(59,130,246,.10);transition:background .6s}
+  .pbar{height:4px;border-radius:99px;background:rgba(120,160,215,.28);margin-top:6px;overflow:hidden}
+  .pbar i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#38bdf8);transition:width .5s}
 </style>
 </head>
 <body>
@@ -106,7 +109,10 @@
   </div>
 
   <div class="card">
-    <h2>最近的任务</h2>
+    <h2 style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <span>最近的任务</span>
+      <span id="live" style="font-size:12px;font-weight:600;color:#177245">● 实时更新</span>
+    </h2>
     <div class="tasks"><table>
       <thead><tr><th>时间</th><th>任务码</th><th>类型</th><th>行数</th><th>费用</th><th>状态</th></tr></thead>
       <tbody id="rows"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
@@ -117,8 +123,22 @@
 <script>
 const $ = id => document.getElementById(id);
 let ME = null;
+let lastSig = '';
+let changed = new Set();
+let timer = null;
+let lastMe = 0;
 
 function money(x){ return '¥' + Number(x || 0).toFixed(4); }
+
+function touchLive(){
+  const el = $('live');
+  if (!el) return;
+  if (document.hidden) { el.textContent = '⏸ 已暂停（标签页在后台）'; el.style.color = '#8a5b00'; return; }
+  const t = new Date();
+  el.textContent = '● 实时 · ' + String(t.getHours()).padStart(2,'0') + ':' +
+    String(t.getMinutes()).padStart(2,'0') + ':' + String(t.getSeconds()).padStart(2,'0');
+  el.style.color = '#177245';
+}
 
 async function loadMe(){
   const r = await fetch('/api/portal/me');
@@ -135,18 +155,27 @@ async function loadTasks(){
   const r = await fetch('/api/portal/tasks');
   if (!r.ok) return;
   const d = await r.json();
-  const rows = (d.items || []).map(t => {
+  const items = d.items || [];
+  const sig = JSON.stringify(items);
+  if (sig === lastSig) { touchLive(); return; }   // 没变化就不重绘，避免闪
+  lastSig = sig;
+
+  const rows = items.map(t => {
     const cls = t.state === 'ok' ? 'ok' : (t.state === 'wait' ? 'wait' : 'bad');
-    return `<tr>
+    const bar = (t.state === 'wait' && t.total)
+      ? `<div class="pbar"><i style="width:${Math.min(100, Math.round(t.got / t.total * 100))}%"></i></div>` : '';
+    return `<tr class="${changed.has(t.code) ? 'flash' : ''}">
       <td class="mono">${t.time}</td>
       <td class="mono">${t.code}</td>
       <td>${t.service}</td>
       <td>${Number(t.lines||0).toLocaleString()}</td>
       <td>${money(t.cost)}</td>
-      <td><span class="pill ${cls}">${t.state_text}</span></td>
+      <td><span class="pill ${cls}">${t.state_text}</span>${bar}</td>
     </tr>`;
   }).join('');
   $('rows').innerHTML = rows || '<tr><td colspan="6" class="empty">还没有任务</td></tr>';
+  changed.clear();
+  touchLive();
 }
 
 function setMsg(text, err){
@@ -194,6 +223,26 @@ $('logout').addEventListener('click', async () => {
 });
 
 loadMe().then(loadTasks).catch(() => { location.href = '/'; });
+
+/* ---------- 实时刷新：5 秒轮询任务，10 秒刷新余额/会员 ---------- */
+let timer = null;
+let lastMe = 0;
+
+async function tick(force){
+  if (document.hidden && !force) return;
+  try {
+    await loadTasks();
+    if (force || Date.now() - lastMe > 10000) { await loadMe(); lastMe = Date.now(); }
+  } catch (e) { /* 网络抖动忽略，下一轮再来 */ }
+}
+function startLive(){ if (!timer) timer = setInterval(tick, 5000); }
+function stopLive(){ if (timer) { clearInterval(timer); timer = null; } }
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { touchLive(); stopLive(); }
+  else { startLive(); tick(true); }
+});
+startLive();
 </script>
 </body>
 </html>

@@ -308,67 +308,138 @@ async def portal_me(request: web.Request):
     return web.json_response({"ok": True, "user": _portal_user_payload(uid)})
 
 
-async def portal_tasks(request: web.Request):
-    """这个用户最近的洗数据任务 + 状态（数据来自机器人那套 wash_code/wash_meta/投递记录）。"""
-    uid = _portal_require(request)
+_PORTAL_TASK_CACHE: dict[int, tuple[float, list]] = {}
+PORTAL_TASK_CACHE_TTL = 2.0   # 秒：前端 5 秒轮询一次，这点缓存就够了
+
+
+def _portal_tasks_for(uid: int) -> list[dict]:
+    """拼这个用户最近 20 个任务（状态、进度），结果按用户缓存 2 秒。
+
+    前端每 5 秒轮询一次，没有缓存的话每个用户每轮都会打 20 * 2 次库。
+    """
     from sqlalchemy import func as _func
 
     from database import AppConfig, get_config
 
     items: list[dict] = []
-    try:
-        with database.SessionLocal() as session:
-            codes: list[tuple[float, str]] = []
-            for row in session.scalars(
-                database.select(AppConfig).where(AppConfig.key.like("wash_code:%"))
-            ):
-                code = (row.key or "").split(":", 1)[-1]
+    with database.SessionLocal() as session:
+        codes: list[tuple[float, str]] = []
+        sent_by_code: dict[str, int] = {}
+        meta_by_code: dict[str, dict] = {}
+        pending_by_code: dict[str, str] = {}
+        total_by_code: dict[str, int] = {}
+
+        # 一次把所有 wash_code / wash_sent / wash_prog_total 捞出来，别按码循环查
+        for row in session.scalars(
+            database.select(AppConfig).where(
+                AppConfig.key.like("wash_code:%")
+                | AppConfig.key.like("wash_sent:%")
+                | AppConfig.key.like("wash_prog_total:%")
+            )
+        ):
+            key = row.key or ""
+            if key.startswith("wash_code:"):
+                code = key.split(":", 1)[-1]
                 parts = (row.value or "").split(":")
                 if not parts or parts[0] != str(uid):
                     continue
                 ts = float(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0.0
                 codes.append((ts, code))
-            codes.sort(reverse=True)
-            for ts, code in codes[:20]:
-                meta_raw = get_config(session, f"wash_meta:{code}", "")
-                meta = {}
-                if meta_raw:
+            elif key.startswith("wash_sent:"):
+                code = key.split(":", 2)[1] if key.count(":") >= 1 else ""
+                sent_by_code[code] = sent_by_code.get(code, 0) + 1
+            elif key.startswith("wash_prog_total:"):
+                code = key.split(":", 1)[-1]
+                try:
+                    total_by_code[code] = int(row.value or 0)
+                except ValueError:
+                    total_by_code[code] = 0
+
+        codes.sort(reverse=True)
+        top = codes[:20]
+        if top:
+            wanted = {code for _ts, code in top}
+            for row in session.scalars(
+                database.select(AppConfig).where(
+                    AppConfig.key.like("wash_meta:%")
+                    | AppConfig.key.like("wash_pending:%")
+                    | AppConfig.key.like("wash_prog:%")
+                )
+            ):
+                key = row.key or ""
+                if key.startswith("wash_meta:"):
+                    code = key.split(":", 1)[-1]
+                    if code not in wanted:
+                        continue
                     try:
                         import json as _json
 
-                        meta = _json.loads(meta_raw)
+                        meta_by_code[code] = _json.loads(row.value or "{}")
                     except Exception:
-                        meta = {}
-                delivered = int(
-                    session.scalar(
-                        database.select(_func.count())
-                        .select_from(AppConfig)
-                        .where(AppConfig.key.like(f"wash_sent:{code}:%"))
-                    )
-                    or 0
-                )
-                pending = get_config(session, f"wash_pending:{code}", "")
-                if not delivered:
-                    state, state_text = "wait", "处理中"
-                elif pending:
-                    state, state_text = "wait", f"已回 {delivered} 份"
+                        meta_by_code[code] = {}
+                elif key.startswith("wash_pending:"):
+                    code = key.split(":", 1)[-1]
+                    if code in wanted:
+                        pending_by_code[code] = row.value or ""
+                elif key.startswith("wash_prog:"):
+                    # wash_prog:{code}:{hash}
+                    parts = key.split(":")
+                    if len(parts) >= 2 and parts[1] in wanted:
+                        c = parts[1]
+                        meta_by_code.setdefault(c, {})
+                        meta_by_code[c]["_prog"] = meta_by_code[c].get("_prog", 0) + 1
+
+        for ts, code in top:
+            meta = meta_by_code.get(code) or {}
+            delivered = int(sent_by_code.get(code, 0))
+            pending = pending_by_code.get(code, "")
+            got = int(meta.get("_prog") or 0)
+            total = int(total_by_code.get(code) or 0)
+            if not delivered:
+                state, state_text = "wait", "处理中"
+            elif pending:
+                if total and got:
+                    state, state_text = "wait", f"进行中 {got}/{total} 份"
                 else:
-                    state, state_text = "ok", f"已送达 {delivered} 份"
-                when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "—"
-                items.append(
-                    {
-                        "time": when,
-                        "code": code,
-                        "service": str(meta.get("service") or "洗数据"),
-                        "lines": int(meta.get("lines") or 0),
-                        "cost": round(float(meta.get("cost") or 0), 4),
-                        "state": state,
-                        "state_text": state_text,
-                    }
-                )
-    except Exception as e:
-        print(f"[portal] 读取任务失败：{e}")
-    return web.json_response({"ok": True, "items": items})
+                    state, state_text = "wait", f"已回 {delivered} 份"
+            else:
+                state, state_text = "ok", f"已送达 {delivered} 份"
+            when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+            items.append(
+                {
+                    "time": when,
+                    "code": code,
+                    "service": str(meta.get("service") or "洗数据"),
+                    "lines": int(meta.get("lines") or 0),
+                    "cost": round(float(meta.get("cost") or 0), 4),
+                    "state": state,
+                    "state_text": state_text,
+                    "got": got,
+                    "total": total,
+                }
+            )
+    return items
+
+
+async def portal_tasks(request: web.Request):
+    """这个用户最近的洗数据任务 + 状态（前端每 5 秒轮询，做实时更新的效果）。"""
+    uid = _portal_require(request)
+    now = time.time()
+    hit = _PORTAL_TASK_CACHE.get(uid)
+    if hit and now - hit[0] < PORTAL_TASK_CACHE_TTL:
+        items = hit[1]
+    else:
+        try:
+            items = await asyncio.to_thread(_portal_tasks_for, uid)
+        except Exception as e:
+            print(f"[portal] 读取任务失败：{e}")
+            items = []
+        _PORTAL_TASK_CACHE[uid] = (now, items)
+        if len(_PORTAL_TASK_CACHE) > 5000:
+            for k, v in list(_PORTAL_TASK_CACHE.items()):
+                if now - v[0] > 60:
+                    _PORTAL_TASK_CACHE.pop(k, None)
+    return web.json_response({"ok": True, "items": items, "ts": int(now)})
 
 
 def _portal_store_file(uid: int, path: str, name: str) -> str:
