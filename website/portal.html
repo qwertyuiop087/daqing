@@ -40,12 +40,37 @@
   .card h2{font-size:16px;margin-bottom:14px}
   .field{display:grid;gap:8px;margin-bottom:14px}
   label{font-size:13px;color:#41546f}
-  input[type=file],select{
+  select{
     width:100%;height:48px;border-radius:13px;border:1px solid rgba(120,160,215,.5);
     background:#fff;padding:0 12px;font-size:14px;color:#0f1e33;outline:none
   }
-  input[type=file]{padding:10px 12px;height:auto}
-  select:focus,input:focus{border-color:#3b82f6;box-shadow:0 0 0 4px rgba(59,130,246,.15)}
+  select:focus{border-color:#3b82f6;box-shadow:0 0 0 4px rgba(59,130,246,.15)}
+
+  /* 文件选择：藏掉浏览器那个丑控件，用拖拽区 + 文件名胶囊 */
+  .drop{
+    position:relative;display:flex;align-items:center;gap:14px;
+    padding:16px 18px;border-radius:16px;cursor:pointer;
+    border:1.5px dashed rgba(120,160,215,.75);background:rgba(255,255,255,.72);
+    transition:border-color .18s,background .18s,box-shadow .18s;
+  }
+  .drop:hover{border-color:#3b82f6;background:#fff;box-shadow:0 0 0 4px rgba(59,130,246,.10)}
+  .drop.over{border-color:#3b82f6;background:#f2f8ff;box-shadow:0 0 0 6px rgba(59,130,246,.16)}
+  .drop.has{border-style:solid;border-color:rgba(59,130,246,.55);background:#fff}
+  .drop input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%}
+  .drop .ico{
+    flex:0 0 42px;width:42px;height:42px;border-radius:13px;display:grid;place-items:center;
+    background:linear-gradient(135deg,#e8f1ff,#d9ecff);color:#2f6fd0
+  }
+  .drop .ico svg{width:21px;height:21px}
+  .drop .txt{min-width:0;flex:1}
+  .drop .t1{font-size:14px;font-weight:600;color:#17324f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .drop .t2{font-size:12px;color:#6b7c96;margin-top:3px}
+  .drop .clear{
+    flex:0 0 auto;border:0;background:rgba(120,160,215,.14);color:#41546f;
+    width:28px;height:28px;border-radius:50%;font-size:16px;line-height:1;cursor:pointer;display:none
+  }
+  .drop.has .clear{display:block}
+  .drop .clear:hover{background:rgba(220,60,60,.14);color:#b3261e}
   .btn{height:48px;border:0;border-radius:13px;cursor:pointer;font-size:15px;font-weight:700;color:#fff;
     background:linear-gradient(135deg,#3b82f6,#38bdf8);box-shadow:0 16px 34px -18px rgba(59,130,246,.95)}
   .btn:disabled{opacity:.6;cursor:default}
@@ -97,8 +122,22 @@
       </select>
     </div>
     <div class="field">
-      <label for="file">选择文件（.txt / .csv，单行一个号码，最大 19MB）</label>
-      <input type="file" id="file" accept=".txt,.csv,.text">
+      <label>选择文件（.txt / .csv，单行一个号码，最大 19MB）</label>
+      <div class="drop" id="drop">
+        <span class="ico">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4"/><path d="M7.5 8.5L12 4l4.5 4.5"/>
+            <path d="M4 15v3.5A1.5 1.5 0 005.5 20h13a1.5 1.5 0 001.5-1.5V15"/>
+          </svg>
+        </span>
+        <span class="txt">
+          <div class="t1" id="dropName">点击选择文件，或直接拖进来</div>
+          <div class="t2" id="dropHint">支持 .txt / .csv · 单行一个号码 · 最大 19MB</div>
+        </span>
+        <button class="clear" id="clearFile" type="button" title="重新选择">×</button>
+        <input type="file" id="file" accept=".txt,.csv,.text">
+      </div>
     </div>
     <button class="btn" id="go">开始处理</button>
     <div class="msg" id="msg"></div>
@@ -184,6 +223,49 @@ function setMsg(text, err){
   el.className = 'msg' + (err ? ' err' : '');
 }
 
+/* ---------- 文件选择区：拖拽 + 文件名胶囊 ---------- */
+function human(bytes){
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+  if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+  return bytes + ' B';
+}
+
+function showFile(f){
+  const drop = $('drop');
+  if (!f) {
+    drop.classList.remove('has');
+    $('dropName').textContent = '点击选择文件，或直接拖进来';
+    $('dropHint').textContent = '支持 .txt / .csv · 单行一个号码 · 最大 19MB';
+    return;
+  }
+  drop.classList.add('has');
+  $('dropName').textContent = f.name;
+  $('dropHint').textContent = human(f.size) + ' · 点右侧 × 可重新选择';
+}
+
+$('file').addEventListener('change', e => showFile(e.target.files[0]));
+
+$('clearFile').addEventListener('click', e => {
+  e.preventDefault(); e.stopPropagation();
+  $('file').value = '';
+  showFile(null);
+});
+
+const drop = $('drop');
+['dragenter', 'dragover'].forEach(ev =>
+  drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'dragend'].forEach(ev =>
+  drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => {
+  e.preventDefault(); drop.classList.remove('over');
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  const dt = new DataTransfer();
+  dt.items.add(f);
+  $('file').files = dt.files;
+  showFile(f);
+});
+
 $('go').addEventListener('click', async () => {
   const f = $('file').files[0];
   if (!f) { setMsg('先选一个文件', true); return; }
@@ -208,6 +290,9 @@ $('go').addEventListener('click', async () => {
     } else {
       setMsg(`已提交，任务码 ${d.code}。结果会发到你的 Telegram。`, false);
     }
+    // 交完了就把文件清掉，避免手滑再点一次重复计费
+    $('file').value = '';
+    showFile(null);
     await loadMe();
     await loadTasks();
   } catch (e) {
@@ -225,9 +310,6 @@ $('logout').addEventListener('click', async () => {
 loadMe().then(loadTasks).catch(() => { location.href = '/'; });
 
 /* ---------- 实时刷新：5 秒轮询任务，10 秒刷新余额/会员 ---------- */
-let timer = null;
-let lastMe = 0;
-
 async function tick(force){
   if (document.hidden && !force) return;
   try {

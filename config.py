@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.2"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.3"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.3",
+        [
+            "控制台的文件选择换成拖拽区：虚线框 + 图标，选完显示文件名和大小，右侧 × 可重选",
+            "支持直接把文件拖进框里；提交成功后自动清空，避免手滑重复提交计费",
+        ],
+    ),
     (
         "2026-12-05.2",
         [
