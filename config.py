@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-03.8"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.1"))
 
 
 settings = Settings()
@@ -130,6 +130,14 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.1",
+        [
+            "网站首页改成登录页：机器人发 /登录 拿 6 位验证码，登录后进控制台（原介绍页挪到 /about）",
+            "控制台可网页洗数据：苹果iM撞库直接出「原名_苹果_N / 原名_安卓_N」下载；苹果 iMessage 走群洗、结果发 Telegram",
+            "控制台显示洗数据余额 / 会员 / 可提现余额 + 最近 20 个任务状态；登录态 7 天，验证码一次性、10 分钟有效",
+        ],
+    ),
     (
         "2026-12-03.8",
         [

@@ -2241,6 +2241,38 @@ async def admin_wash_balance_input(message: Message, state: FSMContext, bot: Bot
 
 # ---------------- 小号登录 ----------------
 
+@router.message(Command("登录", "login", "网页登录"))
+async def web_login_cmd(message: Message):
+    """网页版登录：发一个 6 位验证码，10 分钟内有效。"""
+    from utils import web_login
+
+    user = message.from_user
+    with SessionLocal() as session:
+        get_or_create_user(session, user.id, user.username or "", user.first_name or "")
+        code, ttl = web_login.issue_code(session, user.id)
+
+    site = "https://cuoluoyu.com"
+    try:
+        from utils import config_api
+
+        with SessionLocal() as session:
+            site = (config_api.get_site_config(session).get("bot_link") and site) or site
+    except Exception:
+        pass
+
+    await message.answer(
+        "🔐 <b>网页版登录</b>\n\n"
+        f"你的验证码：<code>{code}</code>\n"
+        f"有效期 {ttl // 60} 分钟，只可用一次。\n\n"
+        "打开网页输入这个验证码就能登录：\n"
+        f"{site}\n\n"
+        f'<a href="{site}/?code={code}">👉 点这里直接登录</a>\n\n'
+        "验证码不要发给别人。",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+
 @router.message(Command("备注", "note"))
 async def admin_note_cmd(message: Message):
     """管理员：查看 / 设置某个用户的备注（后台那个备注字段，同一个）。

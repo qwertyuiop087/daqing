@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 · 错落雨号码处理机器人</title>
+<meta name="theme-color" content="#dfeafb">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    min-height:100vh;display:grid;place-items:center;padding:24px;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    color:#0f1e33;
+    background:
+      radial-gradient(900px 520px at 78% 6%,rgba(59,130,246,.28),transparent 62%),
+      radial-gradient(760px 520px at 6% 96%,rgba(56,189,248,.22),transparent 60%),
+      linear-gradient(150deg,#eef5ff 0%,#dbe9fb 52%,#eaf2ff 100%);
+  }
+  .card{
+    width:min(430px,100%);background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.9);
+    border-radius:24px;padding:34px 30px;backdrop-filter:blur(18px);
+    box-shadow:0 30px 70px -30px rgba(23,63,128,.45),inset 0 1px 0 rgba(255,255,255,.9);
+  }
+  .brand{display:flex;align-items:center;gap:12px;margin-bottom:22px}
+  .mark{width:44px;height:44px;border-radius:14px;display:grid;place-items:center;
+    background:linear-gradient(135deg,#3b82f6,#38bdf8);box-shadow:0 12px 30px -12px rgba(59,130,246,.9)}
+  .mark svg{width:24px;height:24px}
+  .brand b{font-size:18px;letter-spacing:.4px}
+  .brand em{font-style:normal;font-size:12px;letter-spacing:3px;color:#5b7ba6}
+  h1{font-size:22px;margin-bottom:8px}
+  p.tip{color:#5b6c87;font-size:13.5px;line-height:1.7;margin-bottom:20px}
+  label{display:block;font-size:13px;color:#41546f;margin-bottom:8px}
+  input{
+    width:100%;height:52px;border-radius:14px;border:1px solid rgba(120,160,215,.5);
+    background:rgba(255,255,255,.9);font-size:22px;letter-spacing:8px;text-align:center;
+    font-variant-numeric:tabular-nums;outline:none;transition:border-color .2s,box-shadow .2s;
+  }
+  input:focus{border-color:#3b82f6;box-shadow:0 0 0 4px rgba(59,130,246,.16)}
+  button{
+    width:100%;height:50px;margin-top:18px;border:0;border-radius:14px;cursor:pointer;
+    font-size:15.5px;font-weight:700;color:#fff;
+    background:linear-gradient(135deg,#3b82f6,#38bdf8);
+    box-shadow:0 16px 34px -16px rgba(59,130,246,.95);
+  }
+  button:disabled{opacity:.6;cursor:default}
+  .go{display:block;text-align:center;margin-top:16px;font-size:13.5px;color:#2f6fd0;text-decoration:none}
+  .go:hover{text-decoration:underline}
+  .msg{margin-top:14px;font-size:13px;color:#c0392b;min-height:20px;text-align:center}
+  .foot{margin-top:22px;font-size:12px;color:#7b8aa3;text-align:center;line-height:1.7}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="brand">
+    <span class="mark">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linejoin="round">
+        <path d="M12 2.8l8 4.6v9.2l-8 4.6-8-4.6V7.4z"/><path d="M12 8.2l4 2.3v4.6l-4 2.3-4-2.3v-4.6z"/>
+      </svg>
+    </span>
+    <b>错落雨</b><em>CUOLUOYU</em>
+  </div>
+
+  <h1>登录网页版</h1>
+  <p class="tip">
+    验证码由机器人发给你，不需要密码。<br>
+    没收到？去机器人里发 <b>/登录</b> 重新获取。
+  </p>
+
+  <label for="code">6 位验证码</label>
+  <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
+  <button id="btn">登录</button>
+  <a class="go" id="botlink" href="#" target="_blank" rel="noopener">👉 打开机器人，发送 /登录</a>
+  <div class="msg" id="msg"></div>
+  <div class="foot">登录后可上传文件洗数据、查看余额与历史任务</div>
+</div>
+
+<script>
+const qs = new URLSearchParams(location.search);
+const codeEl = document.getElementById('code');
+const msgEl = document.getElementById('msg');
+const btn = document.getElementById('btn');
+
+// 从 ?code=123456 或 ?u=... 带进来就自动填
+const pre = (qs.get('code') || '').replace(/\D/g, '').slice(0, 6);
+if (pre) codeEl.value = pre;
+
+fetch('/api/public/site').then(r => r.json()).then(d => {
+  const bot = (d && d.site && d.site.bot_link) || 'https://t.me/sechou_bot';
+  document.getElementById('botlink').href = bot;
+}).catch(() => {});
+
+async function login() {
+  const code = (codeEl.value || '').replace(/\D/g, '');
+  if (code.length !== 6) { msgEl.textContent = '请输入 6 位数字验证码'; return; }
+  btn.disabled = true; btn.textContent = '登录中…'; msgEl.textContent = '';
+  try {
+    const r = await fetch('/api/portal/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (d.ok) { location.href = '/portal'; return; }
+    msgEl.textContent = d.error || '验证码不正确或已过期';
+  } catch (e) {
+    msgEl.textContent = '网络错误，请重试';
+  }
+  btn.disabled = false; btn.textContent = '登录';
+}
+
+btn.addEventListener('click', login);
+codeEl.addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+codeEl.addEventListener('input', () => {
+  codeEl.value = codeEl.value.replace(/\D/g, '').slice(0, 6);
+  if (codeEl.value.length === 6) login();
+});
+if (pre.length === 6) login();
+</script>
+</body>
+</html>

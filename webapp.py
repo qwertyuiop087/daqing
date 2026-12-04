@@ -26,7 +26,11 @@ ROOT = Path(__file__).resolve().parent
 # 介绍页可以直接对外提供的小文件（白名单，防目录遍历）
 SITE_ASSETS = {"favicon.svg", "og.jpg"}
 COOKIE_NAME = "dqfb_admin"
+PORTAL_COOKIE = "dqfb_user"     # 网页版客户登录
 COOKIE_TTL = 24 * 3600  # 登录有效期 24 小时
+PORTAL_MAX_UPLOAD = 19 * 1024 * 1024   # 网页洗数据单文件上限（和机器人一致）
+# 网页生成的结果文件：{token: (user_id, path, filename, 过期时间)}
+_PORTAL_FILES: dict[str, tuple] = {}
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")  # 后台登录用户名，默认 admin
 
@@ -132,7 +136,11 @@ async def guard_middleware(request: web.Request, handler):
         if not _same_origin(request):
             raise web.HTTPForbidden(text="跨站请求被拒绝")
         ctype = (request.headers.get("Content-Type") or "").lower()
-        if request.can_read_body and "application/json" not in ctype:
+        if (
+            request.can_read_body
+            and "application/json" not in ctype
+            and request.path != "/api/portal/wash"  # 网页上传是 multipart
+        ):
             raise web.HTTPUnsupportedMediaType(text="只接受 application/json")
 
     return await handler(request)
@@ -223,6 +231,381 @@ def _auth(request: web.Request) -> str:
     return user
 
 
+# ---------------- 网页版客户登录（验证码 → cookie） ----------------
+
+
+def _portal_user(request: web.Request) -> int | None:
+    """读取并校验网页登录 cookie，返回 Telegram user_id。"""
+    from utils import web_login
+
+    return web_login.check_session(_secret(), request.cookies.get(PORTAL_COOKIE))
+
+
+def _portal_require(request: web.Request) -> int:
+    uid = _portal_user(request)
+    if not uid:
+        raise web.HTTPUnauthorized(text="未登录")
+    return uid
+
+
+async def portal_login(request: web.Request):
+    """用机器人发的 6 位验证码换一个 7 天会话。"""
+    from utils import web_login
+
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="请求格式错误")
+    code = str(data.get("code") or "").strip()
+    with database.SessionLocal() as session:
+        uid = web_login.redeem_code(session, code)
+    if not uid:
+        return web.json_response(
+            {"ok": False, "error": "验证码不正确或已过期，去机器人发 /登录 重新获取"}, status=400
+        )
+    resp = web.json_response({"ok": True})
+    resp.set_cookie(
+        PORTAL_COOKIE,
+        web_login.make_session(_secret(), uid),
+        max_age=web_login.SESSION_TTL,
+        httponly=True,
+        samesite="Lax",
+        path="/",
+    )
+    return resp
+
+
+async def portal_logout(request: web.Request):
+    resp = web.json_response({"ok": True})
+    resp.del_cookie(PORTAL_COOKIE, path="/")
+    return resp
+
+
+def _portal_user_payload(uid: int) -> dict:
+    with database.SessionLocal() as session:
+        user = session.get(database.User, int(uid))
+        if user is None:
+            return {"id": int(uid), "name": "", "balance": 0.0, "cash": 0.0, "member_text": "无会员"}
+        now = database.utcnow()
+        member_text = (
+            f"{database.remaining_days(user)} 天"
+            if user.membership_expires_at and user.membership_expires_at > now
+            else "无会员"
+        )
+        name = user.first_name or (f"@{user.username}" if user.username else str(user.id))
+        return {
+            "id": int(user.id),
+            "name": name,
+            "username": user.username or "",
+            "balance": round(float(user.wash_balance or 0), 4),
+            "cash": round(float(user.cash_balance or 0), 4),
+            "member_text": member_text,
+        }
+
+
+async def portal_me(request: web.Request):
+    uid = _portal_require(request)
+    return web.json_response({"ok": True, "user": _portal_user_payload(uid)})
+
+
+async def portal_tasks(request: web.Request):
+    """这个用户最近的洗数据任务 + 状态（数据来自机器人那套 wash_code/wash_meta/投递记录）。"""
+    uid = _portal_require(request)
+    from sqlalchemy import func as _func
+
+    from database import AppConfig, get_config
+
+    items: list[dict] = []
+    try:
+        with database.SessionLocal() as session:
+            codes: list[tuple[float, str]] = []
+            for row in session.scalars(
+                database.select(AppConfig).where(AppConfig.key.like("wash_code:%"))
+            ):
+                code = (row.key or "").split(":", 1)[-1]
+                parts = (row.value or "").split(":")
+                if not parts or parts[0] != str(uid):
+                    continue
+                ts = float(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0.0
+                codes.append((ts, code))
+            codes.sort(reverse=True)
+            for ts, code in codes[:20]:
+                meta_raw = get_config(session, f"wash_meta:{code}", "")
+                meta = {}
+                if meta_raw:
+                    try:
+                        import json as _json
+
+                        meta = _json.loads(meta_raw)
+                    except Exception:
+                        meta = {}
+                delivered = int(
+                    session.scalar(
+                        database.select(_func.count())
+                        .select_from(AppConfig)
+                        .where(AppConfig.key.like(f"wash_sent:{code}:%"))
+                    )
+                    or 0
+                )
+                pending = get_config(session, f"wash_pending:{code}", "")
+                if not delivered:
+                    state, state_text = "wait", "处理中"
+                elif pending:
+                    state, state_text = "wait", f"已回 {delivered} 份"
+                else:
+                    state, state_text = "ok", f"已送达 {delivered} 份"
+                when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+                items.append(
+                    {
+                        "time": when,
+                        "code": code,
+                        "service": str(meta.get("service") or "洗数据"),
+                        "lines": int(meta.get("lines") or 0),
+                        "cost": round(float(meta.get("cost") or 0), 4),
+                        "state": state,
+                        "state_text": state_text,
+                    }
+                )
+    except Exception as e:
+        print(f"[portal] 读取任务失败：{e}")
+    return web.json_response({"ok": True, "items": items})
+
+
+def _portal_store_file(uid: int, path: str, name: str) -> str:
+    """登记一个可下载的结果文件，返回 token。"""
+    import secrets as _secrets
+
+    token = _secrets.token_urlsafe(16)
+    _PORTAL_FILES[token] = (int(uid), str(path), str(name), time.time() + 3600)
+    # 顺手清过期
+    for key, ( _u, _p, _n, exp) in list(_PORTAL_FILES.items()):
+        if exp < time.time():
+            _PORTAL_FILES.pop(key, None)
+    return token
+
+
+async def portal_download(request: web.Request):
+    uid = _portal_require(request)
+    token = request.match_info.get("token", "")
+    info = _PORTAL_FILES.get(token)
+    if not info:
+        raise web.HTTPNotFound(text="链接已过期，请重新处理")
+    owner, path, name, exp = info
+    if int(owner) != int(uid):
+        raise web.HTTPForbidden(text="不是你的文件")
+    if exp < time.time() or not os.path.exists(path):
+        _PORTAL_FILES.pop(token, None)
+        raise web.HTTPNotFound(text="链接已过期，请重新处理")
+    resp = web.FileResponse(path)
+    resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
+    return resp
+
+
+async def portal_wash(request: web.Request):
+    """网页版洗数据：撞库本地出结果，苹果 iMessage 走群洗（结果发 Telegram）。"""
+    import tempfile
+
+    uid = _portal_require(request)
+
+    if not _bot:
+        return web.json_response({"ok": False, "error": "机器人还没启动好，稍后再试"}, status=503)
+
+    # 解析 multipart（只收一个 file + service）
+    try:
+        reader = await request.multipart()
+    except Exception:
+        raise web.HTTPBadRequest(text="请用表单上传文件")
+
+    workdir = Path(tempfile.mkdtemp(prefix="webwash_"))
+    saved: Path | None = None
+    filename = "upload.txt"
+    service = "IMDB"
+    size = 0
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == "file":
+            filename = os.path.basename(part.filename or "upload.txt") or "upload.txt"
+            if not filename.lower().endswith((".txt", ".csv", ".text")):
+                return web.json_response(
+                    {"ok": False, "error": "只支持 .txt / .csv 文件"}, status=400
+                )
+            saved = workdir / "input.txt"
+            with open(saved, "wb") as fh:
+                while True:
+                    chunk = await part.read_chunk(64 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > PORTAL_MAX_UPLOAD:
+                        return web.json_response(
+                            {"ok": False, "error": "文件超过 19MB，请拆分后再传"}, status=400
+                        )
+                    fh.write(chunk)
+        elif part.name == "service":
+            service = (await part.text()).strip() or "IMDB"
+
+    if saved is None or not saved.exists():
+        return web.json_response({"ok": False, "error": "没收到文件"}, status=400)
+
+    from services.file_ops import decode_bytes, read_file
+    from utils.phone_db import extract_phones
+
+    def _parse() -> tuple[list, int]:
+        text = decode_bytes(read_file(str(saved)))
+        return extract_phones(text), len(text.splitlines())
+
+    phones, total_lines = await asyncio.to_thread(_parse)
+    if not phones:
+        return web.json_response({"ok": False, "error": "文件里没有识别到手机号"}, status=400)
+    if total_lines != len(phones):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": f"文件里不只有号码（共 {total_lines:,} 行，识别 {len(phones):,} 个），"
+                "请先用「提取手机号」功能处理一下",
+            },
+            status=400,
+        )
+
+    # ---- 撞库：完全在网页侧出结果 ----
+    if service.upper() == "IMDB":
+        from database import PhoneProfile, SessionLocal, lookup_phone_profiles
+
+        def _collide() -> dict:
+            with SessionLocal() as session:
+                kinds = lookup_phone_profiles(session, phones)
+                per_wan = float(database.get_wash_svc_prices(session).get("IMDB", 20.0) or 0)
+            return {"kinds": kinds, "per_wan": per_wan}
+
+        stat = await asyncio.to_thread(_collide)
+        kinds = stat["kinds"]
+        per_wan = stat["per_wan"]
+        submitted = len(phones)
+        cost = round(per_wan * submitted / 10000.0, 4)
+
+        with database.SessionLocal() as session:
+            balance = database.get_wash_balance(session, uid)
+        if cost > 0 and balance < cost:
+            return web.json_response(
+                {"ok": False, "error": f"余额不足：需要 ¥{cost:.4f}，当前 ¥{balance:.4f}"},
+                status=400,
+            )
+        if cost > 0:
+            with database.SessionLocal() as session:
+                if not database.deduct_wash_balance(session, uid, cost):
+                    return web.json_response(
+                        {"ok": False, "error": "扣费失败，余额不足"}, status=400
+                    )
+                session.add(
+                    database.WashOrder(
+                        user_id=uid,
+                        filename=f"网页撞库 {filename} {submitted}个号码",
+                        row_count=submitted,
+                        cost=cost,
+                        type="deduct",
+                    )
+                )
+                session.commit()
+
+        stem = os.path.splitext(filename)[0] or "result"
+        apple = [p for p in phones if p in kinds]
+        android = [p for p in phones if p not in kinds]
+        out: list[dict] = []
+        for label, rows in (("苹果", apple), ("安卓", android)):
+            if not rows:
+                continue
+            name = f"{stem}_{label}_{len(rows)}.txt"
+            path = workdir / name
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(rows))
+            token = _portal_store_file(uid, str(path), name)
+            out.append(
+                {"name": name, "count": len(rows), "url": f"/api/portal/download/{token}"}
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "mode": "collision",
+                "cost": cost,
+                "apple": len(apple),
+                "android": len(android),
+                "files": out,
+            }
+        )
+
+    # ---- 苹果 iMessage：走群里洗，结果发 Telegram ----
+    from utils import telethon_client as _tc
+
+    if not (_tc.userbot and _tc.userbot.is_connected()):
+        return web.json_response(
+            {"ok": False, "error": "洗数据小号未连接，暂时不能在网页提交（可先用撞库）"},
+            status=503,
+        )
+
+    with database.SessionLocal() as session:
+        alt_user_id = (database.get_config(session, "alt_user_id", "") or "").strip()
+    if not alt_user_id:
+        return web.json_response(
+            {"ok": False, "error": "后台还没配置洗数据小号"}, status=503
+        )
+
+    import secrets as _secrets
+    import string as _string
+
+    code = "".join(_secrets.choice(_string.ascii_letters + _string.digits) for _ in range(7))
+    with database.SessionLocal() as session:
+        balance = database.get_wash_balance(session, uid)
+        cost = database.calc_wash_cost(session, total_lines)
+        if cost > 0 and balance < cost:
+            return web.json_response(
+                {"ok": False, "error": f"余额不足：需要 ¥{cost:.4f}，当前 ¥{balance:.4f}"},
+                status=400,
+            )
+        if cost > 0 and not database.deduct_wash_balance(session, uid, cost):
+            return web.json_response({"ok": False, "error": "扣费失败"}, status=400)
+
+    try:
+        from aiogram.types import FSInputFile as _FSInputFile
+
+        await _bot.send_document(
+            chat_id=int(alt_user_id),
+            document=_FSInputFile(str(saved), filename=f"{code}_{filename}"),
+            caption="im",
+        )
+    except Exception as e:
+        # 发不出去就把钱退回去
+        with database.SessionLocal() as session:
+            if cost > 0:
+                database.add_wash_balance(session, uid, cost)
+        return web.json_response(
+            {"ok": False, "error": f"转给小号失败：{str(e)[:80]}（费用已退回）"}, status=502
+        )
+
+    import json as _json
+
+    with database.SessionLocal() as session:
+        database.set_config(session, f"wash_code:{code}", f"{uid}:{int(time.time())}")
+        database.set_config(session, f"wash_pending:{code}", f"{uid}:{total_lines}:{cost}:0:{{}}")
+        database.set_config(
+            session,
+            f"wash_meta:{code}",
+            _json.dumps(
+                {
+                    "files": 1,
+                    "lines": total_lines,
+                    "phones": len(phones),
+                    "cost": cost,
+                    "service": "苹果 iMessage",
+                    "ts": time.time(),
+                },
+                ensure_ascii=False,
+            ),
+        )
+    return web.json_response({"ok": True, "mode": "group", "code": code, "cost": cost})
+
+
 # ---------------- 页面 ----------------
 
 _FALLBACK_HTML = """<!DOCTYPE html>
@@ -247,13 +630,37 @@ background:linear-gradient(120deg,#8b5cf6,#22d3ee);color:#fff;text-decoration:no
 
 
 async def index(request: web.Request):
+    """首页：已登录进控制台，没登录看登录页（介绍页挪到 /about）。"""
+    if _portal_user(request):
+        raise web.HTTPFound("/portal")
+    page = ROOT / "website" / "login.html"
+    if page.exists():
+        resp = web.FileResponse(page)
+        resp.headers["Cache-Control"] = "no-store, must-revalidate"
+        return resp
+    return web.Response(text=_FALLBACK_HTML, content_type="text/html")
+
+
+async def about_page(request: web.Request):
+    """产品介绍页（原来的首页）。"""
     page = ROOT / "website" / "index.html"
     if page.exists():
         resp = web.FileResponse(page)
         resp.headers["Cache-Control"] = "no-store, must-revalidate"
         return resp
-    print("⚠️ 缺少 website/index.html（代码没传全），已使用内置备用页")
     return web.Response(text=_FALLBACK_HTML, content_type="text/html")
+
+
+async def portal_page(request: web.Request):
+    """控制台页面：没登录直接踢回登录页。"""
+    if not _portal_user(request):
+        raise web.HTTPFound("/")
+    page = ROOT / "website" / "portal.html"
+    if page.exists():
+        resp = web.FileResponse(page)
+        resp.headers["Cache-Control"] = "no-store, must-revalidate"
+        return resp
+    return web.Response(text="控制台页面文件缺失（website/portal.html）", status=500)
 
 
 async def site_asset(request: web.Request):
@@ -860,6 +1267,14 @@ def build_app(bot=None) -> web.Application:
         _bot = bot
     app = web.Application(client_max_size=256 * 1024, middlewares=[guard_middleware])
     app.router.add_get("/", index)
+    app.router.add_get("/about", about_page)
+    app.router.add_get("/portal", portal_page)
+    app.router.add_post("/api/portal/login", portal_login)
+    app.router.add_post("/api/portal/logout", portal_logout)
+    app.router.add_get("/api/portal/me", portal_me)
+    app.router.add_get("/api/portal/tasks", portal_tasks)
+    app.router.add_post("/api/portal/wash", portal_wash)
+    app.router.add_get("/api/portal/download/{token}", portal_download)
     app.router.add_get("/admin", admin_page)
     app.router.add_get("/favicon.svg", site_asset)
     app.router.add_get("/og.jpg", site_asset)

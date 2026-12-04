@@ -60,7 +60,8 @@ class TestSiteAssets(unittest.TestCase):
 
         self.assertEqual(asyncio.run(flow()), [404, 404, 404])
 
-    def test_index_still_served(self):
+    def test_index_is_login_page(self):
+        """首页现在是登录页；没登录不该直接看到控制台。"""
         app = webapp.build_app()
 
         async def flow():
@@ -73,7 +74,38 @@ class TestSiteAssets(unittest.TestCase):
         status, html = asyncio.run(flow())
         self.assertEqual(status, 200)
         self.assertIn("错落雨", html)
+        self.assertIn("验证码", html)
+        self.assertIn("/api/portal/login", html)
+
+    def test_about_is_marketing_page(self):
+        """原介绍页保留在 /about，链接预览用的 og 标签还在。"""
+        app = webapp.build_app()
+
+        async def flow():
+            from aiohttp.test_utils import TestClient, TestServer
+
+            async with TestClient(TestServer(app)) as client:
+                r = await client.get("/about")
+                return r.status, await r.text()
+
+        status, html = asyncio.run(flow())
+        self.assertEqual(status, 200)
+        self.assertIn("错落雨", html)
         self.assertIn('property="og:image"', html)
+
+    def test_portal_redirects_when_not_logged_in(self):
+        app = webapp.build_app()
+
+        async def flow():
+            from aiohttp.test_utils import TestClient, TestServer
+
+            async with TestClient(TestServer(app), cookie_jar=None) as client:
+                r = await client.get("/portal", allow_redirects=False)
+                return r.status, r.headers.get("Location")
+
+        status, loc = asyncio.run(flow())
+        self.assertEqual(status, 302)
+        self.assertEqual(loc, "/")
 
 
 if __name__ == "__main__":
