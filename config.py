@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.4"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.5"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.5",
+        [
+            "控制台「最近的任务」把撞库任务也列出来了：显示「完成 · 苹果 X / 安卓 Y」",
+            "撞库任务单独记一套键（imdb_code/imdb_meta），网页和机器人两边都会写，跟任务一起过期清理",
+        ],
+    ),
     (
         "2026-12-05.4",
         [

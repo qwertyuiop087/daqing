@@ -1848,6 +1848,22 @@ async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: 
                     print(f"[imdb] 发送 {fname} 失败：{e}")
             prog["done"] = idx
 
+        # 记一条撞库任务：网页控制台的「最近的任务」也要看得到
+        try:
+            from database import SessionLocal as _SL, log_imdb_task as _log_imdb
+
+            with _SL() as _s:
+                _log_imdb(
+                    _s,
+                    user_id,
+                    lines=submitted,
+                    cost=cost,
+                    apple=apple_total,
+                    android=android_total,
+                )
+        except Exception as e:
+            print(f"[imdb] 记录撞库任务失败：{e}")
+
         total = len(all_phones)
         rate = (apple_total / total * 100) if total else 0
         await _edit_or_answer(

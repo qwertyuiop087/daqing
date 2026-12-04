@@ -324,6 +324,7 @@ def _portal_tasks_for(uid: int) -> list[dict]:
     items: list[dict] = []
     with database.SessionLocal() as session:
         codes: list[tuple[float, str]] = []
+        imdb_codes: set[str] = set()
         sent_by_code: dict[str, int] = {}
         meta_by_code: dict[str, dict] = {}
         pending_by_code: dict[str, str] = {}
@@ -335,6 +336,7 @@ def _portal_tasks_for(uid: int) -> list[dict]:
                 AppConfig.key.like("wash_code:%")
                 | AppConfig.key.like("wash_sent:%")
                 | AppConfig.key.like("wash_prog_total:%")
+                | AppConfig.key.like("imdb_code:%")
             )
         ):
             key = row.key or ""
@@ -354,6 +356,14 @@ def _portal_tasks_for(uid: int) -> list[dict]:
                     total_by_code[code] = int(row.value or 0)
                 except ValueError:
                     total_by_code[code] = 0
+            elif key.startswith("imdb_code:"):
+                code = key.split(":", 1)[-1]
+                parts = (row.value or "").split(":")
+                if not parts or parts[0] != str(uid):
+                    continue
+                ts = float(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0.0
+                codes.append((ts, code))
+                imdb_codes.add(code)
 
         codes.sort(reverse=True)
         top = codes[:20]
@@ -364,10 +374,21 @@ def _portal_tasks_for(uid: int) -> list[dict]:
                     AppConfig.key.like("wash_meta:%")
                     | AppConfig.key.like("wash_pending:%")
                     | AppConfig.key.like("wash_prog:%")
+                    | AppConfig.key.like("imdb_meta:%")
                 )
             ):
                 key = row.key or ""
-                if key.startswith("wash_meta:"):
+                if key.startswith("imdb_meta:"):
+                    code = key.split(":", 1)[-1]
+                    if code not in wanted:
+                        continue
+                    try:
+                        import json as _json
+
+                        meta_by_code[code] = _json.loads(row.value or "{}")
+                    except Exception:
+                        meta_by_code[code] = {}
+                elif key.startswith("wash_meta:"):
                     code = key.split(":", 1)[-1]
                     if code not in wanted:
                         continue
@@ -395,6 +416,27 @@ def _portal_tasks_for(uid: int) -> list[dict]:
             pending = pending_by_code.get(code, "")
             got = int(meta.get("_prog") or 0)
             total = int(total_by_code.get(code) or 0)
+            if code in imdb_codes:
+                state = "ok"
+                state_text = (
+                    f"完成 · 苹果{int(meta.get('apple') or 0):,}"
+                    f" / 安卓{int(meta.get('android') or 0):,}"
+                )
+                when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+                items.append(
+                    {
+                        "time": when,
+                        "code": code,
+                        "service": "苹果iM撞库",
+                        "lines": int(meta.get("lines") or 0),
+                        "cost": round(float(meta.get("cost") or 0), 4),
+                        "state": state,
+                        "state_text": state_text,
+                        "got": 0,
+                        "total": 0,
+                    }
+                )
+                continue
             if not delivered:
                 state, state_text = "wait", "处理中"
             elif pending:
@@ -595,6 +637,22 @@ async def portal_wash(request: web.Request):
             out.append(
                 {"name": name, "count": len(rows), "url": f"/api/portal/download/{token}"}
             )
+        # 记一条撞库任务，控制台「最近的任务」才看得到
+        try:
+            with database.SessionLocal() as session:
+                database.log_imdb_task(
+                    session,
+                    uid,
+                    lines=submitted,
+                    cost=cost,
+                    apple=len(apple),
+                    android=len(android),
+                    files=[x["name"] for x in out],
+                )
+        except Exception as e:
+            print(f"[portal] 记录撞库任务失败：{e}")
+        _PORTAL_TASK_CACHE.pop(int(uid), None)
+
         return web.json_response(
             {
                 "ok": True,

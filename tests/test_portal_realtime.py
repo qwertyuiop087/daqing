@@ -93,6 +93,52 @@ class TestRealtimeTasks(unittest.TestCase):
         self.assertIn("Live001", codes)
         self.assertNotIn("Other01", codes)
 
+    def test_imdb_task_listed(self):
+        """撞库任务也要出现在「最近的任务」里（以前只有群洗任务）。"""
+        from database import log_imdb_task
+
+        with SessionLocal() as s:
+            code = log_imdb_task(
+                s, UID, lines=832, cost=0.5824, apple=46, android=786,
+                files=["a_苹果_46.txt", "a_安卓_786.txt"],
+            )
+        if code in webapp._PORTAL_TASK_CACHE:
+            webapp._PORTAL_TASK_CACHE.pop(code, None)
+        webapp._PORTAL_TASK_CACHE.clear()
+
+        data = json.loads(asyncio.run(webapp.portal_tasks(_Req())).text)
+        imdb = [i for i in data["items"] if i["code"] == code]
+        self.assertEqual(len(imdb), 1, "撞库任务必须出现在任务列表里")
+        item = imdb[0]
+        self.assertEqual(item["service"], "苹果iM撞库")
+        self.assertEqual(item["lines"], 832)
+        self.assertAlmostEqual(item["cost"], 0.5824)
+        self.assertEqual(item["state"], "ok")
+        self.assertIn("苹果46", item["state_text"])
+        self.assertIn("安卓786", item["state_text"])
+
+    def test_imdb_task_expires_with_wash_ttl(self):
+        """撞库任务记录也要跟任务一起过期，不能无限堆。"""
+        from database import AppConfig, WASH_CODE_TTL_SECONDS, get_washed_breakdown
+
+        old = int(time.time()) - WASH_CODE_TTL_SECONDS - 100
+        with SessionLocal() as s:
+            set_config(s, "imdb_code:Old001", f"{UID}:{old}")
+            set_config(s, "imdb_meta:Old001", json.dumps({"lines": 10}))
+        with SessionLocal() as s:
+            get_washed_breakdown(s)
+        with SessionLocal() as s:
+            keys = [
+                r.key
+                for r in s.scalars(
+                    __import__("sqlalchemy").select(AppConfig).where(
+                        AppConfig.key.like("imdb_code:Old001")
+                        | AppConfig.key.like("imdb_meta:Old001")
+                    )
+                )
+            ]
+        self.assertEqual(keys, [], "过期撞库任务记录应被清掉")
+
     def test_page_has_polling(self):
         html = open(
             os.path.join(os.path.dirname(__file__), "..", "website", "portal.html"),
