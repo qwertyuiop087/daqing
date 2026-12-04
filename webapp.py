@@ -523,17 +523,16 @@ async def portal_wash(request: web.Request):
     if not _bot:
         return web.json_response({"ok": False, "error": "机器人还没启动好，稍后再试"}, status=503)
 
-    # 解析 multipart（只收一个 file + service）
+    # 解析 multipart：可以一次传多个 file（同名多次），外加一个 service
     try:
         reader = await request.multipart()
     except Exception:
         raise web.HTTPBadRequest(text="请用表单上传文件")
 
     workdir = Path(tempfile.mkdtemp(prefix="webwash_"))
-    saved: Path | None = None
-    filename = "upload.txt"
+    uploads: list[tuple[str, Path]] = []   # [(原始文件名, 落盘路径)]
     service = "IMDB"
-    size = 0
+    total_size = 0
     while True:
         part = await reader.next()
         if part is None:
@@ -544,43 +543,76 @@ async def portal_wash(request: web.Request):
                 return web.json_response(
                     {"ok": False, "error": "只支持 .txt 文件（单行一个号码）"}, status=400
                 )
-            saved = workdir / "input.txt"
+            idx = len(uploads) + 1
+            saved = workdir / f"in{idx}.txt"
+            size = 0
             with open(saved, "wb") as fh:
                 while True:
                     chunk = await part.read_chunk(64 * 1024)
                     if not chunk:
                         break
                     size += len(chunk)
+                    total_size += len(chunk)
                     if size > PORTAL_MAX_UPLOAD:
                         return web.json_response(
-                            {"ok": False, "error": "文件超过 19MB，请拆分后再传"}, status=400
+                            {
+                                "ok": False,
+                                "error": f"单个文件不能超过 19MB：{filename}",
+                            },
+                            status=400,
+                        )
+                    if total_size > PORTAL_MAX_UPLOAD * 5:
+                        return web.json_response(
+                            {"ok": False, "error": "一次最多传 5 个文件 / 共 95MB"},
+                            status=400,
                         )
                     fh.write(chunk)
+            uploads.append((filename, saved))
         elif part.name == "service":
             service = (await part.text()).strip() or "IMDB"
 
-    if saved is None or not saved.exists():
+    if not uploads:
         return web.json_response({"ok": False, "error": "没收到文件"}, status=400)
+    if len(uploads) > 5:
+        return web.json_response(
+            {"ok": False, "error": "一次最多传 5 个文件"}, status=400
+        )
 
     from services.file_ops import decode_bytes, read_file
     from utils.phone_db import extract_phones
 
-    def _parse() -> tuple[list, int]:
-        text = decode_bytes(read_file(str(saved)))
-        return extract_phones(text), len(text.splitlines())
+    def _parse() -> list[dict]:
+        out = []
+        for name, path in uploads:
+            text = decode_bytes(read_file(str(path)))
+            out.append(
+                {
+                    "name": name,
+                    "phones": extract_phones(text),
+                    "lines": len(text.splitlines()),
+                }
+            )
+        return out
 
-    phones, total_lines = await asyncio.to_thread(_parse)
-    if not phones:
-        return web.json_response({"ok": False, "error": "文件里没有识别到手机号"}, status=400)
-    if total_lines != len(phones):
-        return web.json_response(
-            {
-                "ok": False,
-                "error": f"文件里不只有号码（共 {total_lines:,} 行，识别 {len(phones):,} 个），"
-                "请先用「提取手机号」功能处理一下",
-            },
-            status=400,
-        )
+    parsed = await asyncio.to_thread(_parse)
+
+    for item in parsed:
+        if not item["phones"]:
+            return web.json_response(
+                {"ok": False, "error": f"《{item['name']}》里没有识别到手机号"}, status=400
+            )
+        if item["lines"] != len(item["phones"]):
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": f"《{item['name']}》里不只有号码（共 {item['lines']:,} 行，"
+                    f"识别 {len(item['phones']):,} 个），请先用「提取手机号」处理一下",
+                },
+                status=400,
+            )
+
+    phones = [p for item in parsed for p in item["phones"]]
+    total_lines = len(phones)
 
     # ---- 撞库：完全在网页侧出结果 ----
     if service.upper() == "IMDB":
@@ -622,21 +654,29 @@ async def portal_wash(request: web.Request):
                 )
                 session.commit()
 
-        stem = os.path.splitext(filename)[0] or "result"
-        apple = [p for p in phones if p in kinds]
-        android = [p for p in phones if p not in kinds]
         out: list[dict] = []
-        for label, rows in (("苹果", apple), ("安卓", android)):
-            if not rows:
-                continue
-            name = f"{stem}_{label}_{len(rows)}.txt"
-            path = workdir / name
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(rows))
-            token = _portal_store_file(uid, str(path), name)
-            out.append(
-                {"name": name, "count": len(rows), "url": f"/api/portal/download/{token}"}
-            )
+        apple_cnt = android_cnt = 0
+        for item in parsed:
+            stem = os.path.splitext(item["name"])[0] or "result"
+            apple = [p for p in item["phones"] if p in kinds]
+            android = [p for p in item["phones"] if p not in kinds]
+            apple_cnt += len(apple)
+            android_cnt += len(android)
+            for label, rows in (("苹果", apple), ("安卓", android)):
+                if not rows:
+                    continue
+                name = f"{stem}_{label}_{len(rows)}.txt"
+                path = workdir / f"{len(out)}_{name}"
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(rows))
+                token = _portal_store_file(uid, str(path), name)
+                out.append(
+                    {
+                        "name": name,
+                        "count": len(rows),
+                        "url": f"/api/portal/download/{token}",
+                    }
+                )
         # 记一条撞库任务，控制台「最近的任务」才看得到
         try:
             with database.SessionLocal() as session:
@@ -645,8 +685,8 @@ async def portal_wash(request: web.Request):
                     uid,
                     lines=submitted,
                     cost=cost,
-                    apple=len(apple),
-                    android=len(android),
+                    apple=apple_cnt,
+                    android=android_cnt,
                     files=[x["name"] for x in out],
                 )
         except Exception as e:
@@ -658,8 +698,8 @@ async def portal_wash(request: web.Request):
                 "ok": True,
                 "mode": "collision",
                 "cost": cost,
-                "apple": len(apple),
-                "android": len(android),
+                "apple": apple_cnt,
+                "android": android_cnt,
                 "files": out,
             }
         )
@@ -695,21 +735,77 @@ async def portal_wash(request: web.Request):
         if cost > 0 and not database.deduct_wash_balance(session, uid, cost):
             return web.json_response({"ok": False, "error": "扣费失败"}, status=400)
 
+    sent_any = 0
+    send_error = ""
     try:
         from aiogram.types import FSInputFile as _FSInputFile
 
-        await _bot.send_document(
-            chat_id=int(alt_user_id),
-            document=_FSInputFile(str(saved), filename=f"{code}_{filename}"),
-            caption="im",
-        )
+        for name, path in uploads:
+            await _bot.send_document(
+                chat_id=int(alt_user_id),
+                document=_FSInputFile(str(path), filename=f"{code}_{name}"),
+                caption="im",
+            )
+            sent_any += 1
     except Exception as e:
-        # 发不出去就把钱退回去
+        send_error = str(e)[:80]
+
+    if sent_any == 0:
+        # 一个都没发出去：全退
         with database.SessionLocal() as session:
             if cost > 0:
                 database.add_wash_balance(session, uid, cost)
         return web.json_response(
-            {"ok": False, "error": f"转给小号失败：{str(e)[:80]}（费用已退回）"}, status=502
+            {"ok": False, "error": f"转给小号失败：{send_error}（费用已退回）"}, status=502
+        )
+
+    # 部分/全部发出：只对没发出去的那部分退款，发出去的正常等回传
+    sent_lines = sum(len(item["phones"]) for item in parsed[:sent_any])
+    unsent_lines = total_lines - sent_lines
+    refund = round(cost * unsent_lines / total_lines, 4) if total_lines else 0.0
+    if refund > 0:
+        with database.SessionLocal() as session:
+            database.add_wash_balance(session, uid, refund)
+            session.add(
+                database.WashOrder(
+                    user_id=uid,
+                    filename="网页提交部分失败退款",
+                    row_count=0,
+                    cost=refund,
+                    type="refund",
+                )
+            )
+            session.commit()
+    if sent_any < len(uploads):
+        with database.SessionLocal() as session:
+            database.set_config(session, f"wash_code:{code}", f"{uid}:{int(time.time())}")
+            database.set_config(
+                session, f"wash_pending:{code}", f"{uid}:{sent_lines}:{cost - refund}:0:{{}}"
+            )
+            _json_dump = __import__("json").dumps
+            database.set_config(
+                session,
+                f"wash_meta:{code}",
+                _json_dump(
+                    {
+                        "files": sent_any,
+                        "lines": sent_lines,
+                        "phones": sent_lines,
+                        "cost": round(cost - refund, 4),
+                        "service": "苹果 iMessage",
+                        "ts": time.time(),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "mode": "group",
+                "code": code,
+                "cost": round(cost - refund, 4),
+                "warning": f"{len(uploads) - sent_any} 个文件转小号失败，已退回 ¥{refund:.4f}",
+            }
         )
 
     import json as _json
@@ -722,7 +818,7 @@ async def portal_wash(request: web.Request):
             f"wash_meta:{code}",
             _json.dumps(
                 {
-                    "files": 1,
+                    "files": len(uploads),
                     "lines": total_lines,
                     "phones": len(phones),
                     "cost": cost,

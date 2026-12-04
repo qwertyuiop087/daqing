@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.5"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.6"))
 
 
 settings = Settings()
@@ -130,6 +130,14 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.6",
+        [
+            "网页支持一次上传多个 .txt（最多 5 个，单个 19MB）：文件列表逐个显示，可单独删除",
+            "撞库多文件时每个文件各自出「原名_苹果_N / 原名_安卓_N」；群洗多文件共用一个任务码",
+            "批量转小号部分失败时按行数比例退款，不整单白扣",
+        ],
+    ),
     (
         "2026-12-05.5",
         [
