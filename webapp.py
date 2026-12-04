@@ -498,9 +498,9 @@ async def portal_wash(request: web.Request):
             break
         if part.name == "file":
             filename = os.path.basename(part.filename or "upload.txt") or "upload.txt"
-            if not filename.lower().endswith((".txt", ".csv", ".text")):
+            if not filename.lower().endswith(".txt"):
                 return web.json_response(
-                    {"ok": False, "error": "只支持 .txt / .csv 文件"}, status=400
+                    {"ok": False, "error": "只支持 .txt 文件（单行一个号码）"}, status=400
                 )
             saved = workdir / "input.txt"
             with open(saved, "wb") as fh:

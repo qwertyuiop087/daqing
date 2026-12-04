@@ -122,7 +122,7 @@
       </select>
     </div>
     <div class="field">
-      <label>选择文件（.txt / .csv，单行一个号码，最大 19MB）</label>
+      <label>选择文件（仅支持 .txt，单行一个号码，最大 19MB）</label>
       <div class="drop" id="drop">
         <span class="ico">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
@@ -133,10 +133,10 @@
         </span>
         <span class="txt">
           <div class="t1" id="dropName">点击选择文件，或直接拖进来</div>
-          <div class="t2" id="dropHint">支持 .txt / .csv · 单行一个号码 · 最大 19MB</div>
+          <div class="t2" id="dropHint">仅支持 .txt · 单行一个号码 · 最大 19MB</div>
         </span>
         <button class="clear" id="clearFile" type="button" title="重新选择">×</button>
-        <input type="file" id="file" accept=".txt,.csv,.text">
+        <input type="file" id="file" accept=".txt,text/plain">
       </div>
     </div>
     <button class="btn" id="go">开始处理</button>
@@ -235,7 +235,7 @@ function showFile(f){
   if (!f) {
     drop.classList.remove('has');
     $('dropName').textContent = '点击选择文件，或直接拖进来';
-    $('dropHint').textContent = '支持 .txt / .csv · 单行一个号码 · 最大 19MB';
+    $('dropHint').textContent = '仅支持 .txt · 单行一个号码 · 最大 19MB';
     return;
   }
   drop.classList.add('has');

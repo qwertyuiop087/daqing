@@ -102,6 +102,22 @@ class TestRealtimeTasks(unittest.TestCase):
         self.assertIn("visibilitychange", html)
         self.assertIn("实时", html)
 
+    def test_only_txt_accepted(self):
+        """上传区只允许 .txt：前端 accept 和后端校验都要卡住。"""
+        html = open(
+            os.path.join(os.path.dirname(__file__), "..", "website", "portal.html"),
+            encoding="utf-8",
+        ).read()
+        self.assertIn('accept=".txt,text/plain"', html)
+        self.assertNotIn(".csv", html)
+
+        src = open(
+            os.path.join(os.path.dirname(__file__), "..", "webapp.py"), encoding="utf-8"
+        ).read()
+        self.assertIn('endswith(".txt")', src)
+        self.assertIn("只支持 .txt 文件", src)
+        self.assertNotIn('endswith((".txt", ".csv"', src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
