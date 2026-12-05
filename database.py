@@ -1343,44 +1343,6 @@ def get_washed_breakdown(session) -> tuple[int, int]:
     return int(charged), int(pending)
 
 
-def log_imdb_task(
-    session,
-    user_id: int,
-    *,
-    lines: int,
-    cost: float,
-    apple: int = 0,
-    android: int = 0,
-    files: list | None = None,
-) -> str:
-    """记一条撞库任务（网页/机器人都写），让控制台的「最近的任务」能看到撞库。
-
-    撞库是即时的，没有群回传、也没有 wash_pending，所以单独一套键：
-    `imdb_code:{码}` = "{user_id}:{时间戳}"、`imdb_meta:{码}` = JSON。
-    返回任务码。
-    """
-    import json as _json
-    import secrets as _secrets
-    import string as _string
-    import time as _time
-
-    code = "I" + "".join(
-        _secrets.choice(_string.ascii_letters + _string.digits) for _ in range(6)
-    )
-    meta = {
-        "lines": int(lines),
-        "cost": float(cost),
-        "apple": int(apple),
-        "android": int(android),
-        "files": list(files or []),
-        "service": "苹果iM撞库",
-        "ts": _time.time(),
-    }
-    set_config(session, f"imdb_code:{code}", f"{int(user_id)}:{int(_time.time())}")
-    set_config(session, f"imdb_meta:{code}", _json.dumps(meta, ensure_ascii=False))
-    return code
-
-
 def get_washed_total(session) -> int:
     """累计已洗数据行数 = 已扣费行数 + 待扣费行数（已提交但未完成的任务）。"""
     charged, pending = get_washed_breakdown(session)

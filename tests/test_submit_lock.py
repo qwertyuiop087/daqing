@@ -55,25 +55,17 @@ class TestSubmitGuard(unittest.TestCase):
 
 
 class TestWiring(unittest.TestCase):
-    """两只入口都要用同一把锁。"""
+    """机器人提交必须用这把锁（网页版已下线，不再检查 portal）。"""
 
     def setUp(self):
         root = os.path.join(os.path.dirname(__file__), "..")
         self.wash = open(os.path.join(root, "handlers", "wash.py"), encoding="utf-8").read()
-        self.web = open(os.path.join(root, "webapp.py"), encoding="utf-8").read()
 
     def test_bot_uses_guard(self):
         self.assertIn("submit_guard as _guard", self.wash)
         self.assertIn("_guard.try_begin(cq.from_user.id)", self.wash)
         self.assertIn("_guard.end(cq.from_user.id)", self.wash)
         self.assertIn("async def _wash_submit_locked", self.wash)
-
-    def test_portal_uses_guard(self):
-        self.assertIn("submit_guard as _guard", self.web)
-        self.assertIn("_guard.try_begin(int(uid))", self.web)
-        self.assertIn("_guard.end(int(uid))", self.web)
-        self.assertIn("async def _portal_wash_locked", self.web)
-        self.assertIn("上一次提交还在处理中", self.web)
 
 
 if __name__ == "__main__":

@@ -60,8 +60,7 @@ class TestSiteAssets(unittest.TestCase):
 
         self.assertEqual(asyncio.run(flow()), [404, 404, 404])
 
-    def test_index_is_login_page(self):
-        """首页现在是登录页；没登录不该直接看到控制台。"""
+    def test_index_still_served(self):
         app = webapp.build_app()
 
         async def flow():
@@ -74,38 +73,24 @@ class TestSiteAssets(unittest.TestCase):
         status, html = asyncio.run(flow())
         self.assertEqual(status, 200)
         self.assertIn("错落雨", html)
-        self.assertIn("验证码", html)
-        self.assertIn("/api/portal/login", html)
+        self.assertIn('property="og:image"', html)
 
-    def test_about_is_marketing_page(self):
-        """原介绍页保留在 /about，链接预览用的 og 标签还在。"""
+    def test_portal_is_gone(self):
+        """网页版已经下线：/portal、/about、/api/portal/* 都应该 404。"""
         app = webapp.build_app()
 
         async def flow():
             from aiohttp.test_utils import TestClient, TestServer
 
             async with TestClient(TestServer(app)) as client:
-                r = await client.get("/about")
-                return r.status, await r.text()
+                out = []
+                for path in ("/portal", "/about", "/api/portal/me", "/api/portal/tasks"):
+                    r = await client.get(path, allow_redirects=False)
+                    out.append((path, r.status))
+                return out
 
-        status, html = asyncio.run(flow())
-        self.assertEqual(status, 200)
-        self.assertIn("错落雨", html)
-        self.assertIn('property="og:image"', html)
-
-    def test_portal_redirects_when_not_logged_in(self):
-        app = webapp.build_app()
-
-        async def flow():
-            from aiohttp.test_utils import TestClient, TestServer
-
-            async with TestClient(TestServer(app), cookie_jar=None) as client:
-                r = await client.get("/portal", allow_redirects=False)
-                return r.status, r.headers.get("Location")
-
-        status, loc = asyncio.run(flow())
-        self.assertEqual(status, 302)
-        self.assertEqual(loc, "/")
+        for path, status in asyncio.run(flow()):
+            self.assertEqual(status, 404, f"{path} 应该已经删掉")
 
 
 if __name__ == "__main__":
