@@ -514,6 +514,31 @@ async def portal_download(request: web.Request):
     return resp
 
 
+async def portal_status(request: web.Request):
+    """控制台用的状态：群洗小号连没连上（决定「苹果 iMessage」能不能用）。"""
+    _portal_require(request)
+    from utils import telethon_client as _tc
+
+    ready = bool(_tc.userbot and _tc.userbot.is_connected())
+    if not ready:
+        # 顺手拉一次，很多时候只是还没启动/断线了
+        try:
+            await _tc.start_userbot(_bot)
+            ready = bool(_tc.userbot and _tc.userbot.is_connected())
+        except Exception as e:
+            print(f"[portal] 尝试拉起小号失败：{e}")
+    return web.json_response(
+        {
+            "ok": True,
+            "group_ready": ready,
+            "hint": ""
+            if ready
+            else "洗数据小号未连接：苹果 iMessage 暂时不能用，可先用「苹果iM撞库」；"
+            "在机器人里发 /小号 能看到连接状态",
+        }
+    )
+
+
 async def portal_wash(request: web.Request):
     """网页版洗数据：撞库本地出结果，苹果 iMessage 走群洗（结果发 Telegram）。"""
     import tempfile
@@ -708,8 +733,18 @@ async def portal_wash(request: web.Request):
     from utils import telethon_client as _tc
 
     if not (_tc.userbot and _tc.userbot.is_connected()):
+        # 断线时先尝试拉一次，很多情况能自愈
+        try:
+            await _tc.start_userbot(_bot)
+        except Exception as e:
+            print(f"[portal] 拉起小号失败：{e}")
+    if not (_tc.userbot and _tc.userbot.is_connected()):
         return web.json_response(
-            {"ok": False, "error": "洗数据小号未连接，暂时不能在网页提交（可先用撞库）"},
+            {
+                "ok": False,
+                "error": "洗数据小号未连接，暂时不能在网页提交群洗（可先用「苹果iM撞库」）。"
+                "在机器人里发 /小号 可以看连接状态并重连。",
+            },
             status=503,
         )
 
@@ -1497,6 +1532,7 @@ def build_app(bot=None) -> web.Application:
     app.router.add_post("/api/portal/login", portal_login)
     app.router.add_post("/api/portal/logout", portal_logout)
     app.router.add_get("/api/portal/me", portal_me)
+    app.router.add_get("/api/portal/status", portal_status)
     app.router.add_get("/api/portal/tasks", portal_tasks)
     app.router.add_post("/api/portal/wash", portal_wash)
     app.router.add_get("/api/portal/download/{token}", portal_download)

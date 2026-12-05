@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.6"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.7"))
 
 
 settings = Settings()
@@ -130,6 +130,14 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.7",
+        [
+            "修「开始处理」按钮被挤成小方块（改成整行宽 + 不换行）",
+            "小号没连上时提前提示：控制台顶部黄条 + 群洗选项置灰，点提交前就知道，而不是传完才报错",
+            "群洗提交前会先自动拉一次小号连接（经常能自愈），仍失败才提示去机器人 /小号 重连",
+        ],
+    ),
     (
         "2026-12-05.6",
         [

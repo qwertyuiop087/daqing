@@ -83,8 +83,11 @@
     border-radius:50%;font-size:14px;line-height:1;cursor:pointer
   }
   .filelist .item .x:hover{background:rgba(220,60,60,.14);color:#b3261e}
-  .btn{height:48px;border:0;border-radius:13px;cursor:pointer;font-size:15px;font-weight:700;color:#fff;
-    background:linear-gradient(135deg,#3b82f6,#38bdf8);box-shadow:0 16px 34px -18px rgba(59,130,246,.95)}
+  .btn{
+    display:block;width:100%;height:48px;padding:0 18px;white-space:nowrap;
+    border:0;border-radius:13px;cursor:pointer;font-size:15px;font-weight:700;color:#fff;
+    background:linear-gradient(135deg,#3b82f6,#38bdf8);box-shadow:0 16px 34px -18px rgba(59,130,246,.95)
+  }
   .btn:disabled{opacity:.6;cursor:default}
   .hint{font-size:12.5px;color:#6b7c96;line-height:1.7;margin-top:10px}
   .msg{font-size:13px;margin-top:12px;min-height:20px;color:#1f7a3f}
@@ -126,6 +129,8 @@
 
   <div class="card">
     <h2>洗数据</h2>
+    <div id="banner" style="display:none;margin-bottom:14px;padding:11px 14px;border-radius:12px;
+         background:#fff5e0;color:#8a5b00;font-size:12.5px;line-height:1.6"></div>
     <div class="field">
       <label for="svc">数据类型</label>
       <select id="svc">
@@ -234,6 +239,29 @@ function setMsg(text, err){
   const el = $('msg');
   el.textContent = text || '';
   el.className = 'msg' + (err ? ' err' : '');
+}
+
+/* 小号在不在线：不在线就把「苹果 iMessage」标灰并提示，别等传完才报错 */
+let GROUP_READY = true;
+async function loadStatus(){
+  try {
+    const r = await fetch('/api/portal/status');
+    if (!r.ok) return;
+    const d = await r.json();
+    GROUP_READY = !!d.group_ready;
+    const sel = $('svc');
+    const opt = sel.querySelector('option[value="im"]');
+    if (opt) {
+      opt.disabled = !GROUP_READY;
+      opt.textContent = GROUP_READY
+        ? '🍎 苹果 iMessage（送群洗，结果发到 Telegram）'
+        : '🍎 苹果 iMessage（小号未连接，暂不可用）';
+    }
+    if (!GROUP_READY && sel.value === 'im') sel.value = 'IMDB';
+    const banner = $('banner');
+    if (GROUP_READY) { banner.style.display = 'none'; }
+    else { banner.style.display = 'block'; banner.textContent = '⚠️ ' + (d.hint || '洗数据小号未连接'); }
+  } catch (e) { /* 忽略 */ }
 }
 
 /* ---------- 文件选择区：多选 + 拖拽 + 逐个删除 ---------- */
@@ -363,7 +391,7 @@ $('logout').addEventListener('click', async () => {
   location.href = '/';
 });
 
-loadMe().then(loadTasks).catch(() => { location.href = '/'; });
+loadMe().then(loadTasks).then(loadStatus).catch(() => { location.href = '/'; });
 
 /* ---------- 实时刷新：5 秒轮询任务，10 秒刷新余额/会员 ---------- */
 async function tick(force){
