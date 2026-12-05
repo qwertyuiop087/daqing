@@ -2677,6 +2677,34 @@ async def _wash_submit_impl(
             "这批文件正在提交中，请稍等，不要重复点击。", show_alert=True
         )
         return
+
+    # 机器人 / 网页两条路共用一个「正在提交」锁：不然一个人网页点一下、
+    # 机器人再发一次，两边都不知道对方在跑，会扣两次钱、跑两批任务。
+    from utils import submit_guard as _guard
+
+    left = _guard.try_begin(cq.from_user.id)
+    if left > 0:
+        await cq.answer(
+            _guard.busy_text(left, "网页那边").replace("⚠️ ", ""), show_alert=True
+        )
+        return
+    try:
+        await _wash_submit_locked(cq, state, bot, svc_code, svc_label)
+    finally:
+        _guard.end(cq.from_user.id)
+
+
+async def _wash_submit_locked(
+    cq: CallbackQuery,
+    state: FSMContext,
+    bot: Bot,
+    svc_code: str = "im",
+    svc_label: str = "🍎 苹果 iMessage",
+) -> None:
+    import time as _time
+
+    data = await state.get_data()
+    files = list(data.get("files") or [])
     await state.update_data(submitting_until=_time.time() + 120)
 
     await _stop_upload_render(cq.from_user.id)

@@ -561,7 +561,23 @@ async def portal_wash(request: web.Request):
     if not _bot:
         return web.json_response({"ok": False, "error": "机器人还没启动好，稍后再试"}, status=503)
 
-    # 解析 multipart：可以一次传多个 file（同名多次），外加一个 service
+    # 机器人 / 网页共用的「正在提交」锁：防止网页连点，或者网页+机器人同时提交
+    from utils import submit_guard as _guard
+
+    left = _guard.try_begin(int(uid))
+    if left > 0:
+        return web.json_response(
+            {"ok": False, "error": f"上一次提交还在处理中，大约还要 {int(left)} 秒"}, status=409
+        )
+    try:
+        return await _portal_wash_locked(request, uid)
+    finally:
+        _guard.end(int(uid))
+
+
+async def _portal_wash_locked(request: web.Request, uid: int):
+    """真正干活的实现（已经拿到提交锁）。"""
+    import tempfile
     try:
         reader = await request.multipart()
     except Exception:

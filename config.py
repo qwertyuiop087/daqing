@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.8"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.9"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.9",
+        [
+            "机器人和网页共用一个「正在提交」锁（3 分钟）：同一个人两边同时提交，第二次会被挡住并提示还要等几秒",
+            "网页连点两次也不会再跑两批/扣两次；余额扣减本来就有条件更新兜底，这次把入口互斥补齐",
+        ],
+    ),
     (
         "2026-12-05.8",
         [
