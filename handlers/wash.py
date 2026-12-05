@@ -1723,6 +1723,19 @@ async def _collision_watch(prog: dict, msg) -> None:
             pass
 
 
+def _clean_name_for_group(name: str) -> str:
+    """送群用的文件名：去掉旧任务码前缀和 `-苹果_967` 之类的计数尾巴。
+
+    不做的话，用户把上次的结果再传一次，群里回来的名字会变成
+    `新码_旧码_原名-苹果-967-苹果-962.txt`，客户看着一脸问号。
+    """
+    try:
+        stem = im_prewash.clean_stem(name or "") or os.path.splitext(name or "result")[0]
+    except Exception:
+        stem = os.path.splitext(name or "result")[0]
+    return f"{stem}.txt"
+
+
 async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: list) -> None:
     """苹果iM撞库：逐文件查本地号码库，输出「原名_苹果_N.txt / 原名_安卓_N.txt」。
 
@@ -2901,7 +2914,10 @@ async def _wash_submit_impl(
     sent_names = []
     try:
         for f in submit_files:
-            new_filename = f"{random_code}_{f['name']}"
+            # 名字洗干净：用户常把上次的结果再传一遍，旧任务码和「-苹果-967」
+            # 会跟新任务码叠在一起，群里回来的文件名就很难看
+            clean_name = _clean_name_for_group(f["name"])
+            new_filename = f"{random_code}_{clean_name}"
             await bot.send_document(
                 chat_id=int(alt_user_id),
                 document=FSInputFile(f["path"], filename=new_filename),

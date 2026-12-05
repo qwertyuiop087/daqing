@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.7"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-05.8"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-05.8",
+        [
+            "送群文件名清洗：把上次结果里的旧任务码、「-苹果-967」「_安卓_5」这类尾巴剥掉，不再层层叠加",
+            "网页上传和机器人提交都走同一套清洗，群里回来的名字是干净的原名",
+        ],
+    ),
     (
         "2026-12-05.7",
         [

@@ -514,6 +514,19 @@ async def portal_download(request: web.Request):
     return resp
 
 
+def _clean_upload_name(name: str) -> str:
+    """上传文件名归一：去掉旧任务码前缀和 `-苹果-967` / `_安卓_5` 这类计数尾巴。
+
+    用户常常把上次洗好的结果再传回来，名字里已经带 `abc1234_原名-苹果-967.txt`，
+    如果直接再拼一次任务码，群里回来的名字就会变成
+    `新码_旧码_原名-苹果-967-苹果-962.txt`，客户看着一脸问号。
+    """
+    from services import im_prewash
+
+    stem = im_prewash.clean_stem(name or "") or (os.path.splitext(name or "result")[0])
+    return f"{stem}.txt"
+
+
 async def portal_status(request: web.Request):
     """控制台用的状态：群洗小号连没连上（决定「苹果 iMessage」能不能用）。"""
     _portal_require(request)
@@ -613,6 +626,9 @@ async def portal_wash(request: web.Request):
             out.append(
                 {
                     "name": name,
+                    # 名字洗干净：别人把上次的结果再传回来时，别把旧任务码、
+                    # `-苹果-967` 这种计数再叠一层（否则群里回来的名字会很脏）
+                    "clean": _clean_upload_name(name),
                     "phones": extract_phones(text),
                     "lines": len(text.splitlines()),
                 }
@@ -682,7 +698,7 @@ async def portal_wash(request: web.Request):
         out: list[dict] = []
         apple_cnt = android_cnt = 0
         for item in parsed:
-            stem = os.path.splitext(item["name"])[0] or "result"
+            stem = os.path.splitext(item.get("clean") or item["name"])[0] or "result"
             apple = [p for p in item["phones"] if p in kinds]
             android = [p for p in item["phones"] if p not in kinds]
             apple_cnt += len(apple)
@@ -775,10 +791,11 @@ async def portal_wash(request: web.Request):
     try:
         from aiogram.types import FSInputFile as _FSInputFile
 
-        for name, path in uploads:
+        for i, (name, path) in enumerate(uploads):
+            clean = (parsed[i].get("clean") if i < len(parsed) else "") or name
             await _bot.send_document(
                 chat_id=int(alt_user_id),
-                document=_FSInputFile(str(path), filename=f"{code}_{name}"),
+                document=_FSInputFile(str(path), filename=f"{code}_{clean}"),
                 caption="im",
             )
             sent_any += 1
