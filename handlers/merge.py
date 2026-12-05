@@ -52,30 +52,49 @@ def _merge_msg_kb() -> InlineKeyboardMarkup:
 
 @router.callback_query(F.data == "merge:msgs")
 async def merge_msgs_start(cq: CallbackQuery, state: FSMContext):
-    """进入「用消息合并」：一条条发文字，最后合成一个 txt。"""
+    """进入「用消息合并」：一条条发文字，最后合成一个 txt。
+
+    重复进来**不清空**：之前收的内容保留着继续加（以前会静默清零，
+    用户看到「已收 10 条」下一句变「已收 5 条」，以为丢数据）。
+    """
     if not await ensure_member(cq):
         return
+    data = await state.get_data()
+    messages: list[str] = list(data.get("messages") or [])
+    chars = int(data.get("msg_chars") or 0)
+    # 从「上传文件」切过来时把 files 清掉，避免两种来源混在一起
     await state.update_data(
-        workdir=get_workdir(cq.from_user.id), messages=[], msg_chars=0
+        workdir=data.get("workdir") or get_workdir(cq.from_user.id),
+        messages=messages,
+        msg_chars=chars,
+        files=[],
     )
     await state.set_state(MergeStates.waiting_messages)
     await cq.answer()
+    if messages:
+        head = f"已经收着 <b>{len(messages)}</b> 条（{sum(m.count(chr(10)) + 1 for m in messages)} 行），继续发就行。"
+    else:
+        head = "把你想要的内容<b>一条一条发过来</b>（每条消息会单独占一行）："
     text = (
-        "✍️ <b>用消息合并</b>\n\n"
-        "把你想要的内容<b>一条一条发过来</b>（每条消息会单独占一行）：\n\n"
+        f"✍️ <b>用消息合并</b>\n\n{head}\n\n"
         "• 发多少条都行，最多 2000 条\n"
         "• 发完后点下面的「✅ 合并成 txt」\n"
         "• 发错了可以点「🗑 清空重发」\n\n"
-        "现在开始发吧，我在数着 👀"
+        "进度会在这条消息上实时更新，不会刷屏 👀"
     )
     try:
         await cq.message.edit_text(text, reply_markup=_merge_msg_kb())
+        await state.update_data(msg_ui=cq.message.message_id)
     except Exception:
-        await cq.message.answer(text, reply_markup=_merge_msg_kb())
+        sent = await cq.message.answer(text, reply_markup=_merge_msg_kb())
+        try:
+            await state.update_data(msg_ui=sent.message_id)
+        except Exception:
+            pass
 
 
 @router.message(MergeStates.waiting_messages, F.text)
-async def merge_msgs_collect(message: Message, state: FSMContext):
+async def merge_msgs_collect(message: Message, state: FSMContext, bot: Bot):
     """收集每条文本消息（空行也保留，方便排版）。"""
     text = message.text or ""
     async with user_lock(message.from_user.id):
@@ -101,14 +120,33 @@ async def merge_msgs_collect(message: Message, state: FSMContext):
         await state.update_data(messages=messages, msg_chars=chars)
         count = len(messages)
         lines = sum(m.count("\n") + 1 for m in messages)
+        ui_id = data.get("msg_ui")
 
-    # 每 5 条提示一次，别把聊天刷满
+    # 进度就地更新，不再每 5 条发一条新消息（以前会把聊天刷满）
+    progress = (
+        f"✍️ <b>用消息合并</b>\n\n"
+        f"📥 已收 <b>{count}</b> 条（共 {lines} 行）\n"
+        f"继续发，或点「✅ 合并成 txt」导出。"
+    )
     if count % 5 == 0 or count == 1:
-        await message.answer(
-            f"📥 已收 <b>{count}</b> 条（共 {lines} 行）。\n"
-            f"继续发，或点「✅ 合并成 txt」导出。",
-            reply_markup=_merge_msg_kb(),
-        )
+        edited = False
+        if ui_id:
+            try:
+                await bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=int(ui_id),
+                    text=progress,
+                    reply_markup=_merge_msg_kb(),
+                )
+                edited = True
+            except Exception:
+                edited = False
+        if not edited:
+            sent = await message.answer(progress, reply_markup=_merge_msg_kb())
+            try:
+                await state.update_data(msg_ui=sent.message_id)
+            except Exception:
+                pass
 
 
 @router.callback_query(F.data == "merge:msgs:reset")
@@ -119,6 +157,7 @@ async def merge_msgs_reset(cq: CallbackQuery, state: FSMContext):
         await cq.message.edit_text(
             "🗑 已清空，重新开始发内容吧。", reply_markup=_merge_msg_kb()
         )
+        await state.update_data(msg_ui=cq.message.message_id)
     except Exception:
         pass
 

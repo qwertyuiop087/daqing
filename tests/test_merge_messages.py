@@ -57,6 +57,17 @@ class FakeMessage:
         return self
 
 
+class FakeBot:
+    """只记录 edit_message_text，验证进度是就地更新而不是新发消息。"""
+
+    def __init__(self):
+        self.edits = []
+
+    async def edit_message_text(self, chat_id, message_id, text, **kw):
+        self.edits.append((message_id, text))
+        return True
+
+
 class FakeCq:
     def __init__(self, message, data=""):
         self.message = message
@@ -80,8 +91,9 @@ class TestMergeByMessages(unittest.TestCase):
         state = self._state()
 
         async def flow():
+            bot = FakeBot()
             for t in ("第一行", "第二行", "第三行"):
-                await m.merge_msgs_collect(FakeMessage(t), state)
+                await m.merge_msgs_collect(FakeMessage(t), state, bot)
             return await state.get_data()
 
         data = asyncio.run(flow())
@@ -92,9 +104,10 @@ class TestMergeByMessages(unittest.TestCase):
         state = self._state()
 
         async def flow():
-            await m.merge_msgs_collect(FakeMessage("a"), state)
-            await m.merge_msgs_collect(FakeMessage(""), state)
-            await m.merge_msgs_collect(FakeMessage("b"), state)
+            bot = FakeBot()
+            await m.merge_msgs_collect(FakeMessage("a"), state, bot)
+            await m.merge_msgs_collect(FakeMessage(""), state, bot)
+            await m.merge_msgs_collect(FakeMessage("b"), state, bot)
             return await state.get_data()
 
         data = asyncio.run(flow())
