@@ -39,6 +39,7 @@ class DedupStates(StatesGroup):
 class MergeStates(StatesGroup):
     waiting_files = State()     # 等待上传多个 TXT
     waiting_filename = State()  # 等待输入导出文件名
+    waiting_messages = State()  # 等待用户一条条发消息（合并成 txt）
 
 
 class SortStates(StatesGroup):

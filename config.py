@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-06.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-06.2"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-06.2",
+        [
+            "合并文本新增「✍️ 用消息合并」：一条条发文字，攒完自动合成一个 txt，不用先上传文件",
+            "最多 2000 条 / 8MB 文本；支持空行原样保留、清空重发、自定义导出文件名",
+        ],
+    ),
     (
         "2026-12-06.1",
         [
