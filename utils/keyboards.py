@@ -111,7 +111,6 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
         ("抽奖中心", "menu:lottery"),
         ("会员中心", "menu:membership"),
         ("购买会员", "buy:plans"),
-        ("🎬 使用教程", "menu:tutorial"),
     ]
     if is_admin:
         buttons.append(("管理面板", "menu:admin"))
