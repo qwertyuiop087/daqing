@@ -17,6 +17,7 @@ from handlers import (
     rename,
     sort,
     split,
+    tutorial,
     start,
     vcf,
     wash,
@@ -28,6 +29,7 @@ from handlers import (
 def register_all_routers(dp: Dispatcher) -> None:
     # 先注册洗数据回传路由，避免被其他文件 handler 拦截
     dp.include_router(wash.wash_reply_router)
+    dp.include_router(tutorial.router)
     dp.include_router(start.router)
     dp.include_router(membership.router)
     dp.include_router(buy.router)
