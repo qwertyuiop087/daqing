@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-06.3"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-07.1"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-07.1",
+        [
+            "修「洗完的结果被判成空号检测」：客户把空号检测结果拿去洗数据，回传文件名里带「号码检测」会被误判，报「无法匹配用户」并丢文件",
+            "回传判别改成先查 wash_code / phone_check_code 两个映射，再看名字里有没有「苹果/安卓」标记，不再靠名字猜业务",
+        ],
+    ),
     (
         "2026-12-06.3",
         [
