@@ -99,6 +99,25 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
+    # 上游还在跑上一批：先别收钱，也别排队
+    from database import pending_phone_checks
+
+    with SessionLocal() as session:
+        waiting = pending_phone_checks(session, message.from_user.id)
+    if waiting:
+        await message.answer(
+            "⏳ <b>上一批还在处理中</b>\n\n"
+            f"还有 {len(waiting)} 个空号检测任务没回结果（任务码："
+            + "、".join(f"<code>{c}</code>" for c in waiting[:3])
+            + "）。\n\n"
+            "上游系统忙的时候一批要跑几分钟，等它把结果发回来再提交下一批，"
+            "避免重复扣费。\n\n"
+            "（只拦最近 1 小时内的任务，更早没回结果会自动忽略）",
+            reply_markup=menu_kb(message.from_user.id),
+        )
+        await cleanup_state(state)
+        return
+
     # 生成临时文件
     import random
     import string
@@ -122,25 +141,6 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
 
     if not alt_user_id:
         await message.answer("⚠️ 小号未登录，请联系管理员在管理面板登录小号。")
-        await cleanup_state(state)
-        return
-
-    # 上游还在跑上一批：先别收钱，也别排队
-    from database import pending_phone_checks
-
-    with SessionLocal() as session:
-        waiting = pending_phone_checks(session, message.from_user.id)
-    if waiting:
-        await message.answer(
-            "⏳ <b>上一批还在处理中</b>\n\n"
-            f"还有 {len(waiting)} 个空号检测任务没回结果（任务码："
-            + "、".join(f"<code>{c}</code>" for c in waiting[:3])
-            + "）。\n\n"
-            "上游系统忙的时候一批要跑几分钟，等它把结果发回来再提交下一批，"
-            "避免重复扣费。\n\n"
-            "（只拦最近 1 小时内的任务，更早没回结果会自动忽略）",
-            reply_markup=menu_kb(message.from_user.id),
-        )
         await cleanup_state(state)
         return
 

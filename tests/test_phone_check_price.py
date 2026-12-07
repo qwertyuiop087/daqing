@@ -107,6 +107,13 @@ class TestHandlerWiring(unittest.TestCase):
         self.assertNotIn("空号检测系统", self.src)
 
 
+    def test_guard_runs_before_mapping_write(self):
+        """线上 bug：守卫写在「写自己的映射」之后，导致每次提交都被自己挡住。"""
+        g = self.src.index("pending_phone_checks(session, message.from_user.id)")
+        m = self.src.index('f"phone_check_code:{random_code}"')
+        self.assertLess(g, m, "守卫必须在写映射之前判断")
+
+
 class TestPendingGuard(unittest.TestCase):
     """上游还在跑上一批时不许再提交（避免重复扣费）。"""
 
