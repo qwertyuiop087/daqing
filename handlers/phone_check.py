@@ -143,6 +143,16 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             session.commit()
         paid = True
 
+    # 扣完再读一次余额，直接回显给用户，避免「到底扣没扣」的疑惑
+    after_balance = balance
+    if cost > 0:
+        with SessionLocal() as session:
+            after_balance = get_wash_balance(session, uid)
+        print(
+            f"[phonecheck] {uid} 空号检测 {len(phones):,} 个 → 扣 ¥{cost:.4f}，"
+            f"余额 ¥{after_balance:.4f}"
+        )
+
     def _refund(reason: str) -> None:
         """提交失败时把钱退回去。"""
         if not paid:
@@ -178,7 +188,9 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         return
 
     await progress_msg.edit_text(
-        f"✅ 已提交 {len(phones)} 个号码到空号检测系统（费用 ¥{cost:.4f}），\n"
+        f"✅ 已提交 {len(phones)} 个号码到空号检测系统\n"
+        + (f"💰 本次费用 ¥{cost:.4f}，扣后余额 ¥{after_balance:.4f}\n" if cost > 0 else "")
+        + 
         "检测完成后会自动把结果发给你，请稍等。"
     )
     await maybe_drop(message, "空号检测")

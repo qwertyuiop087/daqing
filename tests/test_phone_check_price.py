@@ -85,6 +85,12 @@ class TestHandlerWiring(unittest.TestCase):
     def test_submit_message_shows_cost(self):
         self.assertIn("费用 ¥{cost:.4f}", self.src)
 
+    def test_submit_message_shows_balance_after(self):
+        """扣完余额要回显，否则用户会怀疑「到底扣没扣」。"""
+        self.assertIn("扣后余额", self.src)
+        self.assertIn("after_balance", self.src)
+        self.assertIn("[phonecheck]", self.src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
