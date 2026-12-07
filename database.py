@@ -1378,7 +1378,7 @@ def get_washed_breakdown(session) -> tuple[int, int]:
 
 # 空号检测任务超过这么久还没回结果，就当它没了（上游丢单/客户取消了），
 # 不再挡着用户提交下一批；顺手把这条脏记录删掉。
-PHONE_CHECK_PENDING_MINUTES = 15
+PHONE_CHECK_PENDING_MINUTES = 60
 
 
 def pending_phone_checks(

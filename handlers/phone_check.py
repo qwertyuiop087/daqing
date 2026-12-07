@@ -137,7 +137,7 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             + "）。\n\n"
             "上游系统忙的时候一批要跑几分钟，等它把结果发回来再提交下一批，"
             "避免重复扣费。\n\n"
-            "（只拦最近 15 分钟内的任务，更早没回结果会自动忽略）",
+            "（只拦最近 1 小时内的任务，更早没回结果会自动忽略）",
             reply_markup=menu_kb(message.from_user.id),
         )
         await cleanup_state(state)

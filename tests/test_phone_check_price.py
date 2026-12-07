@@ -120,15 +120,20 @@ class TestPendingGuard(unittest.TestCase):
             self.assertEqual(pending_phone_checks(s, UID), ["aaa1111"])
             self.assertEqual(pending_phone_checks(s, 999), [])
 
+    def test_window_is_one_hour(self):
+        from database import PHONE_CHECK_PENDING_MINUTES
+
+        self.assertEqual(PHONE_CHECK_PENDING_MINUTES, 60)
+
     def test_stale_tasks_are_ignored_and_removed(self):
-        """超过 15 分钟没回结果的不该再拦人（旧版本会永久挡着）。"""
+        """超过 1 小时没回结果的不该再拦人（旧版本会永久挡着）。"""
         import time as _time
 
         from database import AppConfig, SessionLocal, get_config, pending_phone_checks, set_config
 
         with SessionLocal() as s:
             set_config(s, "phone_check_code:oldfmt1", str(UID))                 # 老格式
-            set_config(s, "phone_check_code:stale01", f"{UID}:{int(_time.time()) - 3600}")
+            set_config(s, "phone_check_code:stale01", f"{UID}:{int(_time.time()) - 7200}")
             left = pending_phone_checks(s, UID)
             self.assertNotIn("oldfmt1", left)
             self.assertNotIn("stale01", left)
