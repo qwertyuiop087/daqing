@@ -406,16 +406,48 @@ def bulk_upsert_phone_profiles(session, pairs, chunk: int = 5000) -> dict:
     return result
 
 
-def lookup_phone_profiles(session, phones) -> dict[str, str]:
-    """批量查询号码类型，返回 {号码: 苹果/安卓}。"""
+def lookup_phone_profiles(session, phones, on_progress=None, chunk: int | None = None):
+    """批量查询号码类型，返回 {号码: 苹果/安卓}。
+
+    两个性能点（撞库 15 万号时会很明显）：
+    1. PostgreSQL 走 `phone = ANY(:arr)`，一批 5000 个只用一条 SQL；
+       以前是 500 个一条，15 万号要打 300 次库，慢的时候一条就要几十毫秒。
+    2. 支持进度回调：每查完一批就回报一次，前端的进度条不会卡在 0%。
+    """
     result: dict[str, str] = {}
     uniq = [p for p in dict.fromkeys(phones) if p]
-    for i in range(0, len(uniq), 500):
-        chunk = uniq[i : i + 500]
-        for row in session.scalars(
-            select(PhoneProfile).where(PhoneProfile.phone.in_(chunk))
-        ):
-            result[row.phone] = row.kind
+    total = len(uniq)
+    if not total:
+        return result
+
+    is_pg = False
+    try:
+        is_pg = session.bind is not None and session.bind.dialect.name == "postgresql"
+    except Exception:
+        is_pg = False
+
+    step = chunk or (20000 if is_pg else 900)
+    for i in range(0, total, step):
+        part = uniq[i : i + step]
+        if is_pg:
+            from sqlalchemy import text as _text
+
+            rows = session.execute(
+                _text("SELECT phone, kind FROM phone_profiles WHERE phone = ANY(:arr)"),
+                {"arr": part},
+            )
+            for phone, kind in rows:
+                result[str(phone)] = str(kind)
+        else:
+            for row in session.scalars(
+                select(PhoneProfile).where(PhoneProfile.phone.in_(part))
+            ):
+                result[row.phone] = row.kind
+        if on_progress is not None:
+            try:
+                on_progress(min(i + step, total), total)
+            except Exception:
+                pass
     return result
 
 

@@ -1660,11 +1660,18 @@ def _collision_progress_text(prog: dict) -> str:
     lines = [
         "🍎 <b>苹果iM撞库 · 处理中</b>",
         "",
-        f"{_progress_bar(pct)} <b>{pct:.0f}%</b>",
+        f"{_progress_bar(pct)} <b>{pct:.0f}%</b>" if pct >= 1 else f"{_progress_bar(pct)} <b>{pct:.1f}%</b>",
         f"阶段：{stage}",
     ]
     if total:
         lines.append(f"已处理：<b>{done:,}</b> / {total:,} 个")
+        # 速度与预计剩余：卡住时至少能看出是不是在动
+        if done > 0 and elapsed > 1:
+            rate = done / elapsed
+            lines.append(f"速度：{rate:,.0f} 个/秒")
+            left = max(0.0, (total - done) / rate) if rate else 0.0
+            if left > 1:
+                lines.append(f"预计还需：{_fmt_duration(left)}")
     lines.append(f"已用：{_fmt_duration(elapsed)}")
     lines.append("")
     lines.append("⚠️ <b>请不要重复点击</b>，处理完会自动发送结果。")
@@ -1695,7 +1702,11 @@ def _collision_prepare(files: list, prog: dict) -> list:
 
 
 def _collision_lookup(all_phones: list, prog: dict) -> dict:
-    """线程里跑：分批查本地号码库，返回 {号码: 类型}。分批是为了报进度。"""
+    """线程里跑：查本地号码库，返回 {号码: 类型}。
+
+    进度回调按「每批查完」更新，所以 15 万号也能看到百分比在动；
+    以前是每 5 万一批才更新一次，第一条慢查询就能让进度条卡在 0% 几十秒。
+    """
     from database import lookup_phone_profiles
 
     kinds: dict[str, str] = {}
@@ -1703,11 +1714,13 @@ def _collision_lookup(all_phones: list, prog: dict) -> dict:
     prog["stage"] = "查询本地号码库"
     prog["total"] = total
     prog["done"] = 0
-    for i in range(0, total, COLLISION_LOOKUP_CHUNK):
-        part = all_phones[i : i + COLLISION_LOOKUP_CHUNK]
-        with SessionLocal() as session:
-            kinds.update(lookup_phone_profiles(session, part))
-        prog["done"] = min(i + len(part), total)
+
+    def _tick(done: int, _total: int) -> None:
+        prog["done"] = done
+
+    with SessionLocal() as session:
+        kinds = lookup_phone_profiles(session, all_phones, on_progress=_tick)
+    prog["done"] = total
     return kinds
 
 

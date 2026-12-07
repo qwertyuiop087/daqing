@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-07.4"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-07.5"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-07.5",
+        [
+            "修撞库进度卡 0%：查库改成 PG 单条 ANY 查询（2 万一批）、并按批回报进度",
+            "进度条新增「速度 / 预计还需」，1% 以下显示一位小数，看起来不再像卡死",
+        ],
+    ),
     (
         "2026-12-07.4",
         [
