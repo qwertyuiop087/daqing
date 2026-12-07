@@ -91,6 +91,12 @@ class TestHandlerWiring(unittest.TestCase):
         self.assertIn("after_balance", self.src)
         self.assertIn("[phonecheck]", self.src)
 
+    def test_menu_shows_price_before_upload(self):
+        """进页面就要说清价格和余额，别等提交才知道扣钱。"""
+        self.assertIn("元 / 1 万个号", self.src)
+        self.assertIn("当前余额", self.src)
+        self.assertIn("最多可检测约", self.src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

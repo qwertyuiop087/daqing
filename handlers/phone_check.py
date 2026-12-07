@@ -38,6 +38,23 @@ async def menu_phone_check(cq: CallbackQuery, state: FSMContext):
         )
         return
 
+    # 价格与余额：进页面就说清楚，别等提交了才知道要扣钱
+    from database import get_wash_balance, get_wash_svc_prices
+
+    with SessionLocal() as session:
+        per_wan = float(get_wash_svc_prices(session).get("PC", 12.0) or 0.0)
+        balance = get_wash_balance(session, cq.from_user.id)
+
+    if per_wan > 0:
+        affordable = int(balance / per_wan * 10000) if per_wan else 0
+        price_line = (
+            f"💰 计费：<b>{per_wan:g} 元 / 1 万个号</b>（按提交号码数收费）\n"
+            f"　 例：1 万个号 ¥{per_wan:g}，5 万个号 ¥{per_wan * 5:g}\n"
+            f"　 当前余额 ¥{balance:.4f}，最多可检测约 <b>{affordable:,}</b> 个号码\n\n"
+        )
+    else:
+        price_line = "💰 当前免费（管理员未设置单价）\n\n"
+
     await state.update_data(workdir=get_workdir(cq.from_user.id))
     await state.set_state(PhoneCheckStates.waiting_file)
     await cq.answer()
@@ -45,6 +62,7 @@ async def menu_phone_check(cq: CallbackQuery, state: FSMContext):
         "🔍 <b>空号检测</b>\n\n"
         "请发送号码列表，<b>一行一个</b>（可直接发文本消息，或上传 TXT 文件）。\n\n"
         "系统会自动通过小号提交到空号检测系统，检测完成后自动把结果发给你。\n\n"
+        f"{price_line}"
         f"单次最多处理 <b>{settings.MAX_PHONES}</b> 个号码。",
         reply_markup=cancel_kb(),
     )
