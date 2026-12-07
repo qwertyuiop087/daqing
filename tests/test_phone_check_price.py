@@ -129,6 +129,15 @@ class TestHandlerWiring(unittest.TestCase):
         self.assertLess(fail, drop)
 
 
+    def test_delivery_marks_done_not_delete(self):
+        src = open(
+            os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
+            encoding="utf-8",
+        ).read()
+        self.assertIn(":done", src)
+        self.assertIn("标记任务完成失败", src)
+
+
 class TestPendingGuard(unittest.TestCase):
     """上游还在跑上一批时不许再提交（避免重复扣费）。"""
 
@@ -187,12 +196,37 @@ class TestPendingGuard(unittest.TestCase):
         self.assertIn("pending_phone_checks", src)
         self.assertIn("上一批还在处理中", src)
 
-    def test_result_delivery_clears_mapping(self):
+    def test_result_delivery_marks_done(self):
+        """一次检测回多个文件，投递后只能标记，不能删映射。"""
         src = open(
             os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
             encoding="utf-8",
         ).read()
-        self.assertIn("清理任务映射", src)
+        self.assertIn("标记任务完成失败", src)
+        self.assertIn(":done", src)
+
+
+    def test_done_flag_keeps_routing_but_not_blocking(self):
+        """一次检测回 4 个文件：投递后映射要留着路由，但不能继续挡人。"""
+        import time as _time
+
+        from database import (
+            AppConfig,
+            SessionLocal,
+            pending_phone_checks,
+            set_config,
+        )
+
+        with SessionLocal() as s:
+            s.query(AppConfig).delete()
+            s.commit()
+            now = int(_time.time())
+            set_config(s, "phone_check_code:done001", f"{UID}:{now}:done")
+            self.assertEqual(pending_phone_checks(s, UID), [])
+        with SessionLocal() as s:
+            from database import get_config
+
+            self.assertTrue(get_config(s, "phone_check_code:done001", ""), "映射必须保留")
 
 
 if __name__ == "__main__":

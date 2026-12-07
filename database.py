@@ -1417,6 +1417,12 @@ def pending_phone_checks(
         except ValueError:
             stale.append(row)
             continue
+        done = len(parts) > 2 and parts[2] == "done"
+        if done:
+            # 已经回过结果：还剩几个文件要发，但不再挡人
+            if _time.time() - ts > 2 * 3600:
+                stale.append(row)
+            continue
         if ts >= cutoff:
             out.append((row.key or "")[len(prefix):])
         else:

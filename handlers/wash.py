@@ -3150,14 +3150,21 @@ async def alt_user_reply(message: Message, bot: Bot):
         )
         if ok:
             print(f"✅ 已把空号检测结果发给用户 {user_id}")
-            # 结果到手就把映射删掉：这个任务不再“处理中”，用户也能提交下一批
+            # 一次检测会回多个文件（活跃号/空号/沉默号/风险号），
+            # 所以不能删映射，只打上 :done —— 后面的文件还要靠它路由，
+            # 但「:done」的任务不再算待回，用户也不会被挡着。
             try:
-                from database import delete_config
-
+                parts = str(phone_uid).split(":")
+                uid_part = parts[0]
+                ts_part = parts[1] if len(parts) > 1 else str(int(__import__("time").time()))
                 with SessionLocal() as session:
-                    delete_config(session, f"phone_check_code:{code}")
+                    set_config(
+                        session,
+                        f"phone_check_code:{code}",
+                        f"{uid_part}:{ts_part}:done",
+                    )
             except Exception as exc:
-                print(f"[phonecheck] 清理任务映射失败：{exc}")
+                print(f"[phonecheck] 标记任务完成失败：{exc}")
         else:
             await _alert_undelivered(bot, filename, random_code, user_id)
         return
