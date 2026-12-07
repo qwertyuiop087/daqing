@@ -152,7 +152,7 @@ def invalidate_library_cache() -> None:
 def _read_phones(path: str) -> list[str]:
     """读一个 txt，按出现顺序取出全部手机号。"""
     from services.file_ops import decode_bytes, read_file
-    from utils.phone_db import extract_phones
+    from utils.phone_db import extract_numbers as extract_phones
 
     return extract_phones(decode_bytes(read_file(path)))
 

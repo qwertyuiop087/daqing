@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-07.5"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-07.6"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-07.6",
+        [
+            "提取手机号支持国外号码：美加 1+10 位、带 +/00 的国际号都能识别（以前只认国内 1[3-9]，1 万个美加号只提出 153 个）",
+            "洗数据 / 苹果iM撞库 / 预撞库拆分同步改用新提取规则，美加号名单也能正常洗",
+        ],
+    ),
     (
         "2026-12-07.5",
         [

@@ -160,6 +160,54 @@ def extract_phones(text: str) -> list[str]:
     return result
 
 
+# 国际号码：+<国家码><号码> 或 00<国家码><号码>，7~15 位
+_RE_INTL = re.compile(r"(?<![\d])(?:\+|00)\d{7,15}(?![\d])")
+# 北美号码：11 位且以 1 开头（1 + 10 位），前面没有 + 时也要认
+_RE_NANP = re.compile(r"(?<![\d])1\d{10}(?![\d])")
+
+
+def extract_numbers(text: str) -> list[str]:
+    """提取「号码」，国内手机号 + 国外号码都要（撞库/洗数据的实际用法）。
+
+    规则（按优先级，互不重复计数）：
+    1. 国内手机号：可选 +86 / 空格 / 横杠，形如 1[3-9]xxxxxxxxx；
+    2. 北美号码：1 + 10 位（例如 12252357070）—— 以前这类号码只有 1[3-9] 开头的
+       能勉强被当成国内号，1[2] 开头的全部被丢掉，1 万个号的名单只提出 153 个；
+    3. 国际号码：带 + 或 00 前缀的 7~15 位（+44…、+7…），保留国家码。
+
+    返回纯数字串（去掉 + 和 00 前缀），保持出现顺序、含重复。
+    """
+    spans: list[tuple[int, int, str]] = []
+
+    for m in _RE_PHONE.finditer(text):
+        digits = re.sub(r"\D", "", m.group(0))
+        if len(digits) > 11:
+            digits = digits[-11:]
+        if len(digits) == 11 and digits[0] == "1" and digits[1] in "3456789":
+            spans.append((m.start(), m.end(), digits))
+
+    for m in _RE_NANP.finditer(text):
+        spans.append((m.start(), m.end(), m.group(0)))
+
+    for m in _RE_INTL.finditer(text):
+        digits = re.sub(r"\D", "", m.group(0))
+        if digits.startswith("00"):
+            digits = digits[2:]
+        if 7 <= len(digits) <= 15:
+            spans.append((m.start(), m.end(), digits))
+
+    # 重叠的取更长的那个，避免同一个号码被两种规则各算一次
+    spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    picked: list[tuple[int, int, str]] = []
+    for s, e, d in spans:
+        if picked and s < picked[-1][1]:
+            if e - s > picked[-1][1] - picked[-1][0]:
+                picked[-1] = (s, e, d)
+            continue
+        picked.append((s, e, d))
+    return [d for _s, _e, d in picked]
+
+
 def phone_from_record(record: str) -> str:
     """从一行文本中提取第一个合法手机号。"""
     norm = normalize_phone(record)

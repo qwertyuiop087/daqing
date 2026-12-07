@@ -19,19 +19,17 @@ from utils.keyboards import finish_upload_kb, menu_kb
 router = Router(name="extract")
 
 _SUPPORTED = (".txt", ".text", ".csv", ".xlsx", ".xls")
-_RE_PHONE = re.compile(r"(?<![\d])(?:\+?86)?[ -]?1[3-9](?:[ -]?\d){9}(?![\d])")
 
 
 def extract_phone_numbers(text: str) -> list[str]:
-    """提取 11 位手机号（可带 +86 / 空格 / 横杠），返回纯数字。"""
-    result = []
-    for m in _RE_PHONE.finditer(text):
-        digits = re.sub(r"\D", "", m.group(0))
-        if len(digits) > 11:
-            digits = digits[-11:]
-        if len(digits) == 11 and digits[0] == "1" and digits[1] in "3456789":
-            result.append(digits)
-    return result
+    """提取号码：国内手机号 + 北美 1+10 位 + 带 +/00 的国际号。
+
+    以前只认国内 1[3-9]xxxxxxxxx，把美加号（12252357070 这种）全丢了：
+    1 万个号的名单只提出 153 个。现在统一走 phone_db.extract_numbers。
+    """
+    from utils.phone_db import extract_numbers
+
+    return extract_numbers(text)
 
 
 def read_text_by_suffix(path: str, fname: str) -> str:

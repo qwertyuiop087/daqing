@@ -384,7 +384,7 @@ async def _download_result_phones(bot, doc) -> list:
     import tempfile
 
     from services.file_ops import decode_bytes, read_file
-    from utils.phone_db import extract_phones
+    from utils.phone_db import extract_numbers as extract_phones
 
     workdir = tempfile.mkdtemp(prefix="impre_")
     try:
@@ -1492,7 +1492,7 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
     # 统计行数与手机号数量
     try:
         from services.file_ops import decode_bytes, read_file
-        from utils.phone_db import extract_phones
+        from utils.phone_db import extract_numbers as extract_phones
         text = decode_bytes(read_file(tmp_path))
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         phones = 0
@@ -1681,7 +1681,7 @@ def _collision_progress_text(prog: dict) -> str:
 def _collision_prepare(files: list, prog: dict) -> list:
     """线程里跑：逐文件读取并提取号码（大文件很慢，绝不能占着事件循环）。"""
     from services.file_ops import decode_bytes, read_file
-    from utils.phone_db import extract_phones
+    from utils.phone_db import extract_numbers as extract_phones
 
     batches: list[tuple[str, list[str]]] = []
     prog["stage"] = "读取文件"
