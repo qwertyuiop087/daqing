@@ -121,6 +121,24 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         await cleanup_state(state)
         return
 
+    # 上游还在跑上一批：先别收钱，也别排队
+    from database import pending_phone_checks
+
+    with SessionLocal() as session:
+        waiting = pending_phone_checks(session, message.from_user.id)
+    if waiting:
+        await message.answer(
+            "⏳ <b>上一批还在处理中</b>\n\n"
+            f"还有 {len(waiting)} 个空号检测任务没回结果（任务码："
+            + "、".join(f"<code>{c}</code>" for c in waiting[:3])
+            + "）。\n\n"
+            "上游系统忙的时候一批要跑几分钟，等它把结果发回来再提交下一批，"
+            "避免重复扣费。",
+            reply_markup=menu_kb(message.from_user.id),
+        )
+        await cleanup_state(state)
+        return
+
     # ---- 计费：空号检测按「元/万号」收费（默认 5 元/万） ----
     from database import WashOrder, add_wash_balance, deduct_wash_balance, get_wash_balance
     from database import get_wash_svc_prices

@@ -1376,6 +1376,24 @@ def get_washed_breakdown(session) -> tuple[int, int]:
     return int(charged), int(pending)
 
 
+def pending_phone_checks(session, user_id: int) -> list[str]:
+    """这个用户还有哪些空号检测任务没回结果（phone_check_code:{码} = uid）。
+
+    上游（第三方检测系统）忙的时候，一批要跑好几分钟；
+    这期间再提交会重复扣费、而且大概率还是排队，所以先在入口挡一下。
+    """
+    prefix = "phone_check_code:"
+    out: list[str] = []
+    try:
+        rows = session.query(AppConfig).filter(AppConfig.key.like(prefix + "%")).all()
+    except Exception:
+        return out
+    for row in rows:
+        if str(row.value or "").strip() == str(user_id):
+            out.append((row.key or "")[len(prefix):])
+    return out
+
+
 def get_washed_total(session) -> int:
     """累计已洗数据行数 = 已扣费行数 + 待扣费行数（已提交但未完成的任务）。"""
     charged, pending = get_washed_breakdown(session)

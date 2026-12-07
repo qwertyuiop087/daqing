@@ -98,5 +98,46 @@ class TestHandlerWiring(unittest.TestCase):
         self.assertIn("最多可检测约", self.src)
 
 
+
+class TestPendingGuard(unittest.TestCase):
+    """上游还在跑上一批时不许再提交（避免重复扣费）。"""
+
+    def setUp(self):
+        from database import SessionLocal, init_db, set_config
+
+        init_db()
+        with SessionLocal() as s:
+            set_config(s, "phone_check_code:aaa1111", str(UID))
+
+    def test_pending_detected(self):
+        from database import SessionLocal, pending_phone_checks
+
+        with SessionLocal() as s:
+            self.assertEqual(pending_phone_checks(s, UID), ["aaa1111"])
+            self.assertEqual(pending_phone_checks(s, 999), [])
+
+    def test_mapping_cleared_after_delivery(self):
+        from database import SessionLocal, delete_config, pending_phone_checks
+
+        with SessionLocal() as s:
+            delete_config(s, "phone_check_code:aaa1111")
+            self.assertEqual(pending_phone_checks(s, UID), [])
+
+    def test_handler_blocks_when_pending(self):
+        src = open(
+            os.path.join(os.path.dirname(__file__), "..", "handlers", "phone_check.py"),
+            encoding="utf-8",
+        ).read()
+        self.assertIn("pending_phone_checks", src)
+        self.assertIn("上一批还在处理中", src)
+
+    def test_result_delivery_clears_mapping(self):
+        src = open(
+            os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
+            encoding="utf-8",
+        ).read()
+        self.assertIn("清理任务映射", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -3138,6 +3138,14 @@ async def alt_user_reply(message: Message, bot: Bot):
         )
         if ok:
             print(f"✅ 已把空号检测结果发给用户 {user_id}")
+            # 结果到手就把映射删掉：这个任务不再“处理中”，用户也能提交下一批
+            try:
+                from database import delete_config
+
+                with SessionLocal() as session:
+                    delete_config(session, f"phone_check_code:{code}")
+            except Exception as exc:
+                print(f"[phonecheck] 清理任务映射失败：{exc}")
         else:
             await _alert_undelivered(bot, filename, random_code, user_id)
         return
