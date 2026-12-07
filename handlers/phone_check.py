@@ -4,6 +4,7 @@ import os
 
 import requests
 from aiogram import Bot, F, Router
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
@@ -214,7 +215,7 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             print(f"[phonecheck] 退款失败：{exc}")
 
     # 发给小号，caption 标记是 phone_check
-    progress_msg = await message.answer(f"⏳ 正在提交 {len(phones)} 个号码到空号检测系统…")
+    progress_msg = await message.answer(f"⏳ 正在提交 {len(phones)} 个号码…")
     try:
         await bot.send_document(
             chat_id=int(alt_user_id),
@@ -228,10 +229,67 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         return
 
     await progress_msg.edit_text(
-        f"✅ 已提交 {len(phones)} 个号码到空号检测系统\n"
+        f"✅ 已提交 {len(phones)} 个号码，正在检测…\n"
         + (f"💰 本次费用 ¥{cost:.4f}，扣后余额 ¥{after_balance:.4f}\n" if cost > 0 else "")
         + 
         "检测完成后会自动把结果发给你，请稍等。"
     )
     await maybe_drop(message, "空号检测")
     await cleanup_state(state)
+
+
+@router.message(Command("空号任务", "pc_tasks"))
+async def phone_check_tasks_cmd(message: Message):
+    """管理员：查看/清理「还没回结果」的空号检测任务。
+
+    用法：
+      /空号任务        看列表
+      /空号任务 清除    清掉全部（客户马上就能继续提交）
+    """
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+
+    import time as _time
+
+    from database import AppConfig, delete_config, get_config
+
+    args = (message.text or "").split(maxsplit=1)
+    action = args[1].strip().lower() if len(args) > 1 else ""
+
+    prefix = "phone_check_code:"
+    rows = []
+    with SessionLocal() as session:
+        for row in session.query(AppConfig).filter(AppConfig.key.like(prefix + "%")).all():
+            code = (row.key or "")[len(prefix):]
+            raw = str(row.value or "")
+            uid, _, ts = raw.partition(":")
+            age = ""
+            if ts.isdigit():
+                mins = int((_time.time() - int(ts)) / 60)
+                age = f"{mins} 分钟前" if mins < 60 else f"{mins // 60} 小时前"
+            else:
+                age = "老格式（无时间）"
+            rows.append((code, uid or "?", age))
+
+    if action in ("清除", "清空", "clear", "clean"):
+        with SessionLocal() as session:
+            for row in session.query(AppConfig).filter(AppConfig.key.like(prefix + "%")).all():
+                delete_config(session, row.key)
+        await message.answer(
+            f"🧹 已清空 {len(rows)} 个待回任务记录。\n客户现在可以立刻提交新的空号检测。"
+        )
+        return
+
+    if not rows:
+        await message.answer("✅ 没有待回结果的空号检测任务（1 小时内的）。")
+        return
+
+    lines = [f"📋 <b>空号检测待回任务：{len(rows)} 个</b>", ""]
+    for code, uid, age in rows[:20]:
+        lines.append(f"· <code>{code}</code> · 用户 {uid} · {age}")
+    if len(rows) > 20:
+        lines.append(f"… 还有 {len(rows) - 20} 个")
+    lines += ["", "清理全部：<code>/空号任务 清除</code>"]
+    await message.answer("\n".join(lines), parse_mode="HTML")

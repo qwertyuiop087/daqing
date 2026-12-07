@@ -99,6 +99,14 @@ class TestHandlerWiring(unittest.TestCase):
 
 
 
+    def test_admin_task_command_exists(self):
+        self.assertIn('Command("空号任务", "pc_tasks")', self.src)
+        self.assertIn("已清空", self.src)
+
+    def test_no_system_wording_in_submit(self):
+        self.assertNotIn("空号检测系统", self.src)
+
+
 class TestPendingGuard(unittest.TestCase):
     """上游还在跑上一批时不许再提交（避免重复扣费）。"""
 
