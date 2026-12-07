@@ -109,7 +109,11 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
 
     # 存映射：随机码 → 用户ID
     with SessionLocal() as session:
-        set_config(session, f"phone_check_code:{random_code}", str(message.from_user.id))
+        set_config(
+            session,
+            f"phone_check_code:{random_code}",
+            f"{message.from_user.id}:{int(__import__('time').time())}",
+        )
 
     # 查小号ID
     with SessionLocal() as session:
@@ -132,7 +136,8 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             + "、".join(f"<code>{c}</code>" for c in waiting[:3])
             + "）。\n\n"
             "上游系统忙的时候一批要跑几分钟，等它把结果发回来再提交下一批，"
-            "避免重复扣费。",
+            "避免重复扣费。\n\n"
+            "（只拦最近 15 分钟内的任务，更早没回结果会自动忽略）",
             reply_markup=menu_kb(message.from_user.id),
         )
         await cleanup_state(state)

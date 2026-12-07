@@ -1376,21 +1376,61 @@ def get_washed_breakdown(session) -> tuple[int, int]:
     return int(charged), int(pending)
 
 
-def pending_phone_checks(session, user_id: int) -> list[str]:
-    """这个用户还有哪些空号检测任务没回结果（phone_check_code:{码} = uid）。
+# 空号检测任务超过这么久还没回结果，就当它没了（上游丢单/客户取消了），
+# 不再挡着用户提交下一批；顺手把这条脏记录删掉。
+PHONE_CHECK_PENDING_MINUTES = 15
 
-    上游（第三方检测系统）忙的时候，一批要跑好几分钟；
-    这期间再提交会重复扣费、而且大概率还是排队，所以先在入口挡一下。
+
+def pending_phone_checks(
+    session, user_id: int, max_age_minutes: int | None = None
+) -> list[str]:
+    """这个用户「最近的」空号检测任务里还没回结果的（phone_check_code:{码} = uid:时间戳）。
+
+    只挡**新鲜**的任务：上游忙的时候一批几分钟，这期间再提交会重复扣费；
+    但超过 PHONE_CHECK_PENDING_MINUTES 还没动静的，说明这批基本废了，
+    继续挡着只会让用户永远提交不了（旧版本还把映射永久留着，越积越多）。
     """
+    import time as _time
+
+    limit = PHONE_CHECK_PENDING_MINUTES if max_age_minutes is None else max_age_minutes
+    cutoff = _time.time() - limit * 60
     prefix = "phone_check_code:"
     out: list[str] = []
+    stale: list = []
     try:
         rows = session.query(AppConfig).filter(AppConfig.key.like(prefix + "%")).all()
     except Exception:
         return out
+
     for row in rows:
-        if str(row.value or "").strip() == str(user_id):
+        raw = str(row.value or "").strip()
+        parts = raw.split(":")
+        if len(parts) == 1:
+            # 老格式（只有 uid，没有时间）：无法判断，按过期处理并清掉
+            if parts[0] == str(user_id):
+                stale.append(row)
+            continue
+        if parts[0] != str(user_id):
+            continue
+        try:
+            ts = float(parts[1])
+        except ValueError:
+            stale.append(row)
+            continue
+        if ts >= cutoff:
             out.append((row.key or "")[len(prefix):])
+        else:
+            stale.append(row)
+
+    if stale:
+        try:
+            for row in stale:
+                session.delete(row)
+            session.commit()
+            print(f"[phonecheck] 清理过期任务映射 {len(stale)} 条")
+        except Exception as exc:
+            session.rollback()
+            print(f"[phonecheck] 清理过期映射失败：{exc}")
     return out
 
 

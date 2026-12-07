@@ -103,11 +103,15 @@ class TestPendingGuard(unittest.TestCase):
     """上游还在跑上一批时不许再提交（避免重复扣费）。"""
 
     def setUp(self):
-        from database import SessionLocal, init_db, set_config
+        import time as _time
+
+        from database import AppConfig, SessionLocal, init_db, set_config
 
         init_db()
         with SessionLocal() as s:
-            set_config(s, "phone_check_code:aaa1111", str(UID))
+            s.query(AppConfig).delete()
+            s.commit()
+            set_config(s, "phone_check_code:aaa1111", f"{UID}:{int(_time.time())}")
 
     def test_pending_detected(self):
         from database import SessionLocal, pending_phone_checks
@@ -115,6 +119,23 @@ class TestPendingGuard(unittest.TestCase):
         with SessionLocal() as s:
             self.assertEqual(pending_phone_checks(s, UID), ["aaa1111"])
             self.assertEqual(pending_phone_checks(s, 999), [])
+
+    def test_stale_tasks_are_ignored_and_removed(self):
+        """超过 15 分钟没回结果的不该再拦人（旧版本会永久挡着）。"""
+        import time as _time
+
+        from database import AppConfig, SessionLocal, get_config, pending_phone_checks, set_config
+
+        with SessionLocal() as s:
+            set_config(s, "phone_check_code:oldfmt1", str(UID))                 # 老格式
+            set_config(s, "phone_check_code:stale01", f"{UID}:{int(_time.time()) - 3600}")
+            left = pending_phone_checks(s, UID)
+            self.assertNotIn("oldfmt1", left)
+            self.assertNotIn("stale01", left)
+            self.assertIn("aaa1111", left)      # 刚提交的仍然要拦
+        with SessionLocal() as s:
+            self.assertEqual(get_config(s, "phone_check_code:oldfmt1", ""), "")
+            self.assertEqual(get_config(s, "phone_check_code:stale01", ""), "")
 
     def test_mapping_cleared_after_delivery(self):
         from database import SessionLocal, delete_config, pending_phone_checks
