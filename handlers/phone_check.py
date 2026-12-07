@@ -61,7 +61,6 @@ async def menu_phone_check(cq: CallbackQuery, state: FSMContext):
     await cq.message.edit_text(
         "🔍 <b>空号检测</b>\n\n"
         "请发送号码列表，<b>一行一个</b>（可直接发文本消息，或上传 TXT 文件）。\n\n"
-        "系统会自动通过小号提交到空号检测系统，检测完成后自动把结果发给你。\n\n"
         f"{price_line}"
         f"单次最多处理 <b>{settings.MAX_PHONES}</b> 个号码。",
         reply_markup=cancel_kb(),
