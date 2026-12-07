@@ -127,15 +127,7 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(phones))
 
-    # 存映射：随机码 → 用户ID
-    with SessionLocal() as session:
-        set_config(
-            session,
-            f"phone_check_code:{random_code}",
-            f"{message.from_user.id}:{int(__import__('time').time())}",
-        )
-
-    # 查小号ID
+    # 查小号ID（先确认能不能发，再收钱、再写映射）
     with SessionLocal() as session:
         alt_user_id = get_config(session, "alt_user_id", "")
 
@@ -194,6 +186,26 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             f"余额 ¥{after_balance:.4f}"
         )
 
+    # 扣费成功后才登记任务映射；发不出去就删掉，
+    # 否则这条记录会让用户被「上一批还在处理中」白白挡一小时
+    import time as _t2
+
+    with SessionLocal() as session:
+        set_config(
+            session,
+            f"phone_check_code:{random_code}",
+            f"{uid}:{int(_t2.time())}",
+        )
+
+    def _drop_task() -> None:
+        try:
+            from database import delete_config
+
+            with SessionLocal() as session:
+                delete_config(session, f"phone_check_code:{random_code}")
+        except Exception as exc:
+            print(f"[phonecheck] 清理任务映射失败：{exc}")
+
     def _refund(reason: str) -> None:
         """提交失败时把钱退回去。"""
         if not paid:
@@ -224,7 +236,10 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         )
     except Exception as e:
         _refund("空号检测提交失败退款")
-        await progress_msg.edit_text(f"⚠️ 提交失败：{e}\n\n费用已原路退回。")
+        _drop_task()   # 关键：发送没成功，这条任务不算存在
+        await progress_msg.edit_text(
+            f"⚠️ 提交失败：{str(e)[:120]}\n\n费用已原路退回，可以直接重试。"
+        )
         await cleanup_state(state)
         return
 

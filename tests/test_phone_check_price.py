@@ -114,6 +114,21 @@ class TestHandlerWiring(unittest.TestCase):
         self.assertLess(g, m, "守卫必须在写映射之前判断")
 
 
+    def test_mapping_written_after_charge_only(self):
+        """发失败不能留下映射，否则用户被白挡一小时。"""
+        charge = self.src.index("paid = True")
+        write = self.src.index('f"phone_check_code:{random_code}"')
+        send = self.src.index("await bot.send_document(")
+        self.assertLess(charge, write, "先扣费再写映射")
+        self.assertLess(write, send, "写映射要在发送之前")
+        self.assertIn("_drop_task()", self.src)
+
+    def test_failure_drops_task_mapping(self):
+        fail = self.src.index("空号检测提交失败退款")
+        drop = self.src.index("_drop_task()   # 关键", fail - 500)
+        self.assertLess(fail, drop)
+
+
 class TestPendingGuard(unittest.TestCase):
     """上游还在跑上一批时不许再提交（避免重复扣费）。"""
 
