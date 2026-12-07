@@ -103,6 +103,66 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         await cleanup_state(state)
         return
 
+    # ---- 计费：空号检测按「元/万号」收费（默认 5 元/万） ----
+    from database import WashOrder, add_wash_balance, deduct_wash_balance, get_wash_balance
+    from database import get_wash_svc_prices
+
+    uid = message.from_user.id
+    with SessionLocal() as session:
+        per_wan = float(get_wash_svc_prices(session).get("PC", 12.0) or 0.0)
+        balance = get_wash_balance(session, uid)
+    cost = round(per_wan * len(phones) / 10000.0, 4)
+
+    if cost > 0 and balance < cost:
+        await message.answer(
+            "⚠️ 余额不足！\n\n"
+            f"提交号码：{len(phones):,} 个\n"
+            f"本次费用：¥{cost:.4f}（{per_wan:g} 元/万号）\n"
+            f"当前余额：¥{balance:.4f}",
+            reply_markup=menu_kb(uid),
+        )
+        await cleanup_state(state)
+        return
+
+    paid = False
+    if cost > 0:
+        with SessionLocal() as session:
+            if not deduct_wash_balance(session, uid, cost):
+                await message.answer("⚠️ 扣费失败（余额不足），请充值后重试。", reply_markup=menu_kb(uid))
+                await cleanup_state(state)
+                return
+            session.add(
+                WashOrder(
+                    user_id=uid,
+                    filename=f"空号检测 {len(phones)}个号码",
+                    row_count=len(phones),
+                    cost=cost,
+                    type="deduct",
+                )
+            )
+            session.commit()
+        paid = True
+
+    def _refund(reason: str) -> None:
+        """提交失败时把钱退回去。"""
+        if not paid:
+            return
+        try:
+            with SessionLocal() as session:
+                add_wash_balance(session, uid, cost)
+                session.add(
+                    WashOrder(
+                        user_id=uid,
+                        filename=reason,
+                        row_count=-len(phones),
+                        cost=-cost,
+                        type="refund",
+                    )
+                )
+                session.commit()
+        except Exception as exc:
+            print(f"[phonecheck] 退款失败：{exc}")
+
     # 发给小号，caption 标记是 phone_check
     progress_msg = await message.answer(f"⏳ 正在提交 {len(phones)} 个号码到空号检测系统…")
     try:
@@ -112,12 +172,13 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             caption="phone_check",
         )
     except Exception as e:
-        await progress_msg.edit_text(f"⚠️ 提交失败：{e}")
+        _refund("空号检测提交失败退款")
+        await progress_msg.edit_text(f"⚠️ 提交失败：{e}\n\n费用已原路退回。")
         await cleanup_state(state)
         return
 
     await progress_msg.edit_text(
-        f"✅ 已提交 {len(phones)} 个号码到空号检测系统，\n"
+        f"✅ 已提交 {len(phones)} 个号码到空号检测系统（费用 ¥{cost:.4f}），\n"
         "检测完成后会自动把结果发给你，请稍等。"
     )
     await maybe_drop(message, "空号检测")
