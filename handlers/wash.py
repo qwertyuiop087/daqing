@@ -132,6 +132,18 @@ async def _send_document_retry(bot, chat_id: int, document, caption: str, attemp
         except Exception as e:
             if i == attempts - 1:
                 print(f"❌ 发送给 {chat_id} 最终失败: {e}")
+                # 网络抖动发不出去：排进补发队列，别让客户白等
+                try:
+                    from utils import outbox as _outbox
+
+                    _outbox.enqueue(
+                        chat_id,
+                        document,
+                        caption,
+                        tag=f"{chat_id}",
+                    )
+                except Exception as exc:
+                    print(f"[outbox] 入队异常：{exc}")
                 return None
             await asyncio.sleep(delay)
             delay *= 2

@@ -59,13 +59,44 @@ from aiogram.client.session.aiohttp import AiohttpSession as _AiohttpSession
 
 
 class TgSession(_AiohttpSession):
-    """强制 IPv4、禁用连接复用（绕开 NAT 死连接 / IPv6 黑洞）。"""
+    """强制 IPv4、禁用连接复用（绕开 NAT 死连接 / IPv6 黑洞）。
+
+    再叠一层「网络层重试」：Telegram 今天经常 reset，一次失败就丢文件/丢消息；
+    这里对连接类错误做指数退避重试（1/2/4/8 秒），只重试连接失败，
+    Telegram 明确返回的业务错误照常抛出。
+    """
+
+    NETWORK_RETRIES = 4
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         init = getattr(self, "_connector_init", None)
         if isinstance(init, dict):  # aiogram 3.2x 的连接池参数，直接改它
             init.update(limit=16, force_close=True, family=_socket.AF_INET)
+
+    async def make_request(self, bot, method, timeout=None):
+        import asyncio as _asyncio
+
+        from aiogram.exceptions import TelegramNetworkError as _TgNetErr
+
+        last: Exception | None = None
+        for attempt in range(1, self.NETWORK_RETRIES + 1):
+            try:
+                return await super().make_request(bot, method, timeout)
+            except (_TgNetErr, _aiohttp.ClientError, OSError) as e:  # noqa: PERF203
+                last = e
+                if attempt == self.NETWORK_RETRIES:
+                    break
+                wait = 2 ** (attempt - 1)
+                logging.warning(
+                    "🌐 Telegram 网络异常（第 %d/%d 次，%ss 后重试）：%s",
+                    attempt,
+                    self.NETWORK_RETRIES,
+                    wait,
+                    e,
+                )
+                await _asyncio.sleep(wait)
+        raise last if last else RuntimeError("network request failed")
 
 
 class TgBot(Bot):
@@ -1433,6 +1464,14 @@ async def main() -> None:
     # 启动小号客户端（洗数据中转）
     from utils.telethon_client import start_userbot
     asyncio.create_task(start_userbot(bot))
+    # 投递补发队列：网络恢复后自动把没发出去的结果补上
+    try:
+        from utils import outbox as _outbox
+
+        asyncio.create_task(_outbox.worker(bot))
+        print("[outbox] 补发队列已启动")
+    except Exception as _e:
+        print(f"[outbox] 启动失败：{_e}")
 
     # 启动会员到期提醒 + 每日对账日报
     from utils.reminders import start_reminders
