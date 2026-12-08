@@ -2224,12 +2224,18 @@ def _im_downgrade_on() -> bool:
 
 
 def _im_prewash_status_text(
-    on: bool, autosave: bool | None = None, downgrade: bool | None = None
+    on: bool,
+    autosave: bool | None = None,
+    downgrade: bool | None = None,
+    min_rows: int | None = None,
 ) -> str:
     if autosave is None:
         autosave = _im_autosave_on()
     if downgrade is None:
         downgrade = _im_downgrade_on()
+    if min_rows is None:
+        with SessionLocal() as session:
+            min_rows = im_prewash.min_rows(session)
     body = (
         "当前状态：<b>🟢 已开启</b>\n\n"
         "苹果 iMessage 洗数据会先用本地库拆成苹果 / 安卓：\n"
@@ -2251,11 +2257,21 @@ def _im_prewash_status_text(
         if downgrade
         else "🔴 已关闭：库里的判断保持不动（这些号下次还会再送一次群）"
     )
+    threshold = min_rows
+    if threshold:
+        thr_line = (
+            f"🟢 已开启：本批 ≥ <b>{threshold:,}</b> 行才做预撞库，"
+            f"低于 {threshold:,} 行直接整批送群洗"
+        )
+    else:
+        thr_line = "🟢 已开启：不限制数量，任何批都做预撞库"
     return (
         f"⚙️ <b>苹果 iM 预撞库</b>\n\n{body}\n\n点下面的按钮一键切换。\n\n"
         "────────────\n"
         f"🤖 <b>洗好的苹果自动入库</b>\n{save_line}\n\n"
-        f"🔄 <b>群里否掉的号自动降级</b>\n{down_line}"
+        f"🔄 <b>群里否掉的号自动降级</b>\n{down_line}\n\n"
+        f"📏 <b>预撞库数量门槛</b>\n{thr_line}\n"
+        f"<i>改门槛：/预撞库 数量 8000（0 = 不限制）</i>"
     )
 
 
@@ -2267,7 +2283,11 @@ def _im_prewash_switch_kb() -> InlineKeyboardMarkup:
     b.button(text="🔴 关闭自动入库", callback_data="wash:im_autosave:off")
     b.button(text="🟢 开启自动降级", callback_data="wash:im_downgrade:on")
     b.button(text="🔴 关闭自动降级", callback_data="wash:im_downgrade:off")
-    b.adjust(2, 2, 2)
+    b.button(text="📏 门槛 1000", callback_data="wash:imthr:1000")
+    b.button(text="📏 门槛 5000", callback_data="wash:imthr:5000")
+    b.button(text="📏 门槛 10000", callback_data="wash:imthr:10000")
+    b.button(text="♾ 不限制", callback_data="wash:imthr:0")
+    b.adjust(2, 2, 2, 2)
     return b.as_markup()
 
 
@@ -2284,7 +2304,12 @@ async def _show_im_prewash_switch(target, cq=None) -> None:
 
 @router.message(Command("预撞库", "im_prewash"))
 async def im_prewash_switch_cmd(message: Message):
-    """管理员：查看/切换预撞库开关（也可以点管理面板那个按钮）。"""
+    """管理员：查看/切换预撞库，另可设置「多少行以上才做预撞库」。
+
+    /预撞库              看状态（含当前门槛）
+    /预撞库 数量 8000    设置门槛：本批 ≥8000 行才做预撞库
+    /预撞库 数量 0       不限制（任何批都做）
+    """
     from utils.roles import is_admin
 
     if not is_admin(message.from_user.id):
@@ -2294,6 +2319,35 @@ async def im_prewash_switch_cmd(message: Message):
             parse_mode="HTML",
         )
         return
+
+    parts = (message.text or "").split()
+    # /预撞库 数量 8000  或  /预撞库 8000
+    if len(parts) >= 2:
+        if parts[1] in ("数量", "门槛", "min"):
+            raw = parts[2] if len(parts) > 2 else ""
+        else:
+            raw = parts[1]
+        if raw:
+            try:
+                value = int(float(raw.replace(",", "").replace("，", "")))
+            except ValueError:
+                await message.answer("⚠️ 数量格式不对，例如：<code>/预撞库 数量 8000</code>", parse_mode="HTML")
+                return
+            with SessionLocal() as session:
+                saved = im_prewash.set_min_rows(session, value)
+                still_on = im_prewash.enabled(session)
+            await message.answer(
+                "✅ 已更新预撞库门槛："
+                + (
+                    f"本批 ≥ <b>{saved:,}</b> 行才做预撞库"
+                    if saved
+                    else "不限制数量（任何批都做预撞库）"
+                ),
+                parse_mode="HTML",
+            )
+            await _show_im_prewash_switch(message)
+            return
+
     await _show_im_prewash_switch(message)
 
 
@@ -2364,6 +2418,34 @@ async def im_downgrade_switch_callback(cq: CallbackQuery):
     await _edit_or_answer(
         cq,
         _im_prewash_status_text(prewash_on, downgrade=on),
+        reply_markup=_im_prewash_switch_kb(),
+    )
+
+
+@router.callback_query(F.data.startswith("wash:imthr:"))
+async def im_prewash_threshold_callback(cq: CallbackQuery):
+    """快捷设置预撞库门槛（1000 / 5000 / 10000 / 不限制）。"""
+    from utils.roles import is_admin
+
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    raw = (cq.data or "").split(":")[-1]
+    try:
+        value = int(raw)
+    except ValueError:
+        await cq.answer("参数错误", show_alert=True)
+        return
+    with SessionLocal() as session:
+        saved = im_prewash.set_min_rows(session, value)
+        still_on = im_prewash.enabled(session)
+    print(f"[im-pre] 管理员 {cq.from_user.id} 设置门槛 {saved}")
+    await cq.answer(
+        f"门槛已设为 {saved:,} 行" if saved else "已取消数量限制"
+    )
+    await _edit_or_answer(
+        cq,
+        _im_prewash_status_text(still_on, min_rows=saved),
         reply_markup=_im_prewash_switch_kb(),
     )
 
@@ -2765,20 +2847,30 @@ async def _wash_submit_locked(
         # 这段是同步数据库检查：必须丢线程池，不能在事件循环里跑。
         # 之前直接在循环里 `count(*) where kind='苹果'`，几千万行又没有 kind 索引，
         # 一次要几秒到几十秒 —— 整个机器人被冻住，用户看到的就是「点了没反应」。
-        def _precheck() -> bool:
+        def _precheck() -> tuple[bool, int]:
             with SessionLocal() as session:
                 if not im_prewash.enabled(session):
-                    return False
+                    return False, 0
+                need = im_prewash.min_rows(session)
+                # 档位：不到门槛就直接整批送群，省掉拆分和查库的时间
+                if need and total_lines < need:
+                    return False, need
                 # 只问「库里有没有苹果号」，命中一行就返回，不做全表 count
-                return im_prewash.has_apple_phones(session)
+                return im_prewash.has_apple_phones(session), need
 
         try:
-            do_prewash = await asyncio.to_thread(_precheck)
+            do_prewash, threshold = await asyncio.to_thread(_precheck)
         except Exception as e:
             print(f"[im-pre] 预撞库检查失败，按关闭处理：{e}")
-            do_prewash = False
+            do_prewash, threshold = False, 0
         if not do_prewash:
-            print("[im-pre] 预撞库关闭或本地库没有苹果号，本次整批送群洗")
+            if threshold and total_lines < threshold:
+                print(
+                    f"[im-pre] 本次 {total_lines:,} 行 < 预撞库门槛 {threshold:,} 行，"
+                    "直接整批送群洗"
+                )
+            else:
+                print("[im-pre] 预撞库关闭或本地库没有苹果号，本次整批送群洗")
         if do_prewash:
             workdir = (await state.get_data()).get("workdir") or get_workdir(
                 cq.from_user.id

@@ -319,6 +319,8 @@ class TestImPrewashSubmitFlow(unittest.TestCase):
             add_wash_balance(session, USER_ID, 100.0)
             set_config(session, "alt_user_id", str(ALT_ID))
             set_config(session, "wash_chat_id", str(-100123456))
+            # 小批量也要走预撞库：把数量门槛设为 0（默认 5000 会直接跳过）
+            set_config(session, "im_prewash_min_rows", "0")
             bulk_add_phone_profiles(session, [(p, "苹果") for p in APPLE_PHONES])
 
         path = os.path.join(self.workdir, "客户名单.txt")
@@ -501,6 +503,8 @@ class TestImPrewashEdgeCases(unittest.TestCase):
             set_config(session, "alt_user_id", str(ALT_ID))
             set_config(session, "wash_chat_id", str(-100123456))
             set_config(session, "im_prewash", "1")
+            # 边界用例都是小批量：门槛设为 0，否则会被「5000 行以上才预撞库」跳过
+            set_config(session, "im_prewash_min_rows", "0")
             bulk_add_phone_profiles(session, [(p, "苹果") for p in APPLE_PHONES])
 
         self._orig_report_quiet = wash_module.REPORT_QUIET_SECONDS

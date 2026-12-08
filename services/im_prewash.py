@@ -53,6 +53,30 @@ _LOCK = threading.Lock()
 
 # ---------------- 开关 ----------------
 
+DEFAULT_MIN_ROWS = 5000      # 默认：5000 行以上才走预撞库
+
+
+def min_rows(session) -> int:
+    """多少行以上才做预撞库（0 = 不限制，永远做）。"""
+    from database import get_config
+
+    raw = (get_config(session, "im_prewash_min_rows", "") or "").strip()
+    if not raw:
+        return DEFAULT_MIN_ROWS
+    try:
+        return max(0, int(float(raw)))
+    except ValueError:
+        return DEFAULT_MIN_ROWS
+
+
+def set_min_rows(session, rows: int) -> int:
+    from database import set_config
+
+    value = max(0, int(rows))
+    set_config(session, "im_prewash_min_rows", str(value))
+    return value
+
+
 def enabled(session) -> bool:
     """读取「苹果 iM 预撞库」开关（后台可配，默认开启）。"""
     from database import get_config
