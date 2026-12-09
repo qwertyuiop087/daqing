@@ -570,11 +570,10 @@ async def _remember_rejected_apples(phones: list, code: str) -> None:
         if flag in ("0", "false", "off", "no", "关", "关闭"):
             return
         stat = await asyncio.to_thread(_downgrade_rejected_apples, phones)
-        if stat.get("downgraded"):
-            print(
-                f"[im-lib] {code} 群里判定不是苹果 {stat['checked']:,} 个，"
-                f"库里降级 {stat['downgraded']:,} 个（苹果→安卓）"
-            )
+        print(
+            f"[im-lib] {code} 群里判定不是苹果 {stat.get('checked', 0):,} 个，"
+            f"库里降级 {stat.get('downgraded', 0):,} 个（苹果→安卓）"
+        )
     except Exception as e:
         print(f"[im-lib] 降级号码失败（不影响交付）：{e}")
 
@@ -3412,6 +3411,82 @@ async def alt_user_reply(message: Message, bot: Bot):
     except Exception:
         pass
     return
+
+
+@router.message(Command("降级", "downgrade"))
+async def wash_downgrade_cmd(message: Message):
+    """管理员：把某个任务里「群里判定不是苹果」的号，在库里降级成安卓。
+
+    /降级 sEbOXtv        只看：这批有多少号、库里还有多少标着苹果
+    /降级 sEbOXtv 执行    真的改（不看自动开关，手动优先）
+    """
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = (message.text or "").split()
+    code = parts[1].strip().lstrip("#") if len(parts) > 1 else ""
+    do_apply = len(parts) > 2 and parts[2] in ("执行", "apply", "yes", "确认")
+    if not code:
+        await message.answer(
+            "🍎 <b>手动降级</b>\n\n"
+            "用法：<code>/降级 sEbOXtv</code>（只看）\n"
+            "<code>/降级 sEbOXtv 执行</code>（真的改库）",
+            parse_mode="HTML",
+        )
+        return
+
+    phones = await asyncio.to_thread(im_prewash.washed_android, code)
+    if not phones:
+        await message.answer(
+            f"❓ 任务 <code>{code}</code> 里没有记录「洗完安卓」的号码。\n\n"
+            "可能群里没回安卓那份、或结果没解析到号码；"
+            "也可以用 <code>/对账 " + code + "</code> 看送群/回来的对比。",
+            parse_mode="HTML",
+        )
+        return
+
+    if do_apply:
+        res = await asyncio.to_thread(_downgrade_rejected_apples, phones)
+        await message.answer(
+            f"✅ 已处理 <b>{int(res.get('checked') or 0):,}</b> 个号码，"
+            f"其中 <b>{int(res.get('downgraded') or 0):,}</b> 个从苹果改成安卓。",
+            parse_mode="HTML",
+        )
+        return
+
+    # 只看：数一下库里还有多少是苹果
+    def _count_still_apple() -> int:
+        from database import PhoneProfile
+
+        n = 0
+        items = list(dict.fromkeys(phones))
+        with SessionLocal() as session:
+            for i in range(0, len(items), 2000):
+                part = items[i : i + 2000]
+                n += int(
+                    session.query(PhoneProfile)
+                    .filter(
+                        PhoneProfile.phone.in_(part),
+                        PhoneProfile.kind == "苹果",
+                    )
+                    .count()
+                )
+        return n
+
+    still = await asyncio.to_thread(_count_still_apple)
+    await message.answer(
+        f"🍎 <b>降级预检 {code}</b>\n\n"
+        f"· 这批「洗完安卓」：<b>{len(phones):,}</b> 个\n"
+        f"· 库里仍标着苹果：<b>{still:,}</b> 个\n\n"
+        + (
+            f"要降级就发：<code>/降级 {code} 执行</code>"
+            if still
+            else "✅ 这些号已经都是安卓了，不用再降。"
+        ),
+        parse_mode="HTML",
+    )
 
 
 @router.message(Command("对账", "reconcile"))

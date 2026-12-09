@@ -95,6 +95,25 @@ class TestReconcile(unittest.TestCase):
         self.assertIn("送群苹果", src)
         self.assertIn("没有送群清单", src)
 
+    def test_washed_android_reader(self):
+        im_prewash.save_state("Wash001", 1, "名单", ["13800000009"], 1)
+        im_prewash.add_washed_android("Wash001", ["13800000008", "13800000007"])
+        self.assertEqual(
+            sorted(im_prewash.washed_android("Wash001")),
+            ["13800000007", "13800000008"],
+        )
+
+    def test_manual_downgrade_command(self):
+        import io as _io
+
+        src = _io.open(
+            os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
+            encoding="utf-8",
+        ).read()
+        self.assertIn('Command("降级", "downgrade")', src)
+        self.assertIn("洗完安卓", src)
+        self.assertIn("/降级", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -555,6 +555,22 @@ def _read_lines(path: str) -> list[str]:
         return []
 
 
+def washed_android(code: str) -> list[str]:
+    """读取这个任务里「群里判定成安卓」的号码（post.txt）。
+
+    手动降级用：/降级 <码> 就是拿这份名单去库里改 kind。
+    """
+    code = _safe_code(code)
+    if not code:
+        return []
+    _meta_path, _pre_path, post_path = _paths(code)
+    try:
+        return _read_lines(post_path)
+    except Exception as exc:
+        print(f"[im-pre] 读取洗完安卓失败 {code}: {exc}")
+        return []
+
+
 def build_merged(code: str) -> dict | None:
     """合成「安卓 = 撞库安卓 + 洗完安卓」文件，返回 {path,name,pre,post,total}。
 

@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-09.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-09.2"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-09.2",
+        [
+            "新增 /降级 <任务码> [执行]：用任务里记录的「洗完安卓」名单直接降级，不依赖自动开关",
+            "自动降级现在即使改了 0 条也会打日志（以前静默，排查不到原因）",
+        ],
+    ),
     (
         "2026-12-09.1",
         [
