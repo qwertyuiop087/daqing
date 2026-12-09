@@ -84,6 +84,17 @@ class TestReconcile(unittest.TestCase):
         im_prewash.add_got("Rec0004", ["13800000001"])
         self.assertEqual(im_prewash.reconcile_rejects("Rec0004")["got"], 1)
 
+    def test_admin_reconcile_command(self):
+        import io as _io
+
+        src = _io.open(
+            os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
+            encoding="utf-8",
+        ).read()
+        self.assertIn('Command("对账", "reconcile")', src)
+        self.assertIn("送群苹果", src)
+        self.assertIn("没有送群清单", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

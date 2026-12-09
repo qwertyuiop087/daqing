@@ -94,7 +94,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-08.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-09.1"))
 
 
 settings = Settings()
@@ -130,6 +130,13 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-09.1",
+        [
+            "新增管理员命令 /对账 <任务码> [降级]：看「送群苹果 / 回来苹果 / 被否掉」并支持手动降级",
+            "降级链路日志补全：没有送群清单、没解析到回来的苹果、没有被否掉的号，都会打一行原因",
+        ],
+    ),
     (
         "2026-12-08.1",
         [

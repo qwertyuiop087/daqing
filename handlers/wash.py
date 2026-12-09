@@ -450,8 +450,18 @@ async def _reconcile_rejected_apples(code: str) -> None:
         if flag in ("0", "false", "off", "no", "关", "关闭"):
             return
         stat = await asyncio.to_thread(im_prewash.reconcile_rejects, code)
+        if not stat.get("sent"):
+            print(
+                f"[im-pre] {code} 对账跳过：没有送群清单"
+                "（本单没走预撞库，或送群清单已过期）"
+            )
+            return
         rejects = stat.get("rejects") or []
         if not rejects:
+            print(
+                f"[im-pre] {code} 对账：送群 {stat['sent']:,} / 回来 {stat['got']:,}"
+                " → 没有被否掉的号，不用降级"
+            )
             return
         if not stat.get("got"):
             # 一个苹果都没回来（结果没解析出来/下载失败）：不能把整批都判成“被否”，
@@ -3348,6 +3358,11 @@ async def alt_user_reply(message: Message, bot: Bot):
         # 洗完的苹果自动入库：下次别人送来同样的号，本地撞库直接命中
         await _remember_washed_apples(bot, doc, random_code, phones)
         # 记下「群里判定成苹果、已经回来了」的号码，用于算被否掉的那批
+        if not phones:
+            print(
+                f"[im-pre] {random_code} 苹果结果没解析到号码，跳过对账记录"
+                f"（{filename}）"
+            )
         if phones:
             try:
                 await asyncio.to_thread(
@@ -3397,6 +3412,79 @@ async def alt_user_reply(message: Message, bot: Bot):
     except Exception:
         pass
     return
+
+
+@router.message(Command("对账", "reconcile"))
+async def wash_reconcile_cmd(message: Message):
+    """管理员：查一个任务的「送群 vs 回来」对账，必要时手动降级。
+
+    /对账 4klbOa        只看数据（不动库）
+    /对账 4klbOa 降级    立刻按对账结果把被否掉的号降级成安卓
+    """
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = (message.text or "").split()
+    code = parts[1].strip().lstrip("#") if len(parts) > 1 else ""
+    apply_now = len(parts) > 2 and parts[2] in ("降级", "apply", "yes")
+    if not code:
+        await message.answer(
+            "🧮 <b>对账</b>\n\n"
+            "用法：<code>/对账 4klbOa</code>（只看）\n"
+            "<code>/对账 4klbOa 降级</code>（按结果降级）",
+            parse_mode="HTML",
+        )
+        return
+
+    with SessionLocal() as session:
+        flag = (get_config(session, "im_prewash_downgrade", "1") or "1").strip().lower()
+        switch_off = flag in ("0", "false", "off", "no", "关", "关闭")
+        has_state = im_prewash.state_exists(code)
+
+    stat = await asyncio.to_thread(im_prewash.reconcile_rejects, code)
+    sent, got = int(stat.get("sent") or 0), int(stat.get("got") or 0)
+    rejects = stat.get("rejects") or []
+    unexpected = stat.get("unexpected") or []
+
+    lines = [f"🧮 <b>对账 {code}</b>", ""]
+    lines.append(f"· 送群苹果：<b>{sent:,}</b>")
+    lines.append(f"· 回来苹果：<b>{got:,}</b>")
+    lines.append(f"· 被否掉：<b>{len(rejects):,}</b>")
+    if unexpected:
+        lines.append(f"· ⚠️ 回来但没送过：{len(unexpected):,}")
+    lines.append(f"· 自动降级开关：{'🔴 关闭' if switch_off else '🟢 开启'}")
+    lines.append(f"· 任务状态文件：{'有' if has_state else '没有'}")
+    lines.append("")
+
+    if not sent:
+        lines.append(
+            "❓ <b>没有送群清单</b>：这单要么没走预撞库（低于门槛/库没苹果号），\n"
+            "要么送群清单已经过期清理。这种情况本来就无法对账。"
+        )
+    elif not got:
+        lines.append(
+            "⏳ 还没记录到回来的苹果（结果可能还没回传，或回传文件没解析出号码）。"
+        )
+    elif unexpected:
+        lines.append("⚠️ 数据对不上（回来的号里有没送过的），建议人工核对，不要盲目降级。")
+    elif not rejects:
+        lines.append("✅ 送群的号全部回成了苹果，没有需要降级的。")
+    elif apply_now:
+        res = await asyncio.to_thread(_downgrade_rejected_apples, rejects)
+        lines.append(
+            f"✅ 已降级 <b>{int(res.get('downgraded') or 0):,}</b> 个"
+            f"（检查 {int(res.get('checked') or 0):,} 个）"
+        )
+        try:
+            await asyncio.to_thread(im_prewash.clear_rejects, code)
+        except Exception:
+            pass
+    else:
+        lines.append(f"👇 要降级这 {len(rejects):,} 个，发：<code>/对账 {code} 降级</code>")
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @router.message(Command("交付", "delivery", "查交付"))
