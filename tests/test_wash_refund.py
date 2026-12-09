@@ -39,7 +39,21 @@ class TestRefundIdempotent(unittest.TestCase):
         self.cost = 10.0
         # 余额先扣掉（模拟提交时预扣）
         with SessionLocal() as s:
-            get_or_create_user(s, self.uid)
+            # 每个用例都从干净状态开始：清掉这个用户的历史流水与退款请求
+            s.query(WashOrder).filter(WashOrder.user_id == self.uid).delete()
+            for row in list(
+                s.scalars(
+                    select(AppConfig).where(
+                        AppConfig.key.like("wash_refund_req:%")
+                    )
+                )
+            ):
+                s.delete(row)
+            s.commit()
+            user = get_or_create_user(s, self.uid)
+            # 模拟「提交时已经预扣光」：余额归零，之后退款才是 +cost
+            user.wash_balance = 0.0
+            s.commit()
             old_ts = int(time.time()) - WASH_PENDING_TTL_SECONDS - 60
             set_config(
                 s,
@@ -58,21 +72,38 @@ class TestRefundIdempotent(unittest.TestCase):
                 )
             )
 
-    def test_refund_only_once(self):
+    def test_timeout_requests_approval_instead_of_refunding(self):
+        """超时只登记待审批请求，钱先不退（2026-12-09.3 起的规则）。"""
+        from database import list_refund_requests
+
         with SessionLocal() as s:
             get_washed_breakdown(s)
-        first = sum(o.cost for o in self._refunds())
-        self.assertAlmostEqual(-first, self.cost, places=4)
+        # 没退款流水
+        self.assertEqual(self._refunds(), [])
+        with SessionLocal() as s:
+            self.assertAlmostEqual(get_wash_balance(s, self.uid), 0.0, places=4)
+            reqs = [r for r in list_refund_requests(s) if r.get("code") == self.code]
+            self.assertEqual(len(reqs), 1)
+            self.assertAlmostEqual(float(reqs[0]["amount"]), self.cost, places=4)
+            self.assertEqual(get_config(s, f"wash_pending:{self.code}", ""), "")
 
-        # 再跑一次（模拟用户反复打开洗数据菜单）
+    def test_approve_refunds_exactly_once(self):
+        """管理员点一次「允许退款」→ 只退一次；重复点不再退。"""
+        from database import approve_refund, list_refund_requests
+
         with SessionLocal() as s:
             get_washed_breakdown(s)
-        second = sum(o.cost for o in self._refunds())
-        self.assertAlmostEqual(-second, self.cost, places=4, msg="被重复退款了")
-
+        first = approve_refund(self.code)
+        self.assertTrue(first["ok"])
+        self.assertAlmostEqual(-sum(o.cost for o in self._refunds()), self.cost, places=4)
         with SessionLocal() as s:
             self.assertAlmostEqual(get_wash_balance(s, self.uid), self.cost, places=4)
-            self.assertEqual(get_config(s, f"wash_pending:{self.code}", ""), "")
+
+        second = approve_refund(self.code)
+        self.assertFalse(second["ok"], "重复审批必须失败")
+        self.assertAlmostEqual(-sum(o.cost for o in self._refunds()), self.cost, places=4)
+        with SessionLocal() as s:
+            self.assertEqual([r for r in list_refund_requests(s) if r.get("code") == self.code], [])
 
 
 if __name__ == "__main__":

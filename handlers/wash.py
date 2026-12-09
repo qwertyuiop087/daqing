@@ -3413,6 +3413,115 @@ async def alt_user_reply(message: Message, bot: Bot):
     return
 
 
+# ---------------- 超时退款：管理员审批 ----------------
+
+REFUND_TTL_NOTES = (
+    "任务超过保留期没回传结果，钱暂时原留在账上，等你点「允许退款」才真的退。"
+)
+
+
+def _refund_req_kb(code: str) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ 允许退款", callback_data=f"wash:refund:ok:{code}")
+    b.button(text="⛔ 不退（作废）", callback_data=f"wash:refund:no:{code}")
+    b.adjust(2)
+    return b.as_markup()
+
+
+def _refund_req_text(item: dict) -> str:
+    return (
+        "💸 <b>超时退款待审批</b>\n\n"
+        f"· 任务码：<code>{item.get('code')}</code>\n"
+        f"· 用户：<code>{item.get('uid')}</code>\n"
+        f"· 未回传行数：{int(item.get('lines') or 0):,}\n"
+        f"· 应退金额：<b>¥{float(item.get('amount') or 0):.4f}</b>\n\n"
+        f"{REFUND_TTL_NOTES}\n\n"
+        "点下面按钮决定：允许退款 / 不退作废。"
+    )
+
+
+@router.callback_query(F.data.startswith("wash:refund:"))
+async def wash_refund_decide(cq: CallbackQuery):
+    from utils.roles import is_admin
+
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    parts = (cq.data or "").split(":")
+    if len(parts) < 4:
+        await cq.answer("参数错误", show_alert=True)
+        return
+    action, code = parts[2], parts[3]
+
+    if action == "ok":
+        res = await asyncio.to_thread(database_approve_refund, code)
+        if not res.get("ok"):
+            await cq.answer(f"退款失败：{res.get('reason')}", show_alert=True)
+            return
+        await cq.answer("已退款")
+        await _edit_or_answer(
+            cq,
+            f"✅ <b>已退款</b>\n\n任务 <code>{code}</code>："
+            f"¥{float(res.get('amount') or 0):.4f} 已退回用户 "
+            f"<code>{res.get('uid')}</code>。",
+        )
+    else:
+        ok = await asyncio.to_thread(database_reject_refund, code)
+        await cq.answer("已作废（不退款）" if ok else "请求不存在")
+        await _edit_or_answer(
+            cq,
+            f"⛔ <b>已作废</b>\n\n任务 <code>{code}</code> 不退款，"
+            "记录已清理。",
+        )
+
+
+def database_approve_refund(code: str) -> dict:
+    from database import approve_refund
+
+    return approve_refund(code)
+
+
+def database_reject_refund(code: str) -> bool:
+    from database import reject_refund
+
+    return reject_refund(code)
+
+
+@router.message(Command("退款待审", "refunds"))
+async def wash_refund_list_cmd(message: Message):
+    """管理员：查看待审批的超时退款。"""
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+
+    from database import list_refund_requests
+
+    with SessionLocal() as session:
+        items = list_refund_requests(session)
+    if not items:
+        await message.answer("✅ 没有待审批的超时退款。")
+        return
+    lines = [f"💸 <b>待审批退款：{len(items)} 笔</b>", ""]
+    for it in items[:10]:
+        lines.append(
+            f"· <code>{it.get('code')}</code> · 用户 {it.get('uid')} · "
+            f"¥{float(it.get('amount') or 0):.4f}（{int(it.get('lines') or 0):,} 行）"
+        )
+    if len(items) > 10:
+        lines.append(f"… 还有 {len(items) - 10} 笔")
+    lines.append("")
+    lines.append("点消息里的按钮审批，或等后台推送。")
+    kb = InlineKeyboardBuilder()
+    for it in items[:5]:
+        kb.button(
+            text=f"¥{float(it.get('amount') or 0):.2f} 允许",
+            callback_data=f"wash:refund:ok:{it.get('code')}",
+        )
+    kb.adjust(1)
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb.as_markup())
+
+
 @router.message(Command("降级", "downgrade"))
 async def wash_downgrade_cmd(message: Message):
     """管理员：把某个任务里「群里判定不是苹果」的号，在库里降级成安卓。

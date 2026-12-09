@@ -1258,8 +1258,9 @@ def get_washed_breakdown(session) -> tuple[int, int]:
                 )
                 if claimed.rowcount != 1:
                     continue
-                # 任务超时未回传：退回未结算的费用并记退款流水。
-                # 批量任务（第 5 段为 JSON：各文件行数与已结算金额）按剩余比例退款。
+                # 任务超时未回传：不再自动退款，改成落一条待审批请求，
+                # 由管理员在聊天里点「允许退款」才真退（2026-12-09.3 需求）。
+                # 批量任务（第 5 段为 JSON：各文件行数与已结算金额）按剩余比例算金额。
                 try:
                     uid = int(parts[0])
                     total_lines = int(parts[1])
@@ -1276,36 +1277,26 @@ def get_washed_breakdown(session) -> tuple[int, int]:
                         except Exception:
                             pass
                     if refund_amount > 0:
-                        # 不提交：和删除 pending、退款流水同一个事务，
-                        # 要么全成要么全不成，杜绝「钱退了任务还在」
-                        affected = _add_wash_balance_stmt(session, uid, refund_amount)
-                        if affected != 1:
-                            print(
-                                f"[wash] 退款没落到账户：用户 {uid} 不存在，"
-                                f"金额 {refund_amount}，任务 {row.key}"
-                            )
-                        session.add(
-                            WashOrder(
-                                user_id=uid,
-                                filename=f"超时退款（{row.key}）",
-                                row_count=-refund_lines,
-                                cost=-refund_amount,
-                                type="refund",
-                            )
-                        )
-                        # 退款通知：这里拿不到 bot，先落库，由 main.py 的后台任务补发
-                        # key 里必须带随机码：同一秒内给同一个用户退两笔会撞主键
+                        code = (row.key or "").split(":", 1)[-1]
                         session.add(
                             AppConfig(
-                                key=(
-                                    f"refund_notice:{int(now)}:{uid}:"
-                                    f"{(row.key or '').split(':', 1)[-1]}"
-                                ),
-                                value=(
-                                    f"{uid}:{refund_amount}:{refund_lines}:"
-                                    f"{(row.key or '').split(':', 1)[-1]}"
+                                key=f"wash_refund_req:{code}",
+                                value=json.dumps(
+                                    {
+                                        "uid": uid,
+                                        "lines": refund_lines,
+                                        "amount": refund_amount,
+                                        "code": code,
+                                        "ts": int(now),
+                                        "notified": 0,
+                                    },
+                                    ensure_ascii=False,
                                 ),
                             )
+                        )
+                        print(
+                            f"[wash] {code} 超时未回传，已登记待审批退款 "
+                            f"¥{refund_amount}（用户 {uid}）"
                         )
                 except Exception:
                     pass
@@ -1439,6 +1430,93 @@ def pending_phone_checks(
             print(f"[phonecheck] 清理过期映射失败：{exc}")
     return out
 
+
+
+# ---------------- 超时退款审批（管理员点按钮才退） ----------------
+
+REFUND_REQ_PREFIX = "wash_refund_req:"
+
+
+def list_refund_requests(session) -> list[dict]:
+    """还没审批的超时退款请求。"""
+    out: list[dict] = []
+    for row in session.scalars(
+        select(AppConfig).where(AppConfig.key.like(REFUND_REQ_PREFIX + "%"))
+    ):
+        try:
+            data = json.loads(row.value or "{}")
+        except Exception:
+            continue
+        data["key"] = row.key
+        out.append(data)
+    return out
+
+
+def approve_refund(code: str) -> dict:
+    """管理员允许退款：真退钱 + 记流水 + 删请求。返回 {ok, amount, uid}。"""
+    key = f"{REFUND_REQ_PREFIX}{code}"
+    with SessionLocal() as session:
+        row = session.get(AppConfig, key)
+        if row is None:
+            return {"ok": False, "reason": "请求不存在"}
+        try:
+            data = json.loads(row.value or "{}")
+        except Exception:
+            data = {}
+        uid = int(data.get("uid") or 0)
+        amount = float(data.get("amount") or 0)
+        lines = int(data.get("lines") or 0)
+        if not uid or amount <= 0:
+            session.delete(row)
+            session.commit()
+            return {"ok": False, "reason": "请求数据损坏"}
+        if _add_wash_balance_stmt(session, uid, amount) != 1:
+            return {"ok": False, "reason": "用户不存在"}
+        session.add(
+            WashOrder(
+                user_id=uid,
+                filename=f"超时退款（{code}）",
+                row_count=-lines,
+                cost=-amount,
+                type="refund",
+            )
+        )
+        session.add(
+            AppConfig(
+                key=f"refund_notice:{int(time.time())}:{uid}:{code}",
+                value=f"{uid}:{amount}:{lines}:{code}",
+            )
+        )
+        session.delete(row)
+        session.commit()
+        return {"ok": True, "amount": amount, "uid": uid, "lines": lines}
+
+
+def reject_refund(code: str) -> bool:
+    """管理员拒绝退款：删掉请求（钱不退，任务作废）。"""
+    key = f"{REFUND_REQ_PREFIX}{code}"
+    with SessionLocal() as session:
+        row = session.get(AppConfig, key)
+        if row is None:
+            return False
+        session.delete(row)
+        session.commit()
+        return True
+
+
+def mark_refund_notified(code: str) -> None:
+    key = f"{REFUND_REQ_PREFIX}{code}"
+    with SessionLocal() as session:
+        row = session.get(AppConfig, key)
+        if row is None:
+            return
+        try:
+            data = json.loads(row.value or "{}")
+        except Exception:
+            data = {}
+        data["notified"] = 1
+        row.value = json.dumps(data, ensure_ascii=False)
+        session.commit()
 
 def get_washed_total(session) -> int:
     """累计已洗数据行数 = 已扣费行数 + 待扣费行数（已提交但未完成的任务）。"""

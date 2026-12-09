@@ -1395,6 +1395,47 @@ async def start_refund_notices(bot) -> None:
             logging.warning("退款通知扫描异常：%s", e)
 
 
+async def _refund_watch(bot) -> None:
+    """后台：把超时退款请求推给管理员，让他们点按钮决定。"""
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    from database import list_refund_requests, mark_refund_notified
+    from database import SessionLocal as _S
+
+    await asyncio.sleep(20)
+    while True:
+        try:
+            with _S() as session:
+                items = [i for i in list_refund_requests(session) if not i.get("notified")]
+            admins = set(settings.ADMIN_IDS) | set(settings.SUPER_ADMIN_IDS)
+            for item in items:
+                code = item.get("code")
+                kb = InlineKeyboardBuilder()
+                kb.button(text="✅ 允许退款", callback_data=f"wash:refund:ok:{code}")
+                kb.button(text="⛔ 不退（作废）", callback_data=f"wash:refund:no:{code}")
+                kb.adjust(2)
+                text = (
+                    "💸 <b>超时退款待审批</b>\n\n"
+                    f"· 任务码：<code>{code}</code>\n"
+                    f"· 用户：<code>{item.get('uid')}</code>\n"
+                    f"· 未回传行数：{int(item.get('lines') or 0):,}\n"
+                    f"· 应退金额：<b>¥{float(item.get('amount') or 0):.4f}</b>\n\n"
+                    "钱先留在账上，你点「允许退款」才真的退。"
+                )
+                sent = 0
+                for admin in admins:
+                    try:
+                        await bot.send_message(admin, text, reply_markup=kb.as_markup())
+                        sent += 1
+                    except Exception:
+                        continue
+                mark_refund_notified(code)
+                print(f"[wash] 已推送待审批退款 {code} 给 {sent} 个管理员")
+        except Exception as e:
+            print(f"[wash] 退款审批推送异常：{e}")
+        await asyncio.sleep(120)
+
+
 async def main() -> None:
     if not settings.BOT_TOKEN:
         raise SystemExit(
@@ -1464,6 +1505,9 @@ async def main() -> None:
     # 启动小号客户端（洗数据中转）
     from utils.telethon_client import start_userbot
     asyncio.create_task(start_userbot(bot))
+    # 超时退款审批：把待审批的请求推给管理员（每条只推一次）
+    asyncio.create_task(_refund_watch(bot))
+
     # 投递补发队列：网络恢复后自动把没发出去的结果补上
     try:
         from utils import outbox as _outbox

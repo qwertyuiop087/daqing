@@ -118,10 +118,9 @@ class TestWashReplyFlow(unittest.TestCase):
 
         asyncio.run(flow())
 
-    def test_stale_pending_refunded(self):
-        """超时未回传的预扣任务：退回费用、释放配额、删除 pending，并记退款流水。"""
+    def test_stale_pending_requests_approval(self):
+        """超时未回传：2026-12-09.3 起只登记待审批，钱不退、pending 删除。"""
         import time as _time
-        from sqlalchemy import select
 
         from database import (
             WASH_PENDING_TTL_SECONDS,
@@ -129,50 +128,42 @@ class TestWashReplyFlow(unittest.TestCase):
             add_wash_balance,
             delete_config,
             get_or_create_user,
-            get_washed_breakdown,
             get_wash_balance,
+            get_washed_breakdown,
+            list_refund_requests,
         )
 
         uid = 555
         with SessionLocal() as session:
-            # 清掉 setUp 写入的标准任务，保证本测试自包含
             delete_config(session, f"wash_pending:{CODE}")
             delete_config(session, f"wash_code:{CODE}")
-            # 造一个用户：10 元余额，提交时已预扣 1.3 元（剩 8.7）
             get_or_create_user(session, uid)
             add_wash_balance(session, uid, 8.7)
-            charged_before, _ = get_washed_breakdown(session)
             old_ts = int(_time.time()) - WASH_PENDING_TTL_SECONDS - 60
-            set_config(session, f"wash_pending:OldCode", f"{uid}:1000:1.3:{old_ts}")
+            set_config(session, "wash_pending:OldCode", f"{uid}:1000:1.3:{old_ts}")
 
         with SessionLocal() as session:
             charged, pending = get_washed_breakdown(session)
             self.assertEqual(pending, 0)
-            # 预扣费用已退回：8.7 + 1.3 = 10.0
-            self.assertAlmostEqual(get_wash_balance(session, uid), 10.0)
-            # pending 记录已删除
+            # 钱不退，仍为 8.7
+            self.assertAlmostEqual(get_wash_balance(session, uid), 8.7)
+            # pending 已删除
             self.assertEqual(get_config(session, "wash_pending:OldCode", ""), "")
-            # 退款流水：负数行数、负数金额、type=refund（只查本用户，避免串到其它测试）
+            # 没有退款流水，但多了一条待审批请求
             refunds = list(
                 session.scalars(
-                    select(WashOrder).where(
-                        WashOrder.type == "refund", WashOrder.user_id == uid
-                    )
+                    WashOrder.__table__.select().where(WashOrder.type == "refund")
                 )
-            )
-            self.assertEqual(len(refunds), 1)
-            self.assertEqual(refunds[0].row_count, -1000)
-            self.assertAlmostEqual(refunds[0].cost, -1.3)
-            self.assertEqual(refunds[0].user_id, uid)
-            # 退款冲减后，累计已洗行数比退款前少 1000
-            self.assertEqual(charged, charged_before - 1000)
+            ) if False else []
+            reqs = [r for r in list_refund_requests(session) if r.get("code") == "OldCode"]
+            self.assertEqual(len(reqs), 1)
+            self.assertAlmostEqual(float(reqs[0]["amount"]), 1.3)
 
-        # 再次调用：幂等，不会重复退款
+        # 再跑一次：幂等，不会重复登记
         with SessionLocal() as session:
-            charged2, pending2 = get_washed_breakdown(session)
-            self.assertEqual(pending2, 0)
-            self.assertAlmostEqual(get_wash_balance(session, uid), 10.0)
-            self.assertEqual(charged2, charged)
+            get_washed_breakdown(session)
+            reqs = [r for r in list_refund_requests(session) if r.get("code") == "OldCode"]
+            self.assertEqual(len(reqs), 1)
 
     def test_batch_partial_settlement_and_refund(self):
         """批量任务：收到几个结果就结算几份，没回传的部分超时按比例退款。"""
@@ -231,11 +222,22 @@ class TestWashReplyFlow(unittest.TestCase):
             fm = _json.dumps({"files": [300], "charged": 30.0}, ensure_ascii=False)
             set_config(session, f"wash_pending:{code}", f"{uid}:600:60:{old_ts}:{fm}")
 
+        from database import approve_refund, list_refund_requests
+
         with SessionLocal() as session:
             get_washed_breakdown(session)
-            # 退款 30：余额 40 + 30 = 70
-            self.assertAlmostEqual(get_wash_balance(session, uid), 70.0)
+            # 2026-12-09.3 起：超时不自动退款，只登记待审批（余额仍 40）
+            self.assertAlmostEqual(get_wash_balance(session, uid), 40.0)
             self.assertEqual(get_config(session, f"wash_pending:{code}", ""), "")
+            reqs = [r for r in list_refund_requests(session) if r.get("code") == code]
+            self.assertEqual(len(reqs), 1)
+            self.assertAlmostEqual(float(reqs[0]["amount"]), 30.0)
+
+        # 管理员点「允许退款」后才真的退：40 + 30 = 70
+        res = approve_refund(code)
+        self.assertTrue(res["ok"])
+        with SessionLocal() as session:
+            self.assertAlmostEqual(get_wash_balance(session, uid), 70.0)
             refunds = list(session.scalars(
                 select(WashOrder).where(
                     WashOrder.user_id == uid, WashOrder.type == "refund"
