@@ -47,7 +47,9 @@ async def menu_zip(cq: CallbackQuery, state: FSMContext):
     await cq.message.edit_text(
         "🗜️ <b>解压Zip提取TXT（支持多文件）</b>\n\n"
         f"把 ZIP 一次性发过来（单个 ≤{settings.MAX_ZIP_SIZE // 1024 // 1024}MB），"
-        f"自动提取里面的 TXT（每个包最多 {settings.MAX_ZIP_TXT_FILES} 个）。\n\n"
+        f"每包最多 {settings.MAX_ZIP_TXT_FILES} 个 TXT；"
+        f"整批解压后最多 {settings.MAX_ZIP_BATCH_TOTAL_SIZE // 1024 // 1024}MB / "
+        f"{settings.MAX_ZIP_BATCH_TXT_FILES} 个 TXT。\n\n"
         "全部发完点「✅ 完成上传」，我会把提取到的 TXT 一起发给你。",
         reply_markup=finish_upload_kb("zip"),
     )
@@ -84,6 +86,10 @@ async def zip_got_file(message: Message, state: FSMContext, bot: Bot):
         await bot.download_file(file.file_path, destination=zip_path)
         raw = read_file(zip_path)
     except Exception as e:
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
         await message.answer(f"⚠️ <code>{name}</code> 下载失败：{str(e)[:100]}")
         return
 
@@ -107,6 +113,12 @@ async def zip_got_file(message: Message, state: FSMContext, bot: Bot):
             reply_markup=finish_upload_kb("zip"),
         )
         return
+    finally:
+        # 解压后不再需要压缩包原件，避免压缩包和展开文件同时占用临时盘。
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
 
     if not extracted:
         await message.answer(
@@ -115,27 +127,54 @@ async def zip_got_file(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    # 每个 zip 单独一个子目录，避免不同包内同名 txt 互相覆盖
-    out_dir = os.path.join(
-        workdir, "out", f"z{len(zips_now) + 1}_{int(time.time() * 1000)}"
-    )
-    os.makedirs(out_dir, exist_ok=True)
-    files: list[dict] = []
-    used: set = set()
-    for inner_name, text in extracted:
-        safe = _unique_name(sanitize_filename(inner_name or "文件.txt"), used)
-        path = os.path.join(out_dir, safe)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-        files.append({"name": safe, "path": path, "lines": len(text.splitlines())})
-
+    # 文件以 UTF-8 写入，先按实际输出字节数检查整批上限。
+    expanded_bytes = sum(len(text.encode("utf-8")) for _inner_name, text in extracted)
+    reject_reason = ""
     async with user_lock(message.from_user.id):
         data = await state.get_data()
         zips = list(data.get("zips") or [])
-        zips.append({"name": name, "files": files})
-        total_txt = sum(len(z["files"]) for z in zips)
-        await state.update_data(zips=zips, total_txt=total_txt, workdir=workdir)
-        idx, total_zips = len(zips), total_txt
+        total_txt = sum(len(z.get("files") or []) for z in zips)
+        total_bytes = sum(int(z.get("expanded_bytes") or 0) for z in zips)
+
+        if len(zips) >= settings.MAX_UPLOAD_FILES:
+            reject_reason = f"整批最多 {settings.MAX_UPLOAD_FILES} 个 ZIP"
+        elif total_txt + len(extracted) > settings.MAX_ZIP_BATCH_TXT_FILES:
+            reject_reason = f"整批最多提取 {settings.MAX_ZIP_BATCH_TXT_FILES} 个 TXT"
+        elif total_bytes + expanded_bytes > settings.MAX_ZIP_BATCH_TOTAL_SIZE:
+            limit_mb = settings.MAX_ZIP_BATCH_TOTAL_SIZE // 1024 // 1024
+            reject_reason = f"整批解压内容不能超过 {limit_mb}MB"
+        else:
+            # 每个 zip 单独一个子目录，避免不同包内同名 txt 互相覆盖。
+            out_dir = os.path.join(
+                workdir, "out", f"z{len(zips) + 1}_{int(time.time() * 1000)}"
+            )
+            os.makedirs(out_dir, exist_ok=True)
+            files: list[dict] = []
+            used: set = set()
+            for inner_name, text in extracted:
+                safe = _unique_name(sanitize_filename(inner_name or "文件.txt"), used)
+                path = os.path.join(out_dir, safe)
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                files.append({
+                    "name": safe,
+                    "path": path,
+                    "lines": len(text.splitlines()),
+                    "size_bytes": len(text.encode("utf-8")),
+                })
+
+            zips.append({"name": name, "files": files, "expanded_bytes": expanded_bytes})
+            total_txt += len(files)
+            await state.update_data(zips=zips, total_txt=total_txt, workdir=workdir)
+            idx, total_zips = len(zips), total_txt
+
+    if reject_reason:
+        await message.answer(
+            f"⚠️ <code>{name}</code> 未加入本批：{reject_reason}。\n"
+            "之前已接收的 ZIP 仍保留，可以点「✅ 完成上传」继续。",
+            reply_markup=finish_upload_kb("zip"),
+        )
+        return
 
     await message.answer(
         f"✅ 已解压第 <b>{idx}</b> 个压缩包：<code>{name}</code>\n"
@@ -169,14 +208,38 @@ async def _do_send(event, state: FSMContext):
         return
 
     out: list[tuple[str, str]] = []
+    txt_count = sum(len(z.get("files") or []) for z in zips)
+    report_lines = [
+        "ZIP 解压汇总报告",
+        f"压缩包数量：{len(zips)}",
+        f"TXT 文件数量：{txt_count}",
+    ]
+    total_bytes = sum(int(z.get("expanded_bytes") or 0) for z in zips)
+    total_lines = sum(f["lines"] for z in zips for f in z["files"])
+    report_lines.extend([
+        f"总行数：{total_lines:,}",
+        f"总输出大小：{total_bytes:,} 字节",
+        "",
+        "文件明细：",
+    ])
     for z in zips:
+        report_lines.append(f"\n压缩包：{z['name']}")
         for f in z["files"]:
             out.append((f["path"], f["name"]))
+            size_bytes = int(f.get("size_bytes") or os.path.getsize(f["path"]))
+            report_lines.append(
+                f"- {f['name']} | {f['lines']:,} 行 | {size_bytes:,} 字节"
+            )
 
-    total_lines = sum(f["lines"] for z in zips for f in z["files"])
+    workdir = data.get("workdir") or os.path.dirname(zips[0]["files"][0]["path"])
+    report_path = os.path.join(workdir, "ZIP解压报告.txt")
+    with open(report_path, "w", encoding="utf-8", newline="") as report_file:
+        report_file.write("\n".join(report_lines) + "\n")
+    out.insert(0, (report_path, "ZIP解压报告.txt"))
+
     await event.answer(
-        f"✅ 共 <b>{len(zips)}</b> 个压缩包，提取到 <b>{len(out)}</b> 个 TXT"
-        f"（共 {total_lines:,} 行），开始发送："
+        f"✅ 共 <b>{len(zips)}</b> 个压缩包，提取到 <b>{txt_count}</b> 个 TXT"
+        f"（共 {total_lines:,} 行，另附解压报告），开始发送："
     )
     await send_files_in_batches(event, out)
     await maybe_drop(event, "解压Zip提取TXT")

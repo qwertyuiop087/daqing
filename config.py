@@ -72,6 +72,16 @@ class Settings:
     BOT_USERNAME: str = os.getenv("BOT_USERNAME", "").lstrip("@")                 # 机器人用户名（留空则启动时自动获取）
     MAX_ZIP_SIZE: int = min(int(os.getenv("MAX_ZIP_SIZE_MB", "19") or 19), 19) * 1024 * 1024      # ZIP 文件大小上限
     MAX_ZIP_TXT_FILES: int = int(os.getenv("MAX_ZIP_TXT_FILES", "500"))           # ZIP 内最多提取 TXT 数量
+    # 一次 ZIP 操作的累计解压上限：避免多个合法压缩包叠加占满临时磁盘。
+    # 最低保留单包上限（单文件限制 19MB、单包总量 38MB），最高封顶 512MB。
+    MAX_ZIP_BATCH_TOTAL_MB: int = min(
+        max(int(os.getenv("MAX_ZIP_BATCH_TOTAL_MB", "200") or 200), 38), 512
+    )
+    MAX_ZIP_BATCH_TOTAL_SIZE: int = MAX_ZIP_BATCH_TOTAL_MB * 1024 * 1024
+    MAX_ZIP_BATCH_TXT_FILES: int = min(
+        max(int(os.getenv("MAX_ZIP_BATCH_TXT_FILES", "1000") or 1000), MAX_ZIP_TXT_FILES),
+        5000,
+    )
 
     # ---------------- 空号检测配置 ----------------
     # 空号检测API地址（留空则此功能不可用）
