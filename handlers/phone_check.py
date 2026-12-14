@@ -40,10 +40,10 @@ async def menu_phone_check(cq: CallbackQuery, state: FSMContext):
         return
 
     # 价格与余额：进页面就说清楚，别等提交了才知道要扣钱
-    from database import get_wash_balance, get_wash_svc_prices
+    from database import get_phone_check_price, get_wash_balance
 
     with SessionLocal() as session:
-        per_wan = float(get_wash_svc_prices(session).get("PC", 12.0) or 0.0)
+        per_wan = get_phone_check_price(session)
         balance = get_wash_balance(session, cq.from_user.id)
 
     if per_wan > 0:
@@ -54,7 +54,7 @@ async def menu_phone_check(cq: CallbackQuery, state: FSMContext):
             f"　 当前余额 ¥{balance:.4f}，最多可检测约 <b>{affordable:,}</b> 个号码\n\n"
         )
     else:
-        price_line = "💰 当前免费（管理员未设置单价）\n\n"
+        price_line = "💰 空号检测当前免费\n\n"
 
     await state.update_data(workdir=get_workdir(cq.from_user.id))
     await state.set_state(PhoneCheckStates.waiting_file)
@@ -138,11 +138,11 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
 
     # ---- 计费：空号检测按「元/万号」收费（默认 5 元/万） ----
     from database import WashOrder, add_wash_balance, deduct_wash_balance, get_wash_balance
-    from database import get_wash_svc_prices
+    from database import get_phone_check_price
 
     uid = message.from_user.id
     with SessionLocal() as session:
-        per_wan = float(get_wash_svc_prices(session).get("PC", 12.0) or 0.0)
+        per_wan = get_phone_check_price(session)
         balance = get_wash_balance(session, uid)
     cost = round(per_wan * len(phones) / 10000.0, 4)
 

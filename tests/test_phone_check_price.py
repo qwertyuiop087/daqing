@@ -1,4 +1,4 @@
-"""空号检测计费：12 元/万号，余额不足拒单，提交失败退款。"""
+"""空号检测计费：默认免费；后台把 pc_billing 设成 1 才按单价收费。"""
 import os
 import sys
 import tempfile
@@ -32,24 +32,44 @@ class TestPhoneCheckPricing(unittest.TestCase):
             s.add(User(id=UID, wash_balance=100.0))
             s.commit()
 
-    def test_default_is_twelve_per_ten_thousand(self):
+    def test_free_by_default(self):
+        """2026-12-14 起默认免费：PC 单价 0，计费也是 0。"""
+        from database import get_phone_check_price
+
         with SessionLocal() as s:
-            self.assertEqual(get_wash_svc_prices(s)["PC"], 12.0)
-            self.assertEqual(calc_wash_service_cost(s, "PC", 10_000), 12.0)
-            self.assertAlmostEqual(calc_wash_service_cost(s, "PC", 11_437), 13.7244)
-            self.assertAlmostEqual(calc_wash_service_cost(s, "PC", 2_500), 3.0)
+            self.assertEqual(get_wash_svc_prices(s)["PC"], 0.0)
+            self.assertEqual(get_phone_check_price(s), 0.0)
+            self.assertEqual(calc_wash_service_cost(s, "PC", 10_000), 0.0)
+            self.assertEqual(calc_wash_service_cost(s, "PC", 10_000_000), 0.0)
+
+    def test_billing_is_opt_in(self):
+        """只有把 pc_billing 设成 1 才收费。"""
+        from database import get_phone_check_price
+
+        with SessionLocal() as s:
+            set_config(s, "pc_billing", "1")
+            set_config(s, "wash_svc_prices", "PC:12")
+            self.assertEqual(get_phone_check_price(s), 12.0)
+            self.assertAlmostEqual(calc_wash_service_cost(s, "PC", 10_000), 12.0)
+            set_config(s, "pc_billing", "0")
+            self.assertEqual(get_phone_check_price(s), 0.0)
+            set_config(s, "wash_svc_prices", "PC:0")
 
     def test_admin_can_override_price(self):
         with SessionLocal() as s:
+            set_config(s, "pc_billing", "1")
             set_config(s, "wash_svc_prices", "PC:8")
             self.assertEqual(calc_wash_service_cost(s, "PC", 10_000), 8.0)
-            set_config(s, "wash_svc_prices", "PC:12")
+            set_config(s, "pc_billing", "0")
+            set_config(s, "wash_svc_prices", "PC:0")
 
     def test_balance_deduct_and_refund(self):
         """扣费/退款都用真实余额接口，确保金额对得上。"""
         from database import WashOrder, add_wash_balance, deduct_wash_balance
 
         with SessionLocal() as s:
+            set_config(s, "pc_billing", "1")
+            set_config(s, "wash_svc_prices", "PC:12")
             cost = calc_wash_service_cost(s, "PC", 20_000)   # 24 元
             self.assertAlmostEqual(cost, 24.0)
             self.assertTrue(deduct_wash_balance(s, UID, cost))
@@ -63,6 +83,8 @@ class TestPhoneCheckPricing(unittest.TestCase):
             s.commit()
         with SessionLocal() as s:
             self.assertAlmostEqual(get_wash_balance(s, UID), 100.0)
+            set_config(s, "pc_billing", "0")
+            set_config(s, "wash_svc_prices", "PC:0")
 
 
 class TestHandlerWiring(unittest.TestCase):
@@ -73,7 +95,7 @@ class TestHandlerWiring(unittest.TestCase):
         ).read()
 
     def test_charges_before_submit(self):
-        self.assertIn('get("PC", 12.0)', self.src)
+        self.assertIn("get_phone_check_price(session)", self.src)
         self.assertIn("deduct_wash_balance", self.src)
         self.assertIn("余额不足", self.src)
 

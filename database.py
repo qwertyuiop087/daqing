@@ -1123,8 +1123,20 @@ DEFAULT_WASH_SVC_PRICES: dict[str, float] = {
     "手转Q": 30.0,   # 手洗 Q
     "Q转手": 30.0,   # Q 洗手
     "IMDB": 7.0,     # 苹果iM撞库（按提交数计费）
-    "PC": 12.0,      # 空号检测（按提交号码数计费，12 元/万号）
+    "PC": 0.0,       # 空号检测（默认免费；pc_billing=1 时按此价收费）
 }
+
+
+def get_phone_check_price(session) -> float:
+    """空号检测单价（元/万号）。
+
+    2026-12-14 起默认免费：只有把配置 pc_billing 设成 1（后台/命令）
+    才会按 wash_svc_prices 里的 PC 单价收费。
+    """
+    raw = (get_config(session, "pc_billing", "0") or "0").strip().lower()
+    if raw not in ("1", "true", "on", "yes"):
+        return 0.0
+    return float(get_wash_svc_prices(session).get("PC", 0.0) or 0.0)
 
 
 def get_wash_svc_prices(session) -> dict[str, float]:
@@ -1163,6 +1175,12 @@ def calc_wash_service_cost(session, code: str, row_count: int) -> float:
     """
     if not code or code == "im":
         return calc_wash_cost(session, row_count)
+    if code == "PC":
+        # 空号检测：默认免费（pc_billing=0 → 0 元），不走阶梯价兜底
+        price = get_phone_check_price(session)
+        if price <= 0:
+            return 0.0
+        return round(price * row_count / 10000.0, 4)
     per_wan = float(get_wash_svc_prices(session).get(code, 0.0) or 0.0)
     if per_wan <= 0:
         return calc_wash_cost(session, row_count)
