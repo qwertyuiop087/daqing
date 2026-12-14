@@ -24,7 +24,7 @@ from utils import config_api
 
 ROOT = Path(__file__).resolve().parent
 # 介绍页可以直接对外提供的小文件（白名单，防目录遍历）
-SITE_ASSETS = {"favicon.svg", "og.jpg"}
+SITE_ASSETS = {"favicon.svg", "og.jpg", "landing.css"}
 COOKIE_NAME = "dqfb_admin"
 COOKIE_TTL = 24 * 3600  # 登录有效期 24 小时
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
@@ -863,6 +863,7 @@ def build_app(bot=None) -> web.Application:
     app.router.add_get("/admin", admin_page)
     app.router.add_get("/favicon.svg", site_asset)
     app.router.add_get("/og.jpg", site_asset)
+    app.router.add_get("/landing.css", site_asset)
     app.router.add_get("/health", health)
     app.router.add_get("/api/version", version_api)
     app.router.add_get("/api/public/feed", public_feed)

@@ -85,6 +85,11 @@ def admin_page():
     return FileResponse(Path(__file__).resolve().parent / "static" / "admin.html")
 
 
+@app.get("/landing.css")
+def landing_css():
+    return FileResponse(ROOT / "website" / "landing.css", media_type="text/css")
+
+
 # ---------------- 认证 ----------------
 
 @app.post("/api/login")
