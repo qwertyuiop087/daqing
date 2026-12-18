@@ -620,7 +620,7 @@ DEFAULT_SITE_CONFIG = {
     "site_title": "错落雨分包机器人 · CUOLUOYU",
     "brand": "错落雨",
     "hero_highlight": "错落雨分包机器人",
-    "hero_subtitle": "文件切割、号码去重、空号检测、催收分包、洗数据…… 上传即处理，结果秒回。内置抽奖系统与会员体系，运营一步到位。",
+    "hero_subtitle": "文件切割、单转双排、号码去重、空号检测、催收分包、洗数据…… 上传即处理，结果秒回。内置抽奖系统与会员体系，运营一步到位。",
     "accent": "#3b82f6",
     "contact1": "@mmmmg",
     "contact2": "@kefu686",

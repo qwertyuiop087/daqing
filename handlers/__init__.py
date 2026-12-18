@@ -7,6 +7,7 @@ from handlers import (
     classify,
     cut_by_phone,
     dedup,
+    double_row,
     extract,
     lottery,
     membership,
@@ -41,6 +42,7 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(zip_extract.router)
     dp.include_router(rename.router)
     dp.include_router(vcf.router)
+    dp.include_router(double_row.router)
     dp.include_router(dedup.router)
     dp.include_router(classify.router)
     dp.include_router(merge.router)

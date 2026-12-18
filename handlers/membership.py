@@ -1779,6 +1779,7 @@ BTN_ICONS_LIST = [
     ("解压Zip提取TXT", "menu:zip"),
     ("批量重命名", "menu:rename"),
     ("号码转VCF", "menu:vcf"),
+    ("单转双排", "menu:double_row"),
     ("号码去重", "menu:dedup"),
     ("提取手机号", "menu:extract"),
     ("加区号", "menu:addcode"),

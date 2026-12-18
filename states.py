@@ -32,6 +32,10 @@ class VcfStates(StatesGroup):
     waiting_file = State()      # 等待号码文本/TXT
 
 
+class DoubleRowStates(StatesGroup):
+    waiting_file = State()      # 等待上传一行一个手机号的文本名单
+
+
 class DedupStates(StatesGroup):
     waiting_file = State()      # 等待上传多个 TXT / 文本
 

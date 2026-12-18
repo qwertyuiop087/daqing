@@ -15,6 +15,7 @@ DEFAULT_BTN_STYLES = {
     "menu:zip": None,               # 解压Zip - 默认
     "menu:rename": None,           # 批量重命名 - 默认
     "menu:vcf": None,              # 号码转VCF - 默认
+    "menu:double_row": "primary", # 单转双排 - 蓝
     "menu:dedup": "primary",       # 号码去重 - 蓝
     "menu:extract": "primary",    # 提取手机号 - 蓝
     "menu:classify": "primary",     # 号码分类 - 蓝
@@ -38,7 +39,7 @@ def load_btn_icons() -> None:
             icons = {}
             styles = {}
             for key in [
-                "menu:split", "menu:cut", "menu:zip", "menu:rename", "menu:vcf",
+                "menu:split", "menu:cut", "menu:zip", "menu:rename", "menu:vcf", "menu:double_row",
                 "menu:dedup", "menu:extract", "menu:addcode", "menu:classify", "menu:phonecheck",
                 "menu:merge", "menu:sort", "menu:plate", "menu:xlsx", "menu:wash", "menu:lottery",
                 "menu:membership", "buy:plans", "menu:admin",
@@ -98,6 +99,7 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
         ("解压Zip提取TXT", "menu:zip"),
         ("批量重命名", "menu:rename"),
         ("号码转VCF", "menu:vcf"),
+        ("单转双排", "menu:double_row"),
         ("号码去重", "menu:dedup"),
         ("提取手机号", "menu:extract"),
         ("加区号", "menu:addcode"),
