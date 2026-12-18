@@ -13,7 +13,7 @@
 | 🗜️ 解压 Zip 提取 TXT | 上传 ZIP，自动提取其中 TXT（含防路径穿越检查）；整批解压默认最多 200MB、1000 个 TXT，附带每个文件行数和大小的汇总报告                                                                                                    |
 | ✏️ 批量重命名          | 多选 TXT 上传，输入前缀后统一重命名为「前缀\_1.txt、前缀\_2.txt…」                                                                                             |
 | 📇 号码转 VCF        | 号码列表（一行一个）转为 VCF 通讯录文件                                                                                                                  |
-| 📱 单转双排           | 上传 TXT / TEXT / CSV / LOG / DAT 手机号名单，将相邻号码按原顺序排成一行两个，以一个空格分隔；跳过空白行，奇数个号码时最后一个单独保留；单次最多处理 5 万行 |
+| 📱 单转双排           | 可多文件上传 TXT / TEXT / CSV / LOG / DAT 手机号名单，每个文件独立将相邻号码按原顺序排成一行两个，以一个空格分隔；跳过空白行，奇数个号码时最后一个单独保留；单次合计默认最多处理 100 万行，可用 `MAX_DOUBLE_ROW_PHONES` 调整 |
 | 🔄 号码去重           | 按纯数字去重（自动忽略空格 / 横杠 / 括号），保留首次出现的号码，返回去重结果与统计                                                                                            |
 | 📚 合并文本           | 多个 TXT 合并为一个，导出文件名可自定义（默认 合并结果.txt）                                                                                        |
 | 🔀 定制分包           | 批量上传多个 TXT，自动识别每行内字段（手机号 / 银行卡 / 身份证 / 金额 / 时间 / 名字），行间顺序不一致也能逐行识别，按你指定的顺序统一调换每一行的字段位置，输出保持原文件名；名字与号码粘连（如 刘玲 500240198612311624）会自动拆开识别 |
@@ -153,6 +153,6 @@ python main.py
 
 * **重启后卡密 / 会员数据丢失？** 本地 SQLite 文件在 Railway 上会随容器重建丢失，务必配置 `DATABASE_URL` 指向 Postgres。
 
-* **文件太大？** 可通过环境变量调整：`MAX_FILE_SIZE_MB`、`MAX_ZIP_SIZE_MB`、`MAX_ZIP_BATCH_TOTAL_MB`、`MAX_ZIP_BATCH_TXT_FILES`、`MAX_PHONES`、`MAX_SPLIT_FILES`、`MAX_UPLOAD_FILES` 等。ZIP 整批解压量限制为 38–512MB，TXT 数量限制为每包上限至 5000 个。
+* **文件太大？** 可通过环境变量调整：`MAX_FILE_SIZE_MB`、`MAX_ZIP_SIZE_MB`、`MAX_ZIP_BATCH_TOTAL_MB`、`MAX_ZIP_BATCH_TXT_FILES`、`MAX_PHONES`、`MAX_DOUBLE_ROW_PHONES`、`MAX_SPLIT_FILES`、`MAX_UPLOAD_FILES` 等。ZIP 整批解压量限制为 38–512MB，TXT 数量限制为每包上限至 5000 个。
 
 * **中文乱码？** 上传文件解码优先 UTF-8，自动回退 GBK；输出文件统一为 UTF-8。

@@ -67,6 +67,7 @@ class Settings:
     MAX_SPLIT_LINES: int = int(os.getenv("MAX_SPLIT_LINES", "200000"))             # 每份最大行数
     MAX_BATCH_FILES: int = int(os.getenv("MAX_BATCH_FILES", "10"))                 # 每次批量发送文件数（Telegram 媒体组上限 10）
     MAX_PHONES: int = int(os.getenv("MAX_PHONES", "50000"))                       # 单次最多处理/插入手机号数
+    MAX_DOUBLE_ROW_PHONES: int = max(int(os.getenv("MAX_DOUBLE_ROW_PHONES", "1000000") or 1000000), 1)  # 单转双排单次手机号上限
     MAX_UPLOAD_FILES: int = int(os.getenv("MAX_UPLOAD_FILES", "100"))             # 合并/重命名最多上传文件数
     HTTP_TIMEOUT: int = int(os.getenv("HTTP_TIMEOUT", "30"))                      # 调 Telegram API 超时（秒）
     BOT_USERNAME: str = os.getenv("BOT_USERNAME", "").lstrip("@")                 # 机器人用户名（留空则启动时自动获取）
