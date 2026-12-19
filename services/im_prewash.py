@@ -4,21 +4,20 @@
 撞库只查本地号码库（phone_profiles），不花钱也不占群里的工位；
 送群洗的苹果 iM 才是真金白银按行数计费。
 
-现在的流程改成：
+当前流程：
 
 1. 用户点「🍎 苹果 iMessage」提交（不是「苹果 iM 撞库」那一项）时，
    先用本地库把这批号码拆成两份：
    · 苹果（本地库命中）→ 带随机码发给小号 → 洗数据群洗；
    · 安卓（本地库没命中，含库里没有的号）→ 不送群，留在本地；
-2. 群洗回来的结果照常发给用户，那就是「洗好的苹果」；
-3. 群里判定出来的安卓（文件名尾巴带「安卓」的结果）跟第 1 步的
-   撞库安卓相加，合成一份「安卓合计」发回给用户。
+2. 本地预筛出的安卓文件逐份单独发回；
+3. 群洗回来的苹果、安卓结果都按收到的文件原样逐份发回，不再相互合并。
 
 为什么只送苹果：安卓号送群洗是白花钱，本地库已经能判掉；
 而且用户真正要的是苹果号的清洗结果，安卓那份只是附带的产出。
 
-状态按 7 位随机码落盘（`%TEMP%/dq_im_prewash` 下的 meta/pre/post 三个文件），
-机器人重启后回传的结果还能继续合并，7 天后自动清理。
+号码状态按 7 位随机码落盘（`%TEMP%/dq_im_prewash` 下的 meta 与号码清单），
+供手动降级命令使用，7 天后自动清理。
 """
 from __future__ import annotations
 
@@ -236,7 +235,8 @@ def split_files(files: list, workdir: str) -> dict:
     返回：
         apple_files    送群洗的苹果文件（可直接替换 files 传给转发流程）
         android_files  撞库安卓文件（全部安卓时直接发给用户）
-        android        撞库安卓号码（原样保留，含重复，合并「安卓合计」用）
+        android        撞库安卓号码（原样保留，含重复，供兼容旧流程）
+        source_files   每个输入文件的安卓来源与回传路由
         stats          统计：files / phones / apple / android
     """
     from database import SessionLocal, lookup_phone_profiles
@@ -248,6 +248,7 @@ def split_files(files: list, workdir: str) -> dict:
     # 这里读完一个文件就写盘、只留安卓那份待合并。
     apple_files: list[dict] = []
     android_files: list[dict] = []
+    source_files: list[dict] = []
     android_all: list[str] = []
     used_names: set = set()
     apple_total = 0
@@ -265,7 +266,7 @@ def split_files(files: list, workdir: str) -> dict:
         with SessionLocal() as session:
             kinds = lookup_phone_profiles(session, phones)
 
-        stem = file_stem(f.get("name") or "input.txt")
+        stem = clean_stem(f.get("name") or "input.txt")
         base = stem.strip(" -_—.") or "result"   # 剥掉尾部残留分隔符，文件名好看点
         apple = [p for p in phones if kinds.get(p) == "苹果"]
         # 不去重：用户给多少行就洗多少行、算多少行的钱，重复号码照洗。
@@ -276,16 +277,18 @@ def split_files(files: list, workdir: str) -> dict:
         apple_all.extend(apple)
         android_all.extend(android)
         del phones
+        apple_name = None
+        android_path = None
         if apple:
             # 送群的文件名**不带「苹果」标记**：群里会自己再追加 `-苹果-N`，
             # 我们再加一遍就变成 `12.2-_苹果_16494-苹果-5060.txt`（两个苹果），
             # 客户下载到的文件名也跟着难听。这里只用原名（同名自动加 (2)）。
-            name = _unique_name(f"{base}.txt", used_names)
-            path = os.path.join(workdir, f"pre{idx}_{name}")
+            apple_name = _unique_name(f"{base}.txt", used_names)
+            path = os.path.join(workdir, f"pre{idx}_{apple_name}")
             _write_lines(path, apple)
             apple_files.append(
                 {
-                    "name": name,
+                    "name": apple_name,
                     "path": path,
                     "lines": len(apple),
                     "phones": len(apple),
@@ -296,22 +299,33 @@ def split_files(files: list, workdir: str) -> dict:
             )
         if android:
             name = _unique_name(f"{base}_安卓_{len(android)}.txt", used_names)
-            path = os.path.join(workdir, f"pre{idx}_安卓_{name}")
-            _write_lines(path, android)
+            android_path = os.path.join(workdir, f"pre{idx}_安卓_{name}")
+            _write_lines(android_path, android)
             android_files.append(
                 {
                     "name": name,
-                    "path": path,
+                    "path": android_path,
                     "lines": len(android),
                     "phones": len(android),
                 }
             )
+        source_files.append(
+            {
+                # 回传文件里保留送群用的原名；用它把洗出的安卓归回对应输入文件。
+                "route": apple_name or "",
+                "stem": base,
+                "source": f.get("name") or "",
+                "pre_path": android_path or "",
+                "pre_count": len(android),
+            }
+        )
 
     return {
         "apple_files": apple_files,
         "apple": list(dict.fromkeys(apple_all)),
         "android_files": android_files,
         "android": android_all,
+        "source_files": source_files,
         "stats": {
             "files": len(files),
             "phones": phone_total,
@@ -339,6 +353,13 @@ def _paths(code: str) -> tuple[str, str, str]:
 
 def _sent_path(code: str) -> str:
     return os.path.join(STATE_DIR, f"{code}.sent.txt")
+
+
+def _source_paths(code: str, index: int) -> tuple[str, str]:
+    return (
+        os.path.join(STATE_DIR, f"{code}.source{index}.pre.txt"),
+        os.path.join(STATE_DIR, f"{code}.source{index}.post.txt"),
+    )
 
 
 def _got_path(code: str) -> str:
@@ -455,8 +476,15 @@ def _write_meta(path: str, meta: dict) -> None:
     os.replace(tmp, path)
 
 
-def save_state(code: str, user_id: int, stem: str, android: list, submitted: int) -> bool:
-    """提交成功后登记本任务的撞库安卓，等群洗结果回来做合并（原样保留，不去重）。"""
+def save_state(
+    code: str,
+    user_id: int,
+    stem: str,
+    android: list,
+    submitted: int,
+    sources: list[dict] | None = None,
+) -> bool:
+    """登记本任务的安卓号码；可选地按原输入文件分开保存。"""
     code = _safe_code(code)
     if not code:
         return False
@@ -469,17 +497,53 @@ def save_state(code: str, user_id: int, stem: str, android: list, submitted: int
             _write_lines(pre_path, android)
             # 新任务必须从空的「洗完安卓」开始：同码残留（上次跑测试/极端撞码）不能算进来
             _write_lines(post_path, [])
-            _write_meta(
-                meta_path,
-                {
-                    "user": int(user_id),
-                    "stem": stem or "result",
-                    "submitted": int(submitted or 0),
-                    "pre": len(android),
-                    "post": 0,
-                    "ts": int(time.time()),
-                },
-            )
+            meta = {
+                "user": int(user_id),
+                "stem": stem or "result",
+                "submitted": int(submitted or 0),
+                "pre": len(android),
+                "post": 0,
+                "ts": int(time.time()),
+            }
+            if sources is not None:
+                import shutil
+
+                source_records = []
+                for index, source in enumerate(sources):
+                    source_pre, source_post = _source_paths(code, index)
+                    pre_path_src = str(source.get("pre_path") or "")
+                    if pre_path_src and os.path.isfile(pre_path_src):
+                        shutil.copyfile(pre_path_src, source_pre)
+                    else:
+                        if int(source.get("pre_count") or 0) > 0:
+                            raise FileNotFoundError(
+                                f"source Android file missing: {pre_path_src or source.get('source') or index}"
+                            )
+                        _write_lines(source_pre, [])
+                    if len(_read_lines(source_pre)) != int(source.get("pre_count") or 0):
+                        raise OSError(f"source Android file count mismatch: {source.get('source') or index}")
+                    _write_lines(source_post, [])
+                    source_records.append(
+                        {
+                            "route": str(source.get("route") or ""),
+                            "stem": str(source.get("stem") or "result"),
+                            "source": str(source.get("source") or ""),
+                            "pre_file": os.path.basename(source_pre),
+                            "post_file": os.path.basename(source_post),
+                            "pre": int(source.get("pre_count") or 0),
+                            "post": 0,
+                            "sent": False,
+                            "sent_post": 0,
+                        }
+                    )
+                meta["sources"] = source_records
+                meta["unmatched_file"] = os.path.basename(
+                    os.path.join(STATE_DIR, f"{code}.unmatched.post.txt")
+                )
+                meta["unmatched"] = 0
+                meta["finalized"] = False
+                _write_lines(os.path.join(STATE_DIR, meta["unmatched_file"]), [])
+            _write_meta(meta_path, meta)
             return True
         except Exception as e:
             print(f"[im-pre] 登记撞库安卓失败 {code}: {e}")
@@ -516,8 +580,8 @@ def ensure_state(code: str, user_id: int, stem: str, submitted: int = 0) -> bool
     return save_state(code, user_id, stem or "result", [], submitted)
 
 
-def add_washed_android(code: str, phones: list) -> int:
-    """登记群里判定出来的安卓（洗完的安卓），返回本次条数。
+def add_washed_android(code: str, phones: list, source_name: str = "") -> int:
+    """登记群里判定出来的安卓，可按来源文件归类并返回本次条数。
 
     追加写、不去重：多个结果文件并发到达时不会互相覆盖，
     号码按群里给的原始顺序原样记下来。
@@ -531,19 +595,54 @@ def add_washed_android(code: str, phones: list) -> int:
         if not os.path.exists(meta_path):
             return 0
         try:
-            with open(post_path, "a", encoding="utf-8", newline="\n") as fh:
+            meta = load_state(code) or {}
+            sources = meta.get("sources")
+            target_path = post_path
+            matched_source = None
+            if isinstance(sources, list):
+                matches = []
+                if source_name:
+                    route_key = file_stem(clean_stem(source_name))
+                    matches = [
+                        source
+                        for source in sources
+                        if source.get("route")
+                        and file_stem(clean_stem(source["route"])) == route_key
+                    ]
+                if len(matches) == 1:
+                    matched_source = matches[0]
+                    target_path = os.path.join(
+                        STATE_DIR, os.path.basename(matched_source["post_file"])
+                    )
+                elif "unmatched_file" in meta:
+                    target_path = os.path.join(
+                        STATE_DIR, os.path.basename(meta["unmatched_file"])
+                    )
+
+            with open(target_path, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write("\n".join(phones))
                 fh.write("\n")
+            # 仍保留整批安卓清单，供旧的「手动降级」工具查看。
+            if target_path != post_path:
+                try:
+                    with open(post_path, "a", encoding="utf-8", newline="\n") as fh:
+                        fh.write("\n".join(phones))
+                        fh.write("\n")
+                except OSError as e:
+                    # The per-source file is the customer delivery source of truth;
+                    # the aggregate copy only supports the manual downgrade command.
+                    print(f"[im-pre] 追加安卓兼容清单失败 {code}: {e}")
+            if matched_source is not None:
+                matched_source["post"] = int(matched_source.get("post") or 0) + len(phones)
+                meta["finalized"] = False
+            elif "unmatched_file" in meta:
+                meta["unmatched"] = int(meta.get("unmatched") or 0) + len(phones)
+                meta["finalized"] = False
+            meta["post"] = int(meta.get("post") or 0) + len(phones)
+            _write_meta(meta_path, meta)
         except Exception as e:
             print(f"[im-pre] 记录洗完安卓失败 {code}: {e}")
             return 0
-        # 顺手把累计条数写进 meta，方便排查
-        try:
-            meta = load_state(code) or {}
-            meta["post"] = int(meta.get("post") or 0) + len(phones)
-            _write_meta(meta_path, meta)
-        except Exception:
-            pass
     return len(phones)
 
 
@@ -572,7 +671,7 @@ def washed_android(code: str) -> list[str]:
 
 
 def build_merged(code: str) -> dict | None:
-    """合成「安卓 = 撞库安卓 + 洗完安卓」文件，返回 {path,name,pre,post,total}。
+    """合成旧版整批安卓文件，供旧任务与兼容接口使用。
 
     直接相加、不去重（2026-11-28.7 按需求回退）：撞库那份在前，
     群里判出来的接在后面，一行不多一行不少。
@@ -611,12 +710,100 @@ def build_merged(code: str) -> dict | None:
     }
 
 
+def build_merged_files(code: str) -> list[dict]:
+    """Legacy helper for older callers; active user delivery forwards each result file.
+
+    Older tasks retain their original single combined result for compatibility.
+    """
+    code = _safe_code(code)
+    meta = load_state(code) if code else None
+    if not meta:
+        return []
+    sources = meta.get("sources")
+    if not isinstance(sources, list):
+        merged = build_merged(code)
+        if not merged:
+            return []
+        merged["source_key"] = "legacy"
+        return [merged]
+
+    outputs: list[dict] = []
+    used_names: set[str] = set()
+    with _LOCK:
+        for index, source in enumerate(sources):
+            pre_path = os.path.join(STATE_DIR, os.path.basename(source.get("pre_file") or ""))
+            post_path = os.path.join(STATE_DIR, os.path.basename(source.get("post_file") or ""))
+            if not os.path.isfile(pre_path) or not os.path.isfile(post_path):
+                raise FileNotFoundError(f"source state file missing for {code}, index {index}")
+            pre = _read_lines(pre_path)
+            post = _read_lines(post_path)
+            if len(pre) != int(source.get("pre") or 0):
+                raise OSError(f"source pre-count mismatch for {code}, index {index}")
+            if len(post) != int(source.get("post") or 0):
+                raise OSError(f"source post-count mismatch for {code}, index {index}")
+            if source.get("sent") and int(source.get("sent_post") or 0) >= len(post):
+                continue
+            merged = pre + post
+            if not merged:
+                continue
+
+            stem = file_stem(source.get("stem") or source.get("source") or "result")
+            name = _unique_name(f"{stem}_安卓_{len(merged)}.txt", used_names)
+            path = os.path.join(STATE_DIR, f"{code}.android.source{index}.txt")
+            try:
+                _write_lines(path, merged)
+            except Exception as e:
+                raise OSError(f"写安卓结果失败 {code}/{name}：{e}") from e
+            outputs.append(
+                {
+                    "path": path,
+                    "name": name,
+                    "pre": len(pre),
+                    "post": len(post),
+                    "total": len(merged),
+                    "source_key": f"source:{index}",
+                    "source_index": index,
+                    "post_version": len(post),
+                }
+            )
+
+        unmatched_file = meta.get("unmatched_file")
+        if unmatched_file:
+            unmatched_path = os.path.join(STATE_DIR, os.path.basename(unmatched_file))
+            if not os.path.isfile(unmatched_path):
+                raise FileNotFoundError(f"unmatched state file missing for {code}")
+            unmatched = _read_lines(unmatched_path)
+            if len(unmatched) != int(meta.get("unmatched") or 0):
+                raise OSError(f"unmatched count mismatch for {code}")
+            if unmatched and int(meta.get("unmatched_sent") or 0) < len(unmatched):
+                stem = file_stem(meta.get("stem") or "result")
+                name = _unique_name(f"{stem}_安卓_{len(unmatched)}.txt", used_names)
+                path = os.path.join(STATE_DIR, f"{code}.android.unmatched.txt")
+                try:
+                    _write_lines(path, unmatched)
+                    outputs.append(
+                        {
+                            "path": path,
+                            "name": name,
+                            "pre": 0,
+                            "post": len(unmatched),
+                            "total": len(unmatched),
+                            "source_key": "unmatched",
+                            "source_index": None,
+                            "post_version": len(unmatched),
+                        }
+                    )
+                except Exception as e:
+                    raise OSError(f"写安卓未匹配结果失败 {code}/{name}：{e}") from e
+    return outputs
+
+
 def _sent_key(code: str) -> str:
     return f"im_prewash_sent:{code}"
 
 
 def already_sent(code: str) -> bool:
-    """安卓合计是否已经发过（重启后也不会重复发）。"""
+    """安卓分类结果是否已发完（重启后也不会重复发）。"""
     from database import SessionLocal, get_config
 
     code = _safe_code(code)
@@ -639,7 +826,55 @@ def mark_sent(code: str) -> None:
         with SessionLocal() as session:
             set_config(session, _sent_key(code), str(int(time.time())))
     except Exception as e:
-        print(f"[im-pre] 标记安卓合计已发失败 {code}: {e}")
+        print(f"[im-pre] 标记安卓结果已发送失败 {code}: {e}")
+
+
+def is_finalized(code: str) -> bool:
+    """Whether all grouped Android results for a source-aware task were sent."""
+    meta = load_state(code)
+    if not meta or "sources" not in meta:
+        return True
+    return bool(meta.get("finalized"))
+
+
+def mark_finalized(code: str) -> None:
+    """Mark source-aware result assembly complete after all Android files send."""
+    code = _safe_code(code)
+    if not code:
+        return
+    meta_path, _pre, _post = _paths(code)
+    with _LOCK:
+        meta = load_state(code)
+        if not meta or "sources" not in meta:
+            return
+        meta["finalized"] = True
+        _write_meta(meta_path, meta)
+
+
+def mark_source_sent(code: str, source_index: int | None, post_version: int) -> None:
+    """Record a completed per-source Android output so retries do not duplicate it."""
+    code = _safe_code(code)
+    if not code:
+        return
+    meta_path, _pre, _post = _paths(code)
+    with _LOCK:
+        meta = load_state(code)
+        if not meta or "sources" not in meta:
+            return
+        if source_index is None:
+            meta["unmatched_sent"] = max(
+                int(meta.get("unmatched_sent") or 0), int(post_version)
+            )
+        else:
+            sources = meta.get("sources") or []
+            if source_index < 0 or source_index >= len(sources):
+                return
+            source = sources[source_index]
+            source["sent"] = True
+            source["sent_post"] = max(
+                int(source.get("sent_post") or 0), int(post_version)
+            )
+        _write_meta(meta_path, meta)
 
 
 # ---------------- 结果文件识别 ----------------
