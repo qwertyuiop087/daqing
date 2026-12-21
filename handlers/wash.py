@@ -2242,8 +2242,6 @@ async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: 
             cost = _wash_quote_cost(session, "IMDB", sum(len(numbers) for _, numbers in batches))
             balance = get_wash_balance(session, user_id)
 
-        apple_total = sum(1 for p in all_phones if p in kinds)
-        android_total = len(all_phones) - apple_total
         # 按「提交的号码数」计费，命中与否同价
         submitted = len(all_phones)
         quote = (await state.get_data()).get("wash_quote") or {}
@@ -2283,10 +2281,19 @@ async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: 
         prog["stage"] = "生成并发送结果文件"
         prog["total"] = len(batches)
         prog["done"] = 0
+        apple_total = android_total = 0
         for idx, (name, uniq) in enumerate(batches, 1):
             stem = (sanitize_filename(_os.path.splitext(name)[0]) or "result")[:50]
-            apple = [p for p in uniq if p in kinds]
-            android = [p for p in uniq if p not in kinds]
+            apple = []
+            android = []
+            for phone in uniq:
+                # 查询结果也含库中已有的安卓记录，命中本身不能说明是苹果。
+                if kinds.get(phone) == "苹果":
+                    apple.append(phone)
+                else:
+                    android.append(phone)
+            apple_total += len(apple)
+            android_total += len(android)
             for label, rows in (("苹果", apple), ("安卓", android)):
                 if not rows:
                     continue
