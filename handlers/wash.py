@@ -7,9 +7,13 @@ import math
 import os
 import re
 import secrets
+import shutil
+import sqlite3
 import string
 import time
 import uuid
+from contextlib import closing
+from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.filters import BaseFilter, Command
@@ -388,9 +392,9 @@ async def _progress_tick(bot, code: str) -> None:
                 report_task.cancel()
         if raw_done >= total and waiting_for_android:
             text = (
-                "⏳ <b>洗数据正在生成安卓结果</b>\n\n"
+                "⏳ <b>洗数据处理中</b>\n\n"
                 f"群端回传：<b>{done}/{total}</b>\n"
-                "正在从每个原文件中删除洗回来的苹果号码。"
+                "结果正在整理，请稍候。"
             )
         elif raw_done >= total and waiting_for_outputs:
             text = (
@@ -448,7 +452,7 @@ async def _download_result_phones(bot, doc) -> list:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-IM_FINALIZE_QUIET_SECONDS = 60
+IM_FINALIZE_QUIET_SECONDS = 20
 _im_finalize_tasks: dict[str, asyncio.Task] = {}
 
 
@@ -476,32 +480,55 @@ async def _send_im_android_residuals(bot, code: str) -> bool:
     residuals = await asyncio.to_thread(
         im_prewash.build_android_residual_files, code
     )
-    for item in residuals:
+    has_pre_wash_sent_list = await asyncio.to_thread(
+        im_prewash.has_sent_list, code
+    )
+    downgrade_task = None
+    if not has_pre_wash_sent_list:
+        downgrade_task = asyncio.create_task(
+            _downgrade_residual_files(code, residuals)
+        )
+    semaphore = asyncio.Semaphore(3)
+
+    async def _send_one(item: dict) -> bool:
         source_index = int(item["source_index"])
         delivery_key = f"im_android_residual:source:{source_index}"
         if _already_delivered(code, delivery_key):
             im_prewash.mark_source_sent(code, source_index, 0)
-            continue
-        ok = await _send_document_retry(
-            bot,
-            user_id,
-            FSInputFile(item["path"], filename=item["name"]),
-            f"✅ 你的洗数据已完成！\n结果类型：安卓\n原文件：{html.escape(item['name'])}",
-        )
-        if not ok:
+            return True
+        try:
+            async with semaphore:
+                ok = await _send_document_retry(
+                    bot,
+                    user_id,
+                    FSInputFile(item["path"], filename=item["name"]),
+                    f"✅ 你的洗数据已完成！\n结果类型：安卓\n原文件：{html.escape(item['name'])}",
+                )
+            if not ok:
+                await _alert_undelivered(bot, item["name"], code, user_id)
+                return False
+            _remember_delivery(
+                code,
+                delivery_key,
+                msg_id=getattr(ok, "message_id", None),
+                chat_id=user_id,
+            )
+            im_prewash.mark_source_sent(code, source_index, 0)
+            print(
+                f"[im-pre] {code} 安卓差集已单独发送 {item['name']} "
+                f"（{item['total']:,} 个）"
+            )
+            return True
+        except Exception as e:
+            print(f"[im-pre] 安卓结果发送失败 {code}/{item['name']}: {e}")
             await _alert_undelivered(bot, item["name"], code, user_id)
             return False
-        _remember_delivery(
-            code,
-            delivery_key,
-            msg_id=getattr(ok, "message_id", None),
-            chat_id=user_id,
-        )
-        im_prewash.mark_source_sent(code, source_index, 0)
-        print(
-            f"[im-pre] {code} 安卓差集已单独发送 {item['name']} "
-            f"（{item['total']:,} 个）"
-        )
+
+    delivered = await asyncio.gather(*(_send_one(item) for item in residuals))
+    if downgrade_task is not None:
+        await downgrade_task
+    if not all(delivered):
+        return False
     im_prewash.mark_sent(code)
     return True
 
@@ -514,13 +541,20 @@ async def _im_finalize_later(bot, code: str) -> None:
             total = int(get_config(session, f"wash_prog_total:{code}", "0") or 0)
         if total <= 0 or _progress_count(code) < total:
             return
+        # 号码分类与入库不依赖用户结果文件是否已经成功送达。
+        reconcile_task = None
+        if await asyncio.to_thread(im_prewash.has_sent_list, code):
+            reconcile_task = asyncio.create_task(
+                _reconcile_rejected_apples(code)
+            )
         completed = await _send_im_android_residuals(bot, code)
+        if reconcile_task is not None:
+            await reconcile_task
         if not completed:
             return
         im_prewash.mark_finalized(code)
         _set_report_expected_results(code, _delivered_file_count(code))
         await _progress_tick(bot, code)
-        await _reconcile_rejected_apples(code)
         await asyncio.to_thread(im_prewash.cleanup_source_payloads, code)
     except asyncio.CancelledError:
         return
@@ -597,6 +631,52 @@ def _downgrade_rejected_apples(phones: list) -> dict:
 
     with SessionLocal() as session:
         return downgrade_phone_profiles(session, phones)
+
+
+def _downgrade_phone_files(paths: list[str]) -> dict:
+    """降级文件中的号码，按小批读写，避免大任务把几百万号码装进内存。"""
+    from database import SessionLocal, downgrade_phone_profiles
+
+    checked = 0
+    downgraded = 0
+    with SessionLocal() as session:
+        for path in paths:
+            batch = []
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    phone = line.strip()
+                    if not phone:
+                        continue
+                    batch.append(phone)
+                    if len(batch) >= 5000:
+                        stat = downgrade_phone_profiles(session, batch)
+                        checked += stat.get("checked", 0)
+                        downgraded += stat.get("downgraded", 0)
+                        batch.clear()
+                if batch:
+                    stat = downgrade_phone_profiles(session, batch)
+                    checked += stat.get("checked", 0)
+                    downgraded += stat.get("downgraded", 0)
+    return {"checked": checked, "downgraded": downgraded}
+
+
+async def _downgrade_residual_files(code: str, residuals: list[dict]) -> None:
+    """在未启用预撞库时，按「源文件减去洗回苹果」结果独立执行自动降级。"""
+    with SessionLocal() as session:
+        flag = (get_config(session, "im_prewash_downgrade", "1") or "1").strip().lower()
+    if flag in ("0", "false", "off", "no", "关", "关闭"):
+        return
+    paths = [str(item.get("path") or "") for item in residuals if item.get("path")]
+    if not paths:
+        return
+    try:
+        stat = await asyncio.to_thread(_downgrade_phone_files, paths)
+        print(
+            f"[im-lib] {code} 按安卓结果自动降级：检查 {stat['checked']:,} 个，"
+            f"苹果→安卓 {stat['downgraded']:,} 个"
+        )
+    except Exception as e:
+        print(f"[im-lib] {code} 按安卓结果自动降级失败：{e}")
 
 
 async def _remember_rejected_apples(phones: list, code: str) -> None:
@@ -791,7 +871,10 @@ async def _maybe_send_report(bot, code: str) -> None:
         expected_results = int(meta.get("expected_results") or total)
         if delivered < expected_results:
             return
-        if "苹果" in str(meta.get("service") or ""):
+        if (
+            "苹果" in str(meta.get("service") or "")
+            and await asyncio.to_thread(im_prewash.has_sent_list, code)
+        ):
             await _reconcile_rejected_apples(code)
         completed_ts = float(meta.get("completed_ts") or _time.time())
         elapsed = completed_ts - float(meta.get("ts") or completed_ts)
@@ -2266,6 +2349,468 @@ async def _import_from_url(message: Message, url: str) -> None:
     await tip.edit_text(_import_report(stat), parse_mode="HTML")
 
 
+_WASH_BACKFILL_EXTS = {".txt", ".text", ".csv", ".log", ".dat"}
+_WASH_BACKFILL_LOCKS: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_WASH_BACKFILL_BATCH = 400
+
+
+def _wash_backfill_lock(user_id: int) -> asyncio.Lock:
+    lock = _WASH_BACKFILL_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WASH_BACKFILL_LOCKS[user_id] = lock
+    return lock
+
+
+def _wash_backfill_kind(filename: str, caption: str = "") -> str:
+    explicit = caption.strip().lower()
+    if explicit in ("苹果", "apple", "ios"):
+        return "苹果"
+    if explicit in ("安卓", "android"):
+        return "安卓"
+    name = os.path.splitext(filename.lower())[0]
+    apple = "苹果" in name or bool(re.search(r"(?<![a-z])(?:apple|ios)(?![a-z])", name))
+    android = "安卓" in name or bool(re.search(r"(?<![a-z])android(?![a-z])", name))
+    if apple == android:
+        return ""
+    return "苹果" if apple else "安卓"
+
+
+def _wash_backfill_scan(files: list[dict], index_path: str) -> dict:
+    """Stage unique numbers on disk and flag all conflicting classifications."""
+    from utils.phone_db import extract_numbers
+
+    summary = {"苹果文件": 0, "安卓文件": 0, "无号码文件": 0}
+    with closing(sqlite3.connect(index_path)) as index:
+        index.execute("CREATE TABLE phones (phone TEXT PRIMARY KEY, kind INTEGER NOT NULL)")
+        insert = (
+            "INSERT INTO phones (phone, kind) VALUES (?, ?) "
+            "ON CONFLICT(phone) DO UPDATE SET kind = phones.kind | excluded.kind "
+            "WHERE (phones.kind & excluded.kind) = 0"
+        )
+        for item in files:
+            kind = 1 if item["kind"] == "苹果" else 2
+            summary[item["kind"] + "文件"] += 1
+            batch = []
+            count = 0
+            for line in _iter_lines_stream(item["path"]):
+                phones = extract_numbers(line)
+                stripped = line.strip()
+                if not phones and re.fullmatch(r"[1-9][0-9]{6,14}", stripped):
+                    # 历史结果可能已去掉国际号码的 + 前缀。
+                    phones = [stripped]
+                batch.extend((phone, kind) for phone in phones)
+                count += len(phones)
+                if len(batch) >= 5000:
+                    index.executemany(insert, batch)
+                    batch.clear()
+            if batch:
+                index.executemany(insert, batch)
+            if not count:
+                summary["无号码文件"] += 1
+        index.commit()
+        counts = dict(index.execute("SELECT kind, count(*) FROM phones GROUP BY kind"))
+    summary.update(apple=counts.get(1, 0), android=counts.get(2, 0), conflicts=counts.get(3, 0))
+    return summary
+
+
+def _wash_backfill_apply(index_path: str, progress: dict) -> dict:
+    """Apply exactly the unambiguous numbers shown in the confirmed preview."""
+    from database import (
+        SessionLocal,
+        bulk_upsert_phone_profiles,
+        downgrade_phone_profiles,
+    )
+    stats = {
+        "apple_phones": 0,
+        "apple_new": 0,
+        "apple_updated": 0,
+        "apple_skipped": 0,
+        "android_phones": 0,
+        "android_downgraded": 0,
+    }
+    with closing(sqlite3.connect(index_path)) as index, SessionLocal() as session:
+        for kind in (1, 2):
+            rows = index.execute("SELECT phone FROM phones WHERE kind = ?", (kind,))
+            while batch := rows.fetchmany(_WASH_BACKFILL_BATCH):
+                if kind == 1:
+                    result = bulk_upsert_phone_profiles(
+                        session, [(phone, "苹果") for phone, in batch]
+                    )
+                    stats["apple_phones"] += len(batch)
+                    for key in ("new", "updated", "skipped"):
+                        stats[f"apple_{key}"] += result[key]
+                else:
+                    result = downgrade_phone_profiles(session, [phone for phone, in batch])
+                    stats["android_phones"] += len(batch)
+                    stats["android_downgraded"] += result["downgraded"]
+                progress["phones_done"] += len(batch)
+    return stats
+
+
+def _wash_backfill_upload_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔎 预览补录", callback_data="wash:backfill:preview")
+    builder.button(text="❌ 取消", callback_data="cancel")
+    builder.adjust(1, 1)
+    return builder.as_markup()
+
+
+def _wash_backfill_confirm_kb(token: str) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ 确认补录", callback_data=f"wash:backfill:apply:{token}")
+    builder.button(text="❌ 取消", callback_data="cancel")
+    builder.adjust(1, 1)
+    return builder.as_markup()
+
+
+async def _start_wash_backfill(target, state: FSMContext) -> None:
+    current = await state.get_state()
+    if current and current != AdminStates.wash_backfill.state:
+        text = "当前还有一个操作没结束，请先发 /cancel 再开始历史补录。"
+        if isinstance(target, CallbackQuery):
+            await target.answer(text, show_alert=True)
+        else:
+            await target.answer(text)
+        return
+    if current != AdminStates.wash_backfill.state:
+        workdir = get_workdir(target.from_user.id)
+        await state.set_data({"workdir": workdir, "wash_backfill_files": []})
+        await state.set_state(AdminStates.wash_backfill)
+    text = (
+        "📥 <b>历史洗数据补录</b>\n\n"
+        "上传或转发以前洗好的 iMessage 分类结果。文件名可带「苹果」或「安卓」，"
+        "也可在发送时把说明写成「苹果」或「安卓」。\n"
+        f"支持多文件，每个文件最大 {settings.MAX_FILE_SIZE // (1024 * 1024)} MB。"
+        "发完后点「预览补录」。\n\n"
+        "苹果号码会补入库，安卓号码只会降级库内已有的苹果号。"
+    )
+    if isinstance(target, CallbackQuery):
+        await target.answer()
+        await target.message.answer(text, reply_markup=_wash_backfill_upload_kb())
+    else:
+        await target.answer(text, reply_markup=_wash_backfill_upload_kb())
+
+
+async def _preview_wash_backfill(target, state: FSMContext) -> None:
+    data = await state.get_data()
+    if await state.get_state() != AdminStates.wash_backfill.state:
+        text = "请先发 /补录 开始。"
+        if isinstance(target, CallbackQuery):
+            await target.answer(text, show_alert=True)
+        else:
+            await target.answer(text)
+        return
+    files = list(data.get("wash_backfill_files") or [])
+    if not files:
+        text = "还没有收到补录文件。"
+        if isinstance(target, CallbackQuery):
+            await target.answer(text, show_alert=True)
+        else:
+            await target.answer(text)
+        return
+
+    if isinstance(target, CallbackQuery):
+        await target.answer()
+        tip = await target.message.answer("⏳ 正在统计文件中的号码…")
+    else:
+        tip = await target.answer("⏳ 正在统计文件中的号码…")
+    token = uuid.uuid4().hex
+    workdir = data["workdir"]
+    index_path = os.path.join(workdir, f"{token}.sqlite3")
+    old_preview = data.get("wash_backfill_preview") or {}
+    await state.update_data(wash_backfill_preview=None)
+    if old_preview.get("path"):
+        _remove_backfill_file(old_preview["path"])
+    try:
+        summary = await asyncio.to_thread(_wash_backfill_scan, files, index_path)
+    except Exception:
+        _remove_backfill_file(index_path)
+        await tip.edit_text("⚠️ 读取补录文件失败。请重新上传后再试。")
+        return
+
+    latest = await state.get_data()
+    if latest.get("workdir") != workdir:
+        _remove_backfill_file(index_path)
+        await tip.edit_text("补录会话已结束。")
+        return
+    count = summary["apple"] + summary["android"]
+    if count:
+        await state.update_data(wash_backfill_preview={
+            "token": token, "path": index_path, "count": count, "conflicts": summary["conflicts"],
+        })
+    else:
+        _remove_backfill_file(index_path)
+    await tip.edit_text(
+        "🔎 <b>补录预览</b>\n\n"
+        f"苹果 {summary['苹果文件']} 份，待入库 {summary['apple']:,} 个号码\n"
+        f"安卓 {summary['安卓文件']} 份，待核对降级 {summary['android']:,} 个号码\n"
+        f"两类都有的号码 {summary['conflicts']:,} 个，已跳过\n"
+        f"未识别出号码的文件 {summary['无号码文件']} 份\n\n"
+        + ("以上号码已去重。确认会按旧结果更新库内分类。" if count else "本批没有可补录的号码。"),
+        reply_markup=_wash_backfill_confirm_kb(token) if count else _wash_backfill_upload_kb(),
+        parse_mode="HTML",
+    )
+
+
+def _remove_backfill_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"[wash-backfill] 临时文件清理失败: {type(exc).__name__}")
+
+
+async def _apply_wash_backfill(cq: CallbackQuery, state: FSMContext) -> None:
+    if await state.get_state() != AdminStates.wash_backfill.state:
+        await cq.answer("补录会话已结束，请重新发 /补录。", show_alert=True)
+        return
+    data = await state.get_data()
+    preview = data.get("wash_backfill_preview") or {}
+    token = (cq.data or "").rsplit(":", 1)[-1]
+    if preview.get("token") != token:
+        await cq.answer("这个预览已失效，请重新预览后确认。", show_alert=True)
+        return
+
+    await cq.answer("开始补录…")
+    tip = await cq.message.answer("⏳ 补录处理中，请稍候…")
+    # 将已确认的清单移出草稿目录，防止通用取消操作删掉正在执行的清单。
+    job_dir = get_workdir(cq.from_user.id)
+    job_path = os.path.join(job_dir, "confirmed.sqlite3")
+    progress = {"phones_done": 0}
+    try:
+        os.replace(preview["path"], job_path)
+        async with _import_lock():
+            task = asyncio.create_task(
+                asyncio.to_thread(_wash_backfill_apply, job_path, progress)
+            )
+            try:
+                last_done = 0
+                while not task.done():
+                    done, _ = await asyncio.wait({task}, timeout=3)
+                    if done:
+                        break
+                    count = progress["phones_done"]
+                    if count != last_done:
+                        try:
+                            await tip.edit_text(
+                                f"⏳ 补录处理中 {count:,} / {preview['count']:,} 个号码"
+                            )
+                        except Exception:
+                            pass
+                        last_done = count
+                result = await task
+            except asyncio.CancelledError:
+                # 线程已开始写库，等它释放数据库和清单后再清理。
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+    except Exception as exc:
+        print(f"[wash-backfill] 补录失败: {type(exc).__name__}")
+        latest = await state.get_data()
+        can_retry = False
+        if latest.get("workdir") == data.get("workdir"):
+            try:
+                if os.path.isfile(job_path):
+                    os.replace(job_path, preview["path"])
+                can_retry = os.path.isfile(preview["path"])
+            except OSError:
+                pass
+        retry_hint = "可再点「确认补录」重试。" if can_retry else "请重新上传历史结果。"
+        await tip.edit_text(f"⚠️ 补录中断。已写入的批次会保留。{retry_hint}")
+        return
+    finally:
+        im_prewash.invalidate_library_cache()
+        _invalidate_profile_total()
+        shutil.rmtree(job_dir, ignore_errors=True)
+    latest = await state.get_data()
+    if latest.get("workdir") == data.get("workdir"):
+        await cleanup_state(state)
+    report = (
+        "✅ <b>历史补录完成</b>\n\n"
+        f"苹果 {result['apple_phones']:,} 个，新增 {result['apple_new']:,}，"
+        f"改为苹果 {result['apple_updated']:,}，已是苹果 {result['apple_skipped']:,}\n"
+        f"安卓 {result['android_phones']:,} 个，已降级 {result['android_downgraded']:,}，"
+        f"无需降级 {result['android_phones'] - result['android_downgraded']:,}\n"
+        f"跳过冲突号码 {preview['conflicts']:,} 个。"
+    )
+    try:
+        await tip.edit_text(report, parse_mode="HTML")
+    except Exception:
+        await cq.message.answer(report, parse_mode="HTML")
+
+
+@router.message(Command("补录", "wash_backfill"), F.chat.type == "private")
+async def wash_backfill_cmd(message: Message, state: FSMContext):
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+    lock = _wash_backfill_lock(message.from_user.id)
+    if lock.locked():
+        await message.answer("正在处理补录，请稍等。")
+        return
+    async with lock:
+        await _start_wash_backfill(message, state)
+
+
+@router.callback_query(F.data == "wash:backfill:start")
+async def wash_backfill_start_callback(cq: CallbackQuery, state: FSMContext):
+    from utils.roles import is_admin
+
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    if not cq.message or cq.message.chat.type != "private":
+        await cq.answer("请在机器人私聊中补录。", show_alert=True)
+        return
+    lock = _wash_backfill_lock(cq.from_user.id)
+    if lock.locked():
+        await cq.answer("正在处理补录，请稍等。", show_alert=True)
+        return
+    async with lock:
+        await _start_wash_backfill(cq, state)
+
+
+@router.message(Command("完成补录"), F.chat.type == "private")
+async def wash_backfill_preview_cmd(message: Message, state: FSMContext):
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+    lock = _wash_backfill_lock(message.from_user.id)
+    if lock.locked():
+        await message.answer("还有文件在处理，请稍等再预览。")
+        return
+    async with lock:
+        await _preview_wash_backfill(message, state)
+
+
+@router.callback_query(F.data == "wash:backfill:preview")
+async def wash_backfill_preview_callback(cq: CallbackQuery, state: FSMContext):
+    from utils.roles import is_admin
+
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    if not cq.message or cq.message.chat.type != "private":
+        await cq.answer("请在机器人私聊中补录。", show_alert=True)
+        return
+    lock = _wash_backfill_lock(cq.from_user.id)
+    if lock.locked():
+        await cq.answer("还有文件在处理，请稍等再预览。", show_alert=True)
+        return
+    async with lock:
+        await _preview_wash_backfill(cq, state)
+
+
+@router.callback_query(F.data.startswith("wash:backfill:apply:"))
+async def wash_backfill_apply_callback(cq: CallbackQuery, state: FSMContext):
+    from utils.roles import is_admin
+
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    if not cq.message or cq.message.chat.type != "private":
+        await cq.answer("请在机器人私聊中补录。", show_alert=True)
+        return
+    lock = _wash_backfill_lock(cq.from_user.id)
+    if lock.locked():
+        await cq.answer("正在处理补录，请稍等。", show_alert=True)
+        return
+    async with lock:
+        await _apply_wash_backfill(cq, state)
+
+
+@router.message(AdminStates.wash_backfill, F.document, F.chat.type == "private")
+async def wash_backfill_file(message: Message, state: FSMContext, bot: Bot):
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+    async with _wash_backfill_lock(message.from_user.id):
+        if await state.get_state() != AdminStates.wash_backfill.state:
+            await message.answer("补录会话已结束，请重新发 /补录。")
+            return
+        await _receive_wash_backfill_file(message, state, bot)
+
+
+async def _receive_wash_backfill_file(message: Message, state: FSMContext, bot: Bot):
+    from services.file_ops import sanitize_filename
+
+    doc = message.document
+    if not doc:
+        return
+    if doc.file_size and doc.file_size > settings.MAX_FILE_SIZE:
+        await message.answer(
+            f"⚠️ 每个补录文件最大 {settings.MAX_FILE_SIZE // (1024 * 1024)} MB，请拆分后上传。"
+        )
+        return
+    raw_name = doc.file_name or "result.txt"
+    if os.path.splitext(raw_name)[1].lower() not in _WASH_BACKFILL_EXTS:
+        await message.answer("⚠️ 请上传 TXT、CSV、LOG 或 DAT 文本结果文件。")
+        return
+    kind = _wash_backfill_kind(raw_name, message.caption or "")
+    if not kind:
+        await message.answer(
+            "⚠️ 无法判断文件类型。请让文件名带「苹果」或「安卓」，"
+            "或者发送时在说明里写清类型。"
+        )
+        return
+
+    data = await state.get_data()
+    files = list(data.get("wash_backfill_files") or [])
+    if len(files) >= settings.MAX_UPLOAD_FILES:
+        await message.answer(f"⚠️ 单次最多补录 {settings.MAX_UPLOAD_FILES} 个文件。")
+        return
+    unique_id = str(getattr(doc, "file_unique_id", "") or "")
+    if unique_id and any(
+        item.get("unique_id") == unique_id and item.get("kind") == kind
+        for item in files
+    ):
+        await message.answer("这份同类型文件已经收过了。", reply_markup=_wash_backfill_upload_kb())
+        return
+
+    workdir = data["workdir"]
+    safe_name = sanitize_filename(raw_name) or "result.txt"
+    path = os.path.join(workdir, f"backfill_{len(files) + 1:03d}.txt")
+    try:
+        remote = await bot.get_file(doc.file_id)
+        await bot.download_file(remote.file_path, destination=path, timeout=600)
+    except Exception as exc:
+        _remove_backfill_file(path)
+        print(f"[wash-backfill] 文件下载失败: {type(exc).__name__}")
+        await message.answer("⚠️ 文件下载失败，请重新上传。")
+        return
+    latest = await state.get_data()
+    if latest.get("workdir") != workdir:
+        _remove_backfill_file(path)
+        return
+    if os.path.getsize(path) > settings.MAX_FILE_SIZE:
+        _remove_backfill_file(path)
+        await message.answer("⚠️ 文件超过单份上传限制，请拆分后上传。")
+        return
+
+    old_preview = data.get("wash_backfill_preview") or {}
+    if old_preview.get("path"):
+        _remove_backfill_file(old_preview["path"])
+    files.append(
+        {
+            "path": path,
+            "name": safe_name,
+            "kind": kind,
+            "unique_id": unique_id,
+        }
+    )
+    await state.update_data(wash_backfill_files=files, wash_backfill_preview=None)
+    await message.answer(
+        f"✅ 已收下第 {len(files)} 份：{html.escape(safe_name)}（{kind}）\n"
+        "可以继续上传；全部发完后点「预览补录」。",
+        reply_markup=_wash_backfill_upload_kb(),
+        parse_mode="HTML",
+    )
+
+
 @router.message(Command("导入库", "imdb_import"))
 async def imdb_import_cmd(message: Message, state: FSMContext):
     """管理员：导入撞库号码库。支持直接发文件、或 /导入库 <链接>。"""
@@ -2359,8 +2904,9 @@ def _im_prewash_status_text(
         if on
         else "当前状态：<b>🔴 已关闭</b>\n\n"
         "苹果 iMessage 洗数据会把整份文件直接送群洗，"
-        "不预分苹果/安卓，也不会有单独的安卓结果。"
+        "不在本地预分苹果/安卓。"
     )
+    body += "\n\n预撞库只控制本地预筛；自动入库和自动降级分别由下方开关控制。"
     save_line = (
         "🟢 已开启：群里判定成苹果的号会自动写进本地号码库"
         if autosave
@@ -2401,7 +2947,8 @@ def _im_prewash_switch_kb() -> InlineKeyboardMarkup:
     b.button(text="📏 门槛 5000", callback_data="wash:imthr:5000")
     b.button(text="📏 门槛 10000", callback_data="wash:imthr:10000")
     b.button(text="♾ 不限制", callback_data="wash:imthr:0")
-    b.adjust(2, 2, 2, 2)
+    b.button(text="🧾 补录历史结果", callback_data="wash:backfill:start")
+    b.adjust(2, 2, 2, 2, 1)
     return b.as_markup()
 
 
@@ -3210,6 +3757,13 @@ async def _wash_submit_locked(
             svc_label,
             len(submit_files) + (len(prewash.get("android_files") or []) if prewash else 0),
         )
+        if prewash:
+            saved_sent = await asyncio.to_thread(
+                im_prewash.save_sent,
+                random_code,
+                prewash.get("apple") or [],
+            )
+            print(f"[im-pre] {random_code} 已登记送群苹果 {saved_sent:,} 个")
 
     # 逐个转发给小号（文件名加随机码前缀，回传时靠它识别）
     sent_ok = 0
@@ -3302,11 +3856,11 @@ async def _wash_submit_locked(
             session.commit()
         if svc_code == "im":
             if prewash:
-                submitted_apple = await asyncio.to_thread(
+                submitted_phones = await asyncio.to_thread(
                     im_prewash.read_files_phones, sent_files
                 )
                 await asyncio.to_thread(
-                    im_prewash.save_sent, random_code, submitted_apple
+                    im_prewash.save_sent, random_code, submitted_phones
                 )
             source_count = len((im_prewash.load_state(random_code) or {}).get("sources") or [])
             expected_results = sent_ok + source_count
@@ -3350,13 +3904,6 @@ async def _wash_submit_locked(
         print(
             f"[im-pre] {random_code} 撞库安卓 {stats['android']:,} 个"
         )
-        # 记下「送群的苹果号码」：以后用「送的 − 回来的苹果」算出被否掉的那批，
-        # 这样即使群里只回一份苹果、不回安卓结果，也能降级。
-        saved_sent = await asyncio.to_thread(
-            im_prewash.save_sent, random_code, prewash.get("apple") or []
-        )
-        if saved_sent:
-            print(f"[im-pre] {random_code} 已登记送群苹果 {saved_sent:,} 个（降级对账用）")
 
     # 文案保持原样（用户要求别在提交成功的消息里加撞库解释）
     await _edit_or_answer(
@@ -3543,6 +4090,22 @@ async def alt_user_reply(message: Message, bot: Bot):
         if "苹果" in filename or "苹果" in caption
         else "洗数据"
     )
+    # Apple library ingestion follows its own switch and the wash result;
+    # it does not depend on the prewash switch or on user delivery succeeding.
+    if is_im_task and not is_android:
+        await asyncio.to_thread(
+            im_prewash.add_washed_apple,
+            random_code,
+            phones,
+            original_name,
+            bool(phones),
+        )
+        await _remember_washed_apples(bot, doc, random_code, phones)
+        if phones:
+            try:
+                await asyncio.to_thread(im_prewash.add_got, random_code, phones)
+            except Exception as e:
+                print(f"[im-pre] 记录已回苹果失败：{e}")
     hold_for_residual = is_im_task and is_android
     if hold_for_residual:
         print(f"🧮 {random_code} 暂存群回安卓分类，最终按源文件减去苹果结果生成唯一安卓文件")
@@ -3556,6 +4119,9 @@ async def alt_user_reply(message: Message, bot: Bot):
         if not ok:
             # 没送到用户手上：不记账（不扣钱），通知管理员人工补发
             await _alert_undelivered(bot, filename, random_code, user_id)
+            if is_im_task:
+                _progress_mark(random_code, dkey)
+                await _progress_tick(bot, random_code)
             return
         print(f"✅ 已把{result_type}结果单独发给用户 {user_id}")
         _remember_delivery(
@@ -3583,26 +4149,9 @@ async def alt_user_reply(message: Message, bot: Bot):
                 print(f"[im-pre] {random_code} 已登记单独发送的安卓号码 +{added} 个")
             except Exception as e:
                 print(f"[im-pre] 记录安卓结果失败（不影响交付）：{e}")
-            # 这些号本来是本地库判成苹果才送群的，群里却说不是 → 库里降级成安卓
-            await _remember_rejected_apples(phones, random_code)
-    else:
-        if is_im_task:
-            await asyncio.to_thread(
-                im_prewash.add_washed_apple,
-                random_code,
-                phones,
-                original_name,
-                bool(phones),
-            )
-        # 洗完的苹果自动入库：下次别人送来同样的号，本地撞库直接命中
-        await _remember_washed_apples(bot, doc, random_code, phones)
-        # 记下「群里判定成苹果、已经回来了」的号码，用于完成后的对账
-        if phones:
-            try:
-                await asyncio.to_thread(im_prewash.add_got, random_code, phones)
-            except Exception as e:
-                print(f"[im-pre] 记录已回苹果失败：{e}")
-
+            # 自动降级只处理 iMessage 号码；其他洗数据类型不能改苹果库状态。
+            if is_im_task:
+                await _remember_rejected_apples(phones, random_code)
     _remember_delivery(random_code, dkey)
     _remember_delivery(random_code, dkey_size)
 

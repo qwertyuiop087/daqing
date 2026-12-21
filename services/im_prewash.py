@@ -389,6 +389,12 @@ def _sent_path(code: str) -> str:
     return os.path.join(STATE_DIR, f"{code}.sent.txt")
 
 
+def has_sent_list(code: str) -> bool:
+    """Whether this task has a prewash sent-phone list for exact reconciliation."""
+    code = _safe_code(code)
+    return bool(code and os.path.isfile(_sent_path(code)))
+
+
 def _source_paths(code: str, index: int) -> tuple[str, str]:
     return (
         os.path.join(STATE_DIR, f"{code}.source{index}.pre.txt"),
