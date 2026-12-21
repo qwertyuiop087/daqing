@@ -44,7 +44,7 @@ from database import (
     get_washed_total,
 )
 from states import AdminStates, WashStates
-from services import im_prewash
+from services import im_prewash, wash_history
 from utils.dali_client import get_client
 from utils.helpers import cleanup_state, get_workdir
 from utils.keyboards import cancel_kb, menu_kb
@@ -1059,16 +1059,19 @@ def _settle_wash_result_locked(
     return (settle_cost, settle_lines, done)
 
 
-def wash_main_kb(balance: float) -> InlineKeyboardBuilder:
+def wash_main_kb(balance: float, resume: bool = False) -> InlineKeyboardBuilder:
     b = InlineKeyboardBuilder()
     b.button(text="💳 充值洗数据", callback_data="wash:recharge")
     b.button(text="📤 上传文件洗数据", callback_data="wash:upload")
+    b.button(text="📂 我的历史订单", callback_data="wash:history:0")
+    if resume:
+        b.button(text="▶️ 继续确认订单", callback_data="wash:resume")
     b.button(text="🔙 返回主菜单", callback_data="menu:home")
     b.adjust(1)
     return b.as_markup()
 
 
-def wash_recharge_kb() -> InlineKeyboardBuilder:
+def wash_recharge_kb(resume: bool = False) -> InlineKeyboardBuilder:
     b = InlineKeyboardBuilder()
     b.button(text="10 USDT", callback_data="wash:recharge:10")
     b.button(text="50 USDT", callback_data="wash:recharge:50")
@@ -1083,12 +1086,91 @@ def wash_recharge_kb() -> InlineKeyboardBuilder:
         okpay_ready = False
     if okpay_ready:
         b.button(text="🔵 OKPay 充值", callback_data="okpay:topup")
-        b.button(text="🔙 返回", callback_data="menu:wash")
+        b.button(text="🔙 返回", callback_data="wash:resume" if resume else "menu:wash")
         b.adjust(3, 1, 1, 1)
         return b.as_markup()
-    b.button(text="🔙 返回", callback_data="menu:wash")
+    b.button(text="🔙 返回", callback_data="wash:resume" if resume else "menu:wash")
     b.adjust(3, 1, 1)
     return b.as_markup()
+
+
+def _wash_history_list(orders, page=0, search=""):
+    size = 8
+    page = min(page, max(0, (len(orders) - 1) // size))
+    kb = InlineKeyboardBuilder()
+    lines = ["📂 <b>我的历史订单</b> · 最近 30 天", ""]
+    if not orders:
+        lines.append("没有找到订单。" if search else "暂无历史订单。")
+    for order in orders[page * size:(page + 1) * size]:
+        name = order["names"][0] if order["names"] else order["code"]
+        kb.button(
+            text=f"{wash_history.display_date(order['ts'])[5:]} · {name[:32]}",
+            callback_data=f"wash:histopen:{order['code']}",
+        )
+    kb.adjust(1)
+    nav = []
+    if not search:
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="上一页", callback_data=f"wash:history:{page - 1}"))
+        if (page + 1) * size < len(orders):
+            nav.append(InlineKeyboardButton(text="下一页", callback_data=f"wash:history:{page + 1}"))
+    if nav:
+        kb.row(*nav)
+    if search and len(orders) > size:
+        lines.append(f"找到 {len(orders)} 单，先显示最近 {size} 单。可用更具体的关键词。")
+    lines.append("发送 <code>/洗数据订单 文件名</code> 或 <code>/洗数据订单 2026-12-21</code> 查找。")
+    kb.row(InlineKeyboardButton(text="🔙 洗数据", callback_data="menu:wash"))
+    return "\n".join(lines), kb.as_markup()
+
+
+@router.callback_query(F.data.regexp(r"^wash:history:[0-9]+$"))
+async def wash_history_page(cq: CallbackQuery):
+    if not cq.message or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊中查看历史订单。", show_alert=True)
+        return
+    await cq.answer()
+    orders = await asyncio.to_thread(wash_history.recent, cq.from_user.id)
+    page = int(cq.data.rsplit(":", 1)[-1])
+    text, markup = _wash_history_list(orders, page)
+    await _edit_or_answer(cq, text, reply_markup=markup)
+
+
+@router.message(Command("洗数据订单", "wash_history"), F.chat.type == "private")
+async def wash_history_search(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
+    search = parts[1] if len(parts) > 1 else ""
+    orders = await asyncio.to_thread(wash_history.recent, message.from_user.id, search)
+    text, markup = _wash_history_list(orders, search=search)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.regexp(r"^wash:histopen:[a-zA-Z0-9]{7}$"))
+async def wash_history_open(cq: CallbackQuery):
+    if not cq.message or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊中查看历史订单。", show_alert=True)
+        return
+    code = cq.data.rsplit(":", 1)[-1]
+    order = await asyncio.to_thread(wash_history.details, cq.from_user.id, code)
+    if not order:
+        await cq.answer("订单不存在或已超过保留期。", show_alert=True)
+        return
+    await cq.answer()
+    lines = [
+        f"<b>{html.escape(order['service'])} · {code}</b>",
+        f"提交时间 {wash_history.display_date(order['ts'])}",
+    ]
+    if order["lines"] is not None:
+        unit = "个号码" if order["service"] == "苹果 iM 撞库" else "行"
+        lines.append(f"提交数量 {int(order['lines']):,} {unit}")
+    if order["cost"] is not None:
+        lines.append(f"提交时费用 ¥{float(order['cost']):.4f}")
+    if order["names"]:
+        lines.extend(("", "<b>原文件</b>"))
+        lines.extend(f"· {html.escape(name[:80])}" for name in order["names"][:WASH_MAX_FILES])
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔙 历史订单", callback_data="wash:history:0")
+    kb.adjust(1)
+    await _edit_or_answer(cq, "\n".join(lines), reply_markup=kb.as_markup())
 
 
 def _tier_price_text(prices: list) -> str:
@@ -1135,14 +1217,14 @@ async def menu_wash(cq: CallbackQuery, state: FSMContext):
         "<b>各类型单价（元/万行）：</b>\n"
         f"{svc_text}\n"
         "（🍎 苹果 iMessage 按行数阶梯计价，选类型后可看）\n\n"
-        "洗完再扣费。",
-        reply_markup=wash_main_kb(balance),
+        "确认提交前可以核对费用和余额。",
+        reply_markup=wash_main_kb(balance, bool((await state.get_data()).get("wash_quote"))),
         parse_mode="HTML",
     )
 
 
 @router.callback_query(F.data == "wash:recharge")
-async def wash_recharge(cq: CallbackQuery):
+async def wash_recharge(cq: CallbackQuery, state: FSMContext):
     await cq.answer()
     with SessionLocal() as session:
         rate = await get_usdt_rate_async(session)
@@ -1152,17 +1234,22 @@ async def wash_recharge(cq: CallbackQuery):
         "选择充值金额（USDT）：\n"
         "支付方式：@dlqb 钱包 USDT\n"
         "充值后自动换算成人民币余额。",
-        reply_markup=wash_recharge_kb(),
+        reply_markup=wash_recharge_kb(bool((await state.get_data()).get("wash_quote"))),
     )
 
 
 @router.callback_query(F.data == "wash:recharge_custom")
 async def wash_recharge_custom(cq: CallbackQuery, state: FSMContext):
     await cq.answer()
+    markup = cancel_kb()
+    if (await state.get_data()).get("wash_quote"):
+        kb = InlineKeyboardBuilder()
+        kb.button(text="🔙 返回订单", callback_data="wash:resume")
+        markup = kb.as_markup()
     await cq.message.edit_text(
         "✏️ <b>自定义充值金额</b>\n\n"
         "请输入要充值的 USDT 金额（至少 5 USDT）：",
-        reply_markup=cancel_kb(),
+        reply_markup=markup,
     )
     await state.set_state(WashStates.waiting_custom_amount)
 
@@ -1179,7 +1266,10 @@ async def wash_recharge_custom_amount(message: Message, state: FSMContext):
         await message.answer("最少充值 5 USDT，请重新输入：")
         return
 
-    await cleanup_state(state)
+    if (await state.get_data()).get("wash_quote"):
+        await state.set_state(WashStates.reviewing)
+    else:
+        await cleanup_state(state)
 
     # 创建订单
     client = get_client()
@@ -1340,7 +1430,7 @@ async def wash_create_order(cq: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("wash:check:"))
-async def wash_check_order(cq: CallbackQuery):
+async def wash_check_order(cq: CallbackQuery, state: FSMContext):
     order_id = cq.data.split(":")[2]
 
     client = get_client()
@@ -1361,6 +1451,8 @@ async def wash_check_order(cq: CallbackQuery):
         if order.status == "paid":
             # 幂等：已到账的订单无论点多少次都不再加余额
             await cq.answer("✅ 该订单已到账，请勿重复点击。", show_alert=True)
+            if (await state.get_data()).get("wash_quote"):
+                await cq.message.answer("可以继续确认洗数据订单。", reply_markup=wash_main_kb(0, True))
             return
 
     # 同步 HTTP 丢线程池，避免卡住事件循环
@@ -1416,7 +1508,7 @@ async def wash_check_order(cq: CallbackQuery):
         f"换算汇率：1 USDT = {rate} 元\n"
         f"到账余额：¥{rmb_amount:.4f} 元\n"
         f"当前余额：¥{balance:.4f} 元",
-        reply_markup=wash_main_kb(balance),
+        reply_markup=wash_main_kb(balance, bool((await state.get_data()).get("wash_quote"))),
     )
 
 
@@ -1440,7 +1532,8 @@ def _upload_session(user_id: int) -> dict:
     if sess is None:
         if len(_UPLOAD_SESSIONS) >= _UPLOAD_SESSION_MAX:
             # 淘汰空闲会话，避免长期运行后字典无限增长
-            for uid in [u for u, s in _UPLOAD_SESSIONS.items() if s["task"] is None]:
+            for uid in [u for u, s in _UPLOAD_SESSIONS.items()
+                        if s["task"] is None and not s.get("downloads") and not s["lock"].locked()]:
                 _UPLOAD_SESSIONS.pop(uid, None)
                 if len(_UPLOAD_SESSIONS) < _UPLOAD_SESSION_MAX:
                     break
@@ -1463,26 +1556,33 @@ def wash_service_kb(prices: dict | None = None) -> InlineKeyboardMarkup:
         b.button(text=text, callback_data=f"wash:svc:{code}")
     b.adjust(2)
     rows = b.export()
+    rows.append([InlineKeyboardButton(text="🔙 返回文件清单", callback_data="wash:files")])
     rows.append([InlineKeyboardButton(text="❌ 取消", callback_data="cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def wash_upload_kb() -> InlineKeyboardMarkup:
+def wash_upload_kb(files=()) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
+    for idx, item in enumerate(files, 1):
+        file_id = item.get("upload_id")
+        if file_id:
+            b.button(text=f"移除 {idx}. {item['name'][:24]}", callback_data=f"wash:remove:{file_id}")
     b.button(text="🚀 开始洗数据", callback_data="wash:submit")
     b.button(text="❌ 取消", callback_data="cancel")
-    b.adjust(1)
+    b.adjust(*([2] * (len(files) // 2)), *([1] if len(files) % 2 else []), 1, 1)
     return b.as_markup()
 
 
-def _upload_status_text(files: list, total: int, cost: float) -> str:
+def _upload_status_text(files: list, total: int, cost: float, downloads: int = 0) -> str:
     """上传状态文本：文件清单 + 总行数 + 当前单价 + 预估费用。"""
     per = cost / total if total else 0
-    shown = "\n".join(f"· {html.escape(f['name'])}（{f['lines']:,} 行）" for f in files[:10])
-    if len(files) > 10:
-        shown += f"\n… 还有 {len(files) - 10} 个文件"
+    shown = "\n".join(
+        f"{idx}. {html.escape(f['name'][:65])}（{f['lines']:,} 行）"
+        for idx, f in enumerate(files, 1)
+    )
+    pending = f" · 正在接收 <b>{downloads}</b> 份" if downloads else ""
     return (
-        f"📥 已收到 <b>{len(files)}</b> 个文件，共 <b>{total:,}</b> 行\n"
+        f"📥 已收到 <b>{len(files)}</b> 个文件，共 <b>{total:,}</b> 行{pending}\n"
         f"{shown}\n\n"
         f"苹果阶梯价估算：¥{per:.6f}/行 · 约 ¥{cost:.4f}\n"
         "（其它类型的单价见下一步的按钮，以所选类型为准）\n\n"
@@ -1530,12 +1630,10 @@ async def _upload_render_loop(bot: Bot, state: FSMContext, chat_id: int, user_id
                 return
             data = await state.get_data()
             files = list(data.get("files") or [])
-            if not files:
-                continue
             total = sum(f["lines"] for f in files)
             with SessionLocal() as session:
                 cost = calc_wash_cost(session, total)
-            text = _upload_status_text(files, total, cost)
+            text = _upload_status_text(files, total, cost, sess.get("downloads", 0))
 
             status_id = data.get("status_msg_id")
             rendered = False
@@ -1544,7 +1642,7 @@ async def _upload_render_loop(bot: Bot, state: FSMContext, chat_id: int, user_id
                     await bot.edit_message_text(
                         text, chat_id=int(data.get("status_chat_id") or chat_id),
                         message_id=int(status_id),
-                        reply_markup=wash_upload_kb(), parse_mode="HTML",
+                        reply_markup=wash_upload_kb(files), parse_mode="HTML",
                     )
                     rendered = True
                 except Exception as e:
@@ -1553,7 +1651,7 @@ async def _upload_render_loop(bot: Bot, state: FSMContext, chat_id: int, user_id
                         print(f"[wash-upload] status message not editable, sending a new one: {e}")
             if not rendered:
                 sent = await bot.send_message(
-                    chat_id, text, reply_markup=wash_upload_kb(), parse_mode="HTML"
+                    chat_id, text, reply_markup=wash_upload_kb(files), parse_mode="HTML"
                 )
                 await state.update_data(status_msg_id=sent.message_id, status_chat_id=chat_id)
     except Exception as e:
@@ -1577,6 +1675,9 @@ async def _stop_upload_render(user_id: int) -> None:
         task.cancel()
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
         except Exception:
             pass
 
@@ -1612,6 +1713,14 @@ def _refund_full_batch(user_id: int, total_lines: int, cost: float, code: str, r
 
 @router.callback_query(F.data == "wash:upload")
 async def wash_upload(cq: CallbackQuery, state: FSMContext):
+    previous = await state.get_data()
+    if previous.get("workdir") and (
+        previous.get("wash_quote") or await state.get_state() in (
+            WashStates.waiting_file.state, WashStates.reviewing.state
+        )
+    ):
+        await wash_return_to_files(cq, state, cq.bot)
+        return
     await cq.answer()
     # 检查有没有绑定洗数据群
     with SessionLocal() as session:
@@ -1650,12 +1759,28 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
     下载并发做，只有「追加到列表 + 刷新状态消息」这一步串行化，
     保证始终只有一条状态消息在滚动更新。
     """
+    sess = _upload_session(message.from_user.id)
+    async with sess["lock"]:
+        if await state.get_state() != WashStates.waiting_file.state:
+            return
+        data = await state.get_data()
+        if not data.get("workdir"):
+            return
+        sess["downloads"] = sess.get("downloads", 0) + 1
+    await _render_upload_status(bot, state, message.chat.id, message.from_user.id)
+    try:
+        await _receive_wash_upload(message, state, bot, data, sess)
+    finally:
+        sess["downloads"] -= 1
+        await _render_upload_status(bot, state, message.chat.id, message.from_user.id)
+
+
+async def _receive_wash_upload(message, state, bot, data, sess):
     doc = message.document
     if not (doc.file_name or "").lower().endswith((".txt", ".text")):
         await message.answer("⚠️ 只接受 TXT 文件。")
         return
 
-    data = await state.get_data()
     if len(list(data.get("files") or [])) >= WASH_MAX_FILES:
         await message.answer(
             f"⚠️ 一次最多 {WASH_MAX_FILES} 个文件。请点「🚀 开始洗数据」提交当前这批。",
@@ -1663,7 +1788,7 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    workdir = data.get("workdir") or get_workdir(message.from_user.id)
+    workdir = data["workdir"]
 
     # Telegram 机器人 API 只能下载 20MB 以内的文件，正好 20.0MB 会被服务端直接拒
     # （Bad Request: file is too big），所以把话说清楚，别让用户只看到一行英文报错。
@@ -1680,6 +1805,8 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
 
     # 下载文件（大小超限直接提示）。临时文件名带 uuid：
     # 并发下载时不能再用「列表长度+1」当序号，否则同一批文件会写到同一个路径。
+    upload_id = uuid.uuid4().hex[:12]
+    tmp_path = None
     try:
         file = await bot.get_file(doc.file_id)
         if (file.file_size or 0) > settings.MAX_FILE_SIZE:
@@ -1687,9 +1814,11 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
             return
         from services.file_ops import sanitize_filename
         safe = sanitize_filename(doc.file_name or "input.txt")
-        tmp_path = os.path.join(workdir, f"in_{uuid.uuid4().hex[:8]}_{safe}")
+        tmp_path = os.path.join(workdir, f"in_{upload_id}_{safe}")
         await bot.download_file(file.file_path, destination=tmp_path)
     except Exception as e:
+        if tmp_path:
+            _remove_upload_file(tmp_path)
         err = str(e)
         if "too big" in err.lower() or "file is too large" in err.lower():
             # 服务端拒绝下载：按文件大小给出可操作的提示，而不是干巴巴一行英文
@@ -1699,24 +1828,38 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
         return
 
     # 统计行数与手机号数量
-    try:
+    def count_upload():
         from services.file_ops import decode_bytes, read_file
         from utils.phone_db import extract_numbers as extract_phones
         text = decode_bytes(read_file(tmp_path))
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        phones = 0
-        for ln in lines:
-            phones += len(extract_phones(ln))
+        phones = invalid_rows = 0
+        for line in lines:
+            count = len(extract_phones(line))
+            phones += count
+            invalid_rows += count != 1
+        return len(lines), phones, invalid_rows
+
+    try:
+        lines, phones, invalid_rows = await asyncio.to_thread(count_upload)
     except Exception as e:
+        _remove_upload_file(tmp_path)
         await message.answer(f"⚠️ 读取文件失败：{str(e)[:100]}")
         return
+    if not lines:
+        _remove_upload_file(tmp_path)
+        await message.answer("⚠️ 文件为空，未加入清单。")
+        return
 
-    sess = _upload_session(message.from_user.id)
     async with sess["lock"]:
         # 锁内重新读：并发到达的其它文件可能刚写进列表
         cur = await state.get_data()
+        if cur.get("workdir") != workdir or await state.get_state() != WashStates.waiting_file.state:
+            _remove_upload_file(tmp_path)
+            return
         files = list(cur.get("files") or [])
         if len(files) >= WASH_MAX_FILES:
+            _remove_upload_file(tmp_path)
             await message.answer(
                 f"⚠️ 一次最多 {WASH_MAX_FILES} 个文件，这个文件没有加入本批。\n"
                 "请点「🚀 开始洗数据」提交当前这批。",
@@ -1729,30 +1872,80 @@ async def wash_got_file(message: Message, state: FSMContext, bot: Bot):
             {
                 "name": doc.file_name or "input.txt",
                 "path": tmp_path,
-                "lines": len(lines),
+                "upload_id": upload_id,
+                "message_id": message.message_id,
+                "lines": lines,
                 "phones": phones,
+                "invalid_rows": invalid_rows,
             }
         )
+        files.sort(key=lambda item: int(item.get("message_id") or 0))
         await state.update_data(
             files=files,
             workdir=workdir,
             status_chat_id=cur["status_chat_id"],
         )
 
-    await _render_upload_status(bot, state, message.chat.id, message.from_user.id)
+def _remove_upload_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+@router.callback_query(F.data.startswith("wash:remove:"))
+async def wash_remove_upload(cq: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = cq.from_user.id
+    async with _upload_session(user_id)["lock"]:
+        data = await state.get_data()
+        upload_id = (cq.data or "").rsplit(":", 1)[-1]
+        files = list(data.get("files") or [])
+        item = next((file for file in files if file.get("upload_id") == upload_id), None)
+        if not item or await state.get_state() != WashStates.waiting_file.state:
+            await cq.answer("这份文件不在当前上传清单中。", show_alert=True)
+            return
+        files.remove(item)
+        await state.update_data(files=files, wash_quote=None)
+        _remove_upload_file(item["path"])
+    await cq.answer("已移除")
+    await _render_upload_status(bot, state, cq.message.chat.id, user_id)
+
+
+@router.callback_query(F.data == "wash:files")
+async def wash_return_to_files(cq: CallbackQuery, state: FSMContext, bot: Bot):
+    async with _upload_session(cq.from_user.id)["lock"]:
+        data = await state.get_data()
+        if not data.get("workdir") or time.time() < float(data.get("submitting_until") or 0):
+            await cq.answer("当前无法修改清单，请重新打开洗数据。", show_alert=True)
+            return
+        await state.set_state(WashStates.waiting_file)
+        await state.update_data(
+            wash_quote=None, status_msg_id=cq.message.message_id, status_chat_id=cq.message.chat.id,
+        )
+    await cq.answer()
+    await _render_upload_status(bot, state, cq.message.chat.id, cq.from_user.id)
+
+
+@router.message(WashStates.reviewing, F.document)
+async def wash_review_document(message: Message):
+    await message.answer("请先点「返回文件清单」，再上传这份文件。")
 
 
 @router.callback_query(F.data == "wash:submit")
 async def wash_submit(cq: CallbackQuery, state: FSMContext, bot: Bot):
     """第一步：先让用户选要洗的数据类型。"""
-    data = await state.get_data()
-    files = list(data.get("files") or [])
-    if not files:
-        await cq.answer(
-            "没找到上传的文件（可能是机器人刚重启）。\n请重新发一次文件再点开始洗数据。",
-            show_alert=True,
-        )
-        return
+    sess = _upload_session(cq.from_user.id)
+    async with sess["lock"]:
+        data = await state.get_data()
+        files = list(data.get("files") or [])
+        if sess.get("downloads"):
+            await cq.answer("还有文件正在接收，等清单更新后再继续。", show_alert=True)
+            return
+        if not files or await state.get_state() != WashStates.waiting_file.state:
+            await cq.answer("当前清单没有可提交的文件。", show_alert=True)
+            return
+        await state.set_state(WashStates.reviewing)
+        await _stop_upload_render(cq.from_user.id)
     await cq.answer()
     with SessionLocal() as session:
         prices = get_wash_svc_prices(session)
@@ -1765,88 +1958,122 @@ async def wash_submit(cq: CallbackQuery, state: FSMContext, bot: Bot):
     )
 
 
-@router.callback_query(F.data.startswith("wash:svc:"))
-async def wash_submit_service(cq: CallbackQuery, state: FSMContext, bot: Bot):
-    """第二步：选中类型。
-
-    苹果 iMessage 是阶梯价，先展示价格明细让用户确认；
-    其它类型价格已经写在按钮上，直接提交。
-    """
-    code = (cq.data or "").split(":", 2)[-1]
-    labels = {code: label for code, label, _p in WASH_SERVICES}
-    label = labels.get(code)
-    if not label:
-        await cq.answer("未知的数据类型，请重新选择。", show_alert=True)
+async def _show_wash_quote(cq: CallbackQuery, state: FSMContext, code: str) -> None:
+    labels = {key: label for key, label, _ in WASH_SERVICES}
+    data = await state.get_data()
+    files = list(data.get("files") or [])
+    if code not in labels or not files or not data.get("workdir"):
+        await cq.answer("没找到待确认的文件，请重新打开上传清单。", show_alert=True)
         return
 
-    # 苹果：先给价格明细 + 预计费用，再确认扣费
-    if code == "im":
-        data = await state.get_data()
-        files = list(data.get("files") or [])
-        if not files:
-            await cq.answer("没找到上传的文件，请重新上传。", show_alert=True)
-            return
-        total_lines = sum(int(f.get("lines") or 0) for f in files)
-        with SessionLocal() as session:
+    units = sum(int(item["lines"]) for item in files)
+    unit = "行"
+    if code == "IMDB":
+        prepared = await asyncio.to_thread(_collision_prepare, files, {})
+        units = sum(len(phones) for _, phones in prepared)
+        unit = "个号码"
+    with SessionLocal() as session:
+        estimate = _wash_quote_cost(session, code, units)
+        balance = get_wash_balance(session, cq.from_user.id)
+        tiers = ""
+        if code == "im":
             from database import get_wash_prices
 
-            prices = get_wash_prices(session)
-            estimate = calc_wash_cost(session, total_lines)
-            balance = get_wash_balance(session, cq.from_user.id)
-        await cq.answer()
-        kb = InlineKeyboardBuilder()
-        kb.button(text="✅ 确认扣费并提交", callback_data="wash:svcok:im")
-        kb.button(text="❌ 取消", callback_data="cancel")
-        kb.adjust(1)
-        await _edit_or_answer(
-            cq,
-            "🍎 <b>苹果 iMessage</b>\n\n"
-            "<b>阶梯定价（每行价格）：</b>\n"
-            f"{_tier_price_text(prices)}\n"
-            "────────────\n"
-            f"本批：<b>{total_lines:,}</b> 行（{len(files)} 个文件）\n"
-            f"预计费用：<b>¥{estimate:.4f}</b>\n"
-            f"当前余额：¥{balance:.4f}\n\n"
-            "确认后才会扣费并转发。",
-            reply_markup=kb.as_markup(),
-        )
+            tiers = "\n\n<b>阶梯价（每行）</b>\n" + _tier_price_text(get_wash_prices(session))
+    if (await state.get_data()).get("workdir") != data["workdir"]:
         return
 
-    await cq.answer(f"已选择：{label}")
-    try:
-        await _wash_submit_impl(cq, state, bot, svc_code=code, svc_label=label)
-    except Exception as e:
-        print(f"[wash] submit failed: {e}")
-        try:
-            await _edit_or_answer(
-                cq,
-                "⚠️ 提交失败：" + html.escape(str(e)[:150])
-                + "\n\n请再点一次「🚀 开始洗数据」；如果还是不行，重新上传一次文件。",
-                reply_markup=menu_kb(cq.from_user.id),
-            )
-        except Exception:
-            pass
+    nonce = uuid.uuid4().hex[:12]
+    await state.set_state(WashStates.reviewing)
+    await state.update_data(wash_quote={"code": code, "nonce": nonce, "cost": estimate})
+    kb = InlineKeyboardBuilder()
+    if balance >= estimate and units:
+        kb.button(text="✅ 确认并提交", callback_data=f"wash:svcok:{nonce}")
+        summary = f"预计剩余余额 ¥{balance - estimate:.4f}"
+    elif not units:
+        summary = "本批没有可处理的号码。"
+    else:
+        kb.button(text="💳 充值余额", callback_data="wash:recharge")
+        kb.button(text="🔄 刷新余额", callback_data="wash:resume")
+        if code == "im":
+            kb.button(text="检查并继续", callback_data=f"wash:svcok:{nonce}")
+        summary = f"还差 ¥{estimate - balance:.4f}，充值后可继续这单。"
+    kb.button(text="🔙 返回文件清单", callback_data="wash:files")
+    kb.button(text="❌ 取消", callback_data="cancel")
+    kb.adjust(1)
+    await _edit_or_answer(
+        cq,
+        f"<b>{html.escape(labels[code])} · 提交确认</b>\n\n"
+        f"本批 {len(files)} 份文件，{units:,} {unit}\n"
+        f"预计扣费 <b>¥{estimate:.4f}</b>\n"
+        f"当前余额 ¥{balance:.4f}\n"
+        f"{summary}{tiers}",
+        reply_markup=kb.as_markup(),
+    )
 
 
-@router.callback_query(F.data == "wash:svcok:im")
+def _wash_quote_cost(session, code: str, units: int) -> float:
+    if code == "IMDB":
+        rate = float(get_wash_svc_prices(session).get("IMDB", 20.0) or 0)
+        return round(rate * units / 10000, 4)
+    return calc_wash_service_cost(session, code, units)
+
+
+@router.callback_query(F.data.startswith("wash:svc:"))
+async def wash_submit_service(cq: CallbackQuery, state: FSMContext, bot: Bot):
+    lock = _upload_session(cq.from_user.id)["lock"]
+    if lock.locked():
+        await cq.answer("正在处理这批文件，请稍等。", show_alert=True)
+        return
+    async with lock:
+        if await state.get_state() != WashStates.reviewing.state:
+            await cq.answer("请先从上传清单开始。", show_alert=True)
+            return
+        await cq.answer()
+        await _show_wash_quote(cq, state, (cq.data or "").split(":", 2)[-1])
+
+
+@router.callback_query(F.data == "wash:resume")
+async def wash_resume_quote(cq: CallbackQuery, state: FSMContext):
+    lock = _upload_session(cq.from_user.id)["lock"]
+    if lock.locked():
+        await cq.answer("正在处理这批文件，请稍等。", show_alert=True)
+        return
+    async with lock:
+        quote = (await state.get_data()).get("wash_quote") or {}
+        if not quote:
+            await cq.answer("当前没有待确认的订单。", show_alert=True)
+            return
+        await cq.answer()
+        await _show_wash_quote(cq, state, quote["code"])
+
+
+@router.callback_query(F.data.startswith("wash:svcok:"))
 async def wash_submit_confirm_im(cq: CallbackQuery, state: FSMContext, bot: Bot):
-    """苹果 iMessage：用户确认阶梯价后再真正提交。"""
-    await cq.answer("正在提交…")
-    label = {c: l for c, l, _p in WASH_SERVICES}.get("im", "🍎 苹果 iMessage")
-    try:
-        await _wash_submit_impl(cq, state, bot, svc_code="im", svc_label=label)
-    except Exception as e:
-        print(f"[wash] submit failed: {e}")
+    lock = _upload_session(cq.from_user.id)["lock"]
+    if lock.locked():
+        await cq.answer("正在处理这批文件，请稍等。", show_alert=True)
+        return
+    async with lock:
+        data = await state.get_data()
+        quote = data.get("wash_quote") or {}
+        if (
+            await state.get_state() != WashStates.reviewing.state
+            or quote.get("nonce") != (cq.data or "").rsplit(":", 1)[-1]
+        ):
+            await cq.answer("这份报价已失效，请从文件清单重新确认。", show_alert=True)
+            return
+        code = quote["code"]
+        await cq.answer("正在检查订单…")
         try:
-            await _edit_or_answer(
-                cq,
-                "⚠️ 提交失败：" + html.escape(str(e)[:150])
-                + "\n\n请再点一次「🚀 开始洗数据」。",
-                reply_markup=menu_kb(cq.from_user.id),
-            )
-        except Exception:
-            pass
-
+            await _wash_submit_impl(cq, state, bot, svc_code=code,
+                                    svc_label=next(label for key, label, _ in WASH_SERVICES if key == code))
+        except Exception as exc:
+            print(f"[wash] submit failed: {exc}")
+            await _edit_or_answer(cq, "⚠️ 提交中断，请查看历史订单确认处理状态。")
+        finally:
+            if (await state.get_data()).get("workdir") == data.get("workdir"):
+                await state.update_data(submitting_until=0)
 
 _COLLISION_BUSY: dict[int, dict] = {}
 COLLISION_LOOKUP_CHUNK = 50000     # 撞库分批查库，顺便报进度
@@ -2012,25 +2239,20 @@ async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: 
         prog["finished"] = True
 
         with SessionLocal() as session:
-            per_wan = float(get_wash_svc_prices(session).get("IMDB", 20.0) or 0)
+            cost = _wash_quote_cost(session, "IMDB", sum(len(numbers) for _, numbers in batches))
             balance = get_wash_balance(session, user_id)
 
         apple_total = sum(1 for p in all_phones if p in kinds)
         android_total = len(all_phones) - apple_total
         # 按「提交的号码数」计费，命中与否同价
         submitted = len(all_phones)
-        cost = round(per_wan * submitted / 10000.0, 4)
+        quote = (await state.get_data()).get("wash_quote") or {}
+        if quote and cost != quote["cost"]:
+            await _show_wash_quote(cq, state, "IMDB")
+            return
 
         if cost > 0 and balance < cost:
-            await _edit_or_answer(
-                cq,
-                "⚠️ 余额不足！\n\n"
-                f"提交号码：{submitted:,} 个\n"
-                f"本次费用：¥{cost:.4f} 元\n当前余额：¥{balance:.4f} 元\n\n"
-                "撞库按提交数量计费。",
-                reply_markup=wash_main_kb(balance),
-            )
-            await cleanup_state(state)
+            await _show_wash_quote(cq, state, "IMDB")
             return
 
         if cost > 0:
@@ -2038,11 +2260,8 @@ async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: 
 
             with SessionLocal() as session:
                 if not deduct_wash_balance(session, user_id, cost):
-                    await _edit_or_answer(
-                        cq, "⚠️ 扣费失败（余额不足），请充值后重试。",
-                        reply_markup=wash_main_kb(balance),
-                    )
-                    await cleanup_state(state)
+                    session.rollback()
+                    await _show_wash_quote(cq, state, "IMDB")
                     return
                 session.add(
                     WashOrder(
@@ -2057,6 +2276,8 @@ async def _run_collision(cq: CallbackQuery, state: FSMContext, bot: Bot, files: 
 
         workdir = (await state.get_data()).get("workdir") or get_workdir(user_id)
         _os.makedirs(workdir, exist_ok=True)
+        history_code = gen_wash_code()
+        wash_history.record(history_code, user_id, "苹果 iM 撞库", files, submitted, cost)
 
         # 2) 每个源文件出两个结果：原名_苹果_N / 原名_安卓_N
         prog["stage"] = "生成并发送结果文件"
@@ -3375,13 +3596,19 @@ async def _send_android_only(
     否则一眼就看出来机器人背后做了本地库比对。
     """
     user_id = cq.from_user.id
+    data = await state.get_data()
+    history_code = gen_wash_code()
+    wash_history.record(
+        history_code, user_id, "苹果 iMessage", data.get("files") or [],
+        prewash["stats"]["phones"], 0.0,
+    )
     sent = 0
     for f in prewash.get("android_files") or []:
         try:
             await bot.send_document(
                 chat_id=cq.message.chat.id,
                 document=FSInputFile(f["path"], filename=f["name"]),
-                caption=f"✅ 你的洗数据已完成！\n原文件：{f['name']}",
+                caption=f"✅ 你的洗数据已完成！\n原文件：{html.escape(f['name'])}",
             )
             sent += 1
         except Exception as e:
@@ -3485,17 +3712,21 @@ async def _wash_submit_locked(
     total_phones = sum(f["phones"] for f in files)
 
     # 行数和手机号数量不一致，说明文件里不只有手机号
-    if total_lines != total_phones:
+    invalid_files = [
+        f["name"] for f in files if f.get("invalid_rows") or f["lines"] != f["phones"]
+    ]
+    if invalid_files:
+        kb = InlineKeyboardBuilder()
+        kb.button(text="🔙 返回文件清单", callback_data="wash:files")
+        kb.button(text="❌ 取消", callback_data="cancel")
+        bad_names = "\n".join(f"· {html.escape(name[:75])}" for name in invalid_files)
         await _edit_or_answer(
             cq,
-            f"⚠️ 文件里不只有手机号！\n\n"
-            f"文件总行数：{total_lines:,} 行\n"
-            f"提取到手机号：{total_phones:,} 个\n\n"
-            "请先用「提取手机号」功能，把文件里的手机号提取出来，"
-            "再用提取后的文件来洗数据。",
-            reply_markup=menu_kb(cq.from_user.id),
+            "⚠️ 以下文件中有行无法识别为一个手机号\n\n"
+            f"{bad_names}\n\n"
+            "可以返回清单移除这些文件，或整理后再上传。",
+            reply_markup=kb.as_markup(),
         )
-        await cleanup_state(state)
         return
 
     # 🍎 苹果 iMessage：先本地撞库拆分 —— 只把苹果号送去群洗，安卓号留在本地。
@@ -3607,30 +3838,17 @@ async def _wash_submit_locked(
     with SessionLocal() as session:
         cost = calc_wash_service_cost(session, svc_code, total_lines)
         balance = get_wash_balance(session, cq.from_user.id)
-    if balance < cost:
-        await _edit_or_answer(
-            cq,
-            f"⚠️ 余额不足！\n\n"
-            f"总行数：{total_lines:,} 行\n"
-            f"本次费用：¥{cost:.4f} 元\n"
-            f"当前余额：¥{balance:.4f} 元\n"
-            f"还差：¥{cost - balance:.4f} 元\n\n"
-            "请先充值。",
-            reply_markup=wash_main_kb(balance),
-        )
-        await cleanup_state(state)
+    quote = data.get("wash_quote") or {}
+    if balance < cost or (quote and cost != quote["cost"]):
+        await _show_wash_quote(cq, state, svc_code)
         return
 
     # 提交时预扣费用：防止并发任务透支余额；发送失败会退回
     with SessionLocal() as session:
         from database import deduct_wash_balance
         if not deduct_wash_balance(session, cq.from_user.id, cost):
-            await _edit_or_answer(
-                cq,
-                f"⚠️ 余额不足！\n\n本次费用：¥{cost:.4f} 元\n当前余额：¥{balance:.4f} 元\n\n请先充值。",
-                reply_markup=wash_main_kb(balance),
-            )
-            await cleanup_state(state)
+            session.rollback()
+            await _show_wash_quote(cq, state, svc_code)
             return
 
     user_id = cq.from_user.id
@@ -3854,6 +4072,8 @@ async def _wash_submit_locked(
                 f"{user_id}:{sent_total}:{remain_cost}:{int(time.time())}:{remain_map}",
             )
             session.commit()
+        names = [{"name": f.get("src") or f["name"]} for f in sent_files]
+        wash_history.record(random_code, user_id, svc_label, names, sent_total, remain_cost)
         if svc_code == "im":
             if prewash:
                 submitted_phones = await asyncio.to_thread(
@@ -3904,6 +4124,8 @@ async def _wash_submit_locked(
         print(
             f"[im-pre] {random_code} 撞库安卓 {stats['android']:,} 个"
         )
+
+    wash_history.record(random_code, user_id, svc_label, files, total_lines, cost)
 
     # 文案保持原样（用户要求别在提交成功的消息里加撞库解释）
     await _edit_or_answer(

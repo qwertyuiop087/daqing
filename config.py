@@ -105,7 +105,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-21.2"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-21.5"))
 
 
 settings = Settings()
@@ -141,6 +141,27 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-21.5",
+        [
+            "大小分包增加 1、5、10、15 MB 快捷选项和自定义大小，可切回按行数分包",
+        ],
+    ),
+    (
+        "2026-12-21.4",
+        [
+            "文件切割支持按每份大小分包，按输出文件实际字节数计算并保留完整行",
+            "分包面板将 5000 行按钮换成自定义行数，原自定义位置改成按大小分包",
+        ],
+    ),
+    (
+        "2026-12-21.3",
+        [
+            "洗数据上传清单显示接收进度，提交前支持单独移除文件",
+            "下单前统一确认费用和余额，充值后可继续确认",
+            "新增我的历史订单，可按文件名或日期查询订单记录",
+        ],
+    ),
     (
         "2026-12-21.2",
         [

@@ -181,6 +181,18 @@ class WashOrder(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class WashHistory(Base):
+    __tablename__ = "wash_history"
+
+    code: Mapped[str] = mapped_column(String(7), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    submitted_at: Mapped[int] = mapped_column(BigInteger)
+    service: Mapped[str] = mapped_column(String(80))
+    filenames: Mapped[str] = mapped_column(String)
+    row_count: Mapped[int] = mapped_column(Integer)
+    cost: Mapped[float] = mapped_column(default=0.0)
+
+
 class PhoneProfile(Base):
     """号码画像库（撞库用）：号码 → 苹果/安卓。
 

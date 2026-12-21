@@ -1,5 +1,5 @@
 """共享键盘（内联按钮）。"""
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from utils.roles import is_admin
@@ -153,11 +153,35 @@ def classify_skip_filename_kb() -> InlineKeyboardMarkup:
 
 def split_lines_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    for n in (500, 1000, 2000, 5000):
+    for n in (500, 1000, 2000):
         b.button(text=f"{n} 行", callback_data=f"split:lines:{n}")
-    b.button(text="✍️ 自定义", callback_data="split:lines:custom")
+    b.button(text="✍️ 自定义行数", callback_data="split:lines:custom")
+    b.button(text="📦 按大小分包", callback_data="split:lines:size")
     b.button(text="❌ 取消", callback_data="cancel")
     b.adjust(2)
+    return b.as_markup()
+
+
+SPLIT_SIZE_PRESETS_MB = (1, 5, 10, 15)
+
+
+def split_size_kb(max_bytes: int, *, custom_input: bool = False) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    if custom_input:
+        b.row(InlineKeyboardButton(text="🔙 返回大小选项", callback_data="split:size:menu"))
+    else:
+        presets = [
+            InlineKeyboardButton(text=f"{size} MB", callback_data=f"split:size:{size}")
+            for size in SPLIT_SIZE_PRESETS_MB
+            if size * 1024 * 1024 <= max_bytes
+        ]
+        for idx in range(0, len(presets), 2):
+            b.row(*presets[idx:idx + 2])
+        b.row(InlineKeyboardButton(text="✍️ 自定义大小", callback_data="split:size:custom"))
+    b.row(
+        InlineKeyboardButton(text="🔄 切回按行数分包", callback_data="split:options"),
+        InlineKeyboardButton(text="❌ 取消", callback_data="cancel"),
+    )
     return b.as_markup()
 
 

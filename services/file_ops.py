@@ -67,6 +67,31 @@ def split_lines(content: str, lines_per_file: int) -> list[str]:
     ]
 
 
+def split_by_size(content: str, max_bytes: int, max_files: int) -> list[str]:
+    """按 UTF-8 实际字节数分包，完整保留每行及其换行符。"""
+    if max_bytes <= 0 or max_files <= 0:
+        raise ValueError("文件大小和份数上限必须大于 0。")
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_size = 0
+    for number, line in enumerate(content.splitlines(keepends=True), 1):
+        size = len(line.encode("utf-8"))
+        if size > max_bytes:
+            raise ValueError(f"第 {number:,} 行超过每份大小，请调大后再试。")
+        if current_size + size > max_bytes:
+            if len(chunks) + 1 >= max_files:
+                raise ValueError(f"分包会超过单次上限 {max_files:,} 份，请调大每份大小。")
+            chunks.append("".join(current))
+            current = []
+            current_size = 0
+        current.append(line)
+        current_size += size
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
 def insert_phones_randomly(files: list[str], phones: list[str]) -> tuple[list[str], list[str]]:
     """把每个手机号随机插入某一份文件的随机一行（作为新行插入）。
 

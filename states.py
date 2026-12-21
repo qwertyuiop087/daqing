@@ -5,6 +5,7 @@ from aiogram.fsm.state import State, StatesGroup
 class SplitStates(StatesGroup):
     waiting_file = State()      # 等待上传 TXT
     waiting_lines = State()     # 等待每份行数
+    waiting_size = State()      # 等待每份文件大小
     waiting_filename = State()  # 等待输入文件名前缀（可选）
     waiting_insert = State()    # 等待选择是否插入手机号
     waiting_phones_count = State()  # 等待输入每份文件插入手机号数量
@@ -112,6 +113,7 @@ class AdminStates(StatesGroup):
 
 class WashStates(StatesGroup):
     waiting_file = State()      # 等待用户上传要洗的文件
+    reviewing = State()         # 选择服务、核对费用或等待充值
     waiting_custom_amount = State()  # 等待自定义充值金额
 
 

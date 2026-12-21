@@ -24,7 +24,7 @@ from database import (
     get_usdt_rate_async,
     get_wash_balance,
 )
-from states import OkayPayStates
+from states import OkayPayStates, WashStates
 from utils import okaypay_client as okpay
 from utils.helpers import cleanup_state
 from utils.keyboards import cancel_kb, menu_kb
@@ -106,11 +106,16 @@ async def okpay_topup_start(cq: CallbackQuery, state: FSMContext):
         await cq.answer("OKPay 未配置，请联系管理员。", show_alert=True)
         return
     await state.set_state(OkayPayStates.waiting_amount)
+    markup = cancel_kb()
+    if (await state.get_data()).get("wash_quote"):
+        kb = InlineKeyboardBuilder()
+        kb.button(text="🔙 返回订单", callback_data="wash:resume")
+        markup = kb.as_markup()
     await cq.message.edit_text(
         "🔵 <b>OKPay 充值洗数据余额</b>\n\n"
         f"请输入要充值的金额（USDT，最少 {MIN_TOPUP:g}）：\n\n"
         "付款在 OKPay 机器人里完成，付完自动到账。",
-        reply_markup=cancel_kb(),
+        reply_markup=markup,
     )
 
 
@@ -126,7 +131,11 @@ async def okpay_topup_amount(message: Message, state: FSMContext, bot: Bot):
         await message.answer(f"最少充值 {MIN_TOPUP:g} USDT，请重新输入：")
         return
 
-    await cleanup_state(state)
+    resume_wash = bool((await state.get_data()).get("wash_quote"))
+    if resume_wash:
+        await state.set_state(WashStates.reviewing)
+    else:
+        await cleanup_state(state)
     try:
         order_id, pay_url, amount_raw = await _create_order(
             message.from_user.id, raw, "USDT", 0, f"洗数据充值 ${raw}"
@@ -140,7 +149,9 @@ async def okpay_topup_amount(message: Message, state: FSMContext, bot: Bot):
         f"充值金额：${amount_raw} USDT\n"
         f"订单号：<code>{order_id}</code>\n\n"
         "点「去支付」在 OKPay 机器人里完成付款，付完点「我已支付」自动到账。",
-        reply_markup=_pay_kb(pay_url, order_id, "menu:wash").as_markup(),
+        reply_markup=_pay_kb(
+            pay_url, order_id, "wash:resume" if resume_wash else "menu:wash"
+        ).as_markup(),
     )
 
 
@@ -217,13 +228,14 @@ async def okpay_buy(cq: CallbackQuery):
 # ---------------- 查单到账 ----------------
 
 @router.callback_query(F.data.startswith("okpay:check:"))
-async def okpay_check(cq: CallbackQuery, bot: Bot):
+async def okpay_check(cq: CallbackQuery, bot: Bot, state: FSMContext):
     order_id = cq.data.split(":")[2]
     shop_id, token, _cb = okpay.get_config_values()
     if not (shop_id and token):
         await cq.answer("OKPay 未配置。", show_alert=True)
         return
 
+    resume_wash = bool((await state.get_data()).get("wash_quote"))
     with SessionLocal() as session:
         order = session.scalar(select(PaymentOrder).where(PaymentOrder.order_id == order_id))
         if order is None:
@@ -234,8 +246,12 @@ async def okpay_check(cq: CallbackQuery, bot: Bot):
             return
         if order.status == "paid":
             await cq.answer("✅ 该订单已到账，请勿重复点击。", show_alert=True)
+            if resume_wash and not order.days:
+                from handlers.wash import wash_main_kb
+                await cq.message.answer("可以继续确认洗数据订单。", reply_markup=wash_main_kb(0, True))
             return
         amount_fallback = float(order.amount or 0)
+        resume_wash = resume_wash and not order.days
 
     try:
         data = await asyncio.to_thread(okpay.check_deposit, shop_id, token, order_id)
@@ -270,7 +286,11 @@ async def okpay_check(cq: CallbackQuery, bot: Bot):
         session.commit()
 
     await cq.answer("✅ 支付成功，已到账！", show_alert=True)
+    markup = menu_kb(cq.from_user.id)
+    if resume_wash:
+        from handlers.wash import wash_main_kb
+        markup = wash_main_kb(0, True)
     try:
-        await cq.message.edit_text(notify_text, reply_markup=menu_kb(cq.from_user.id))
+        await cq.message.edit_text(notify_text, reply_markup=markup)
     except Exception:
-        await cq.message.answer(notify_text, reply_markup=menu_kb(cq.from_user.id))
+        await cq.message.answer(notify_text, reply_markup=markup)
