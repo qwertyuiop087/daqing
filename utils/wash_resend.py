@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from aiogram.types import FSInputFile
 from sqlalchemy import select
@@ -95,6 +96,7 @@ async def _scan(bot, only_code=None, dry_run=False, require_pending=True) -> dic
     这样即使任务记录已经被结清删除，之前漏发的文件也能捞回来。
     """
     from handlers import wash as wash_handlers
+    from services import im_prewash
     from utils import telethon_client
 
     stat = {
@@ -169,7 +171,17 @@ async def _scan(bot, only_code=None, dry_run=False, require_pending=True) -> dic
             code = m.group(1)
             if only_code and code != only_code:
                 continue
-            if require_pending:
+            if require_pending and code not in codes:
+                continue
+            with SessionLocal() as session:
+                raw_meta = get_config(session, f"wash_meta:{code}", "")
+            try:
+                service = str((json.loads(raw_meta) or {}).get("service") or "")
+            except (ValueError, AttributeError):
+                service = ""
+            im_state = im_prewash.load_state(code) or {}
+            is_im = "imessage" in service.lower() or isinstance(im_state.get("sources"), list)
+            if require_pending and not is_im:
                 # 只补「还没回传的份数」：结清（done）的任务剩余 0，不再补，
                 # 避免把之前已经成功发过的历史文件又发一遍
                 remain = codes.get(code, 0)
@@ -192,7 +204,10 @@ async def _scan(bot, only_code=None, dry_run=False, require_pending=True) -> dic
 
             size = getattr(msg.document, "size", 0) or 0
             dkey = f"{file_name}|{size}"
-            if wash_handlers._already_delivered(code, dkey):
+            already_delivered = wash_handlers._already_delivered(code, dkey)
+            if already_delivered and not (
+                is_im and im_prewash.needs_apple_recovery(im_state, file_name, caption)
+            ):
                 stat["delivered_skipped"] += 1
                 continue
 
@@ -213,8 +228,25 @@ async def _scan(bot, only_code=None, dry_run=False, require_pending=True) -> dic
                 got = await msg.download_media(file=tmp_path)
             except Exception as e:
                 print(f"[wash-resend] 下载失败 {file_name}: {e}")
+                shutil.rmtree(workdir, ignore_errors=True)
                 continue
             if not got:
+                shutil.rmtree(workdir, ignore_errors=True)
+                continue
+
+            if is_im:
+                try:
+                    await wash_handlers._process_wash_document(
+                        bot, code, user_id, file_name, caption, SimpleNamespace(file_size=size),
+                        is_im_task=True, local_path=tmp_path,
+                    )
+                    if not already_delivered and wash_handlers._already_delivered(code, dkey):
+                        stat["sent"] += 1
+                except Exception as exc:
+                    print(f"[wash-resend] iMessage 结果处理失败 {file_name}: {exc}")
+                finally:
+                    sent += 1
+                    shutil.rmtree(workdir, ignore_errors=True)
                 continue
 
             try:

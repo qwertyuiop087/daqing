@@ -105,7 +105,7 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-21.6"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-21.8"))
 
 
 settings = Settings()
@@ -141,6 +141,19 @@ WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_S
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
+    (
+        "2026-12-21.8",
+        [
+            "预撞库生成的安卓结果文件名带上本次任务编号",
+        ],
+    ),
+    (
+        "2026-12-21.7",
+        [
+            "iMessage 未走预撞库时，苹果和安卓结果各自原样回传",
+            "走预撞库时，每份苹果先发回，再发对应的「原文件名-安卓-数量」，无需等待其他文件",
+        ],
+    ),
     (
         "2026-12-21.6",
         [

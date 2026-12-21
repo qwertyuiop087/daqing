@@ -355,19 +355,21 @@ async def _progress_tick(bot, code: str) -> None:
             total = int(get_config(session, f"wash_prog_total:{code}", "0") or 0)
             meta = get_config(session, f"wash_prog_msg:{code}", "")
             report_meta = get_config(session, f"wash_meta:{code}", "")
-        if total <= 0 or ":" not in meta:
+        if total <= 0:
             # 升级前提交的老任务没有登记进度，打印一行方便排查
             print(f"[wash-progress] {code} 未登记进度（total={total}, meta={meta!r}）")
             return
         raw_done = _progress_count(code)
         done = min(raw_done, total)
-        chat_id_s, msg_id_s = meta.split(":", 1)
         im_state = im_prewash.load_state(code)
-        waiting_for_android = bool(
-            im_state
-            and isinstance(im_state.get("sources"), list)
-            and not im_prewash.is_finalized(code)
-        )
+        sources = (im_state or {}).get("sources")
+        by_source = isinstance(sources, list)
+        waiting_for_android = by_source and not im_state.get("finalized")
+        if by_source:
+            active = [source for source in sources if source.get("active", True)]
+            total = len(active)
+            raw_done = sum(bool(source.get("residual_sent")) for source in active)
+            done = raw_done
         try:
             expected_results = int(
                 (json.loads(report_meta) or {}).get("expected_results") or total
@@ -375,17 +377,22 @@ async def _progress_tick(bot, code: str) -> None:
         except Exception:
             expected_results = total
         delivered = _delivered_file_count(code)
+        progress_label = "已完成" if by_source else "群端回传"
         waiting_for_outputs = delivered < expected_results
         finished = (
             raw_done >= total
             and not waiting_for_android
             and not waiting_for_outputs
         )
-        if raw_done >= total and waiting_for_android:
+        if waiting_for_android and any(
+            not source.get("residual_sent") and im_prewash.source_ready(source)
+            for source in active
+        ):
             _schedule_im_finalize(bot, code)
         if finished:
-            _set_report_expected_results(code, delivered)
-            _schedule_report(bot, code)
+            if not by_source:
+                _set_report_expected_results(code, delivered)
+            _schedule_report(bot, code, delay=0 if by_source else REPORT_QUIET_SECONDS)
         else:
             report_task = _report_tasks.get(code)
             if report_task is not None and not report_task.done():
@@ -393,7 +400,7 @@ async def _progress_tick(bot, code: str) -> None:
         if raw_done >= total and waiting_for_android:
             text = (
                 "⏳ <b>洗数据处理中</b>\n\n"
-                f"群端回传：<b>{done}/{total}</b>\n"
+                f"{progress_label}：<b>{done}/{total}</b>\n"
                 "结果正在整理，请稍候。"
             )
         elif raw_done >= total and waiting_for_outputs:
@@ -405,7 +412,7 @@ async def _progress_tick(bot, code: str) -> None:
         elif finished:
             text = (
                 "✅ <b>洗数据已完成</b>\n\n"
-                f"群端回传：<b>{done}/{total}</b>\n"
+                f"{progress_label}：<b>{done}/{total}</b>\n"
                 f"已发送结果文件：<b>{delivered}</b> 个。"
             )
         else:
@@ -414,6 +421,9 @@ async def _progress_tick(bot, code: str) -> None:
                 f"进度：<b>{done}/{total}</b> "
                 "请耐心等待。"
             )
+        if ":" not in meta or meta == "0:0":
+            return
+        chat_id_s, msg_id_s = meta.split(":", 1)
         try:
             await bot.edit_message_text(
                 chat_id=int(chat_id_s), message_id=int(msg_id_s), text=text
@@ -442,7 +452,7 @@ async def _download_result_phones(bot, doc) -> list:
         file = await bot.get_file(doc.file_id)
         path = os.path.join(workdir, "android_result.txt")
         await bot.download_file(file.file_path, destination=path)
-        return extract_phones(decode_bytes(read_file(path)))
+        return await asyncio.to_thread(lambda: extract_phones(decode_bytes(read_file(path))))
     except Exception as e:
         print(f"[im-pre] 下载安卓结果失败：{e}")
         return []
@@ -452,19 +462,17 @@ async def _download_result_phones(bot, doc) -> list:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-IM_FINALIZE_QUIET_SECONDS = 20
 _im_finalize_tasks: dict[str, asyncio.Task] = {}
+_im_finalize_pending: set[str] = set()
+_im_downgrade_tasks: dict[str, set[asyncio.Task]] = {}
 
 
 def _schedule_im_finalize(bot, code: str) -> None:
-    """结果文件每到一份就延后安卓差集生成，等同一任务的回传安静下来。"""
-    state = im_prewash.load_state(code)
-    if not state or not isinstance(state.get("sources"), list):
-        return
+    """Wake the worker as soon as another source is ready for delivery."""
+    _im_finalize_pending.add(code)
     old = _im_finalize_tasks.get(code)
-    if old is not None and not old.done():
-        old.cancel()
-    _im_finalize_tasks[code] = asyncio.create_task(_im_finalize_later(bot, code))
+    if old is None or old.done():
+        _im_finalize_tasks[code] = asyncio.create_task(_im_send_ready_sources(bot, code))
 
 
 async def _send_im_android_residuals(bot, code: str) -> bool:
@@ -478,16 +486,22 @@ async def _send_im_android_residuals(bot, code: str) -> bool:
         return False
 
     residuals = await asyncio.to_thread(
-        im_prewash.build_android_residual_files, code
+        im_prewash.build_android_residual_files, code, ready_only=True
     )
     has_pre_wash_sent_list = await asyncio.to_thread(
         im_prewash.has_sent_list, code
     )
-    downgrade_task = None
-    if not has_pre_wash_sent_list:
-        downgrade_task = asyncio.create_task(
-            _downgrade_residual_files(code, residuals)
-        )
+    if residuals and not has_pre_wash_sent_list:
+        tasks = _im_downgrade_tasks.setdefault(code, set())
+        task = asyncio.create_task(_downgrade_residual_files(code, residuals))
+        tasks.add(task)
+
+        def forget_task(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if not tasks and _im_downgrade_tasks.get(code) is tasks:
+                _im_downgrade_tasks.pop(code, None)
+
+        task.add_done_callback(forget_task)
     semaphore = asyncio.Semaphore(3)
 
     async def _send_one(item: dict) -> bool:
@@ -501,8 +515,8 @@ async def _send_im_android_residuals(bot, code: str) -> bool:
                 ok = await _send_document_retry(
                     bot,
                     user_id,
-                    FSInputFile(item["path"], filename=item["name"]),
-                    f"✅ 你的洗数据已完成！\n结果类型：安卓\n原文件：{html.escape(item['name'])}",
+                    FSInputFile(item["path"], filename=f"{code}_{item['name']}"),
+                    f"✅ 你的洗数据已完成！\n结果类型：安卓\n原文件：{html.escape(item['source_name'])}",
                 )
             if not ok:
                 await _alert_undelivered(bot, item["name"], code, user_id)
@@ -514,6 +528,11 @@ async def _send_im_android_residuals(bot, code: str) -> bool:
                 chat_id=user_id,
             )
             im_prewash.mark_source_sent(code, source_index, 0)
+            if item["no_apple_confirmed"]:
+                try:
+                    await _settle_wash_result(code, user_id, item["source_name"])
+                except Exception as exc:
+                    print(f"[wash] 安卓已送达，结算失败 {code}: {exc}")
             print(
                 f"[im-pre] {code} 安卓差集已单独发送 {item['name']} "
                 f"（{item['total']:,} 个）"
@@ -525,44 +544,40 @@ async def _send_im_android_residuals(bot, code: str) -> bool:
             return False
 
     delivered = await asyncio.gather(*(_send_one(item) for item in residuals))
-    if downgrade_task is not None:
-        await downgrade_task
     if not all(delivered):
         return False
-    im_prewash.mark_sent(code)
     return True
 
 
-async def _im_finalize_later(bot, code: str) -> None:
-    me = asyncio.current_task()
+async def _im_send_ready_sources(bot, code: str) -> None:
     try:
-        await asyncio.sleep(IM_FINALIZE_QUIET_SECONDS)
-        with SessionLocal() as session:
-            total = int(get_config(session, f"wash_prog_total:{code}", "0") or 0)
-        if total <= 0 or _progress_count(code) < total:
-            return
-        # 号码分类与入库不依赖用户结果文件是否已经成功送达。
-        reconcile_task = None
-        if await asyncio.to_thread(im_prewash.has_sent_list, code):
-            reconcile_task = asyncio.create_task(
-                _reconcile_rejected_apples(code)
-            )
-        completed = await _send_im_android_residuals(bot, code)
-        if reconcile_task is not None:
-            await reconcile_task
-        if not completed:
-            return
-        im_prewash.mark_finalized(code)
-        _set_report_expected_results(code, _delivered_file_count(code))
-        await _progress_tick(bot, code)
-        await asyncio.to_thread(im_prewash.cleanup_source_payloads, code)
-    except asyncio.CancelledError:
-        return
+        while code in _im_finalize_pending:
+            _im_finalize_pending.discard(code)
+            state = im_prewash.load_state(code) or {}
+            if not state.get("routing_ready", True) or state.get("finalized"):
+                return
+            if not await _send_im_android_residuals(bot, code):
+                continue
+            state = im_prewash.load_state(code) or {}
+            active = [s for s in state.get("sources") or [] if s.get("active", True)]
+            if active and all(s.get("residual_sent") for s in active):
+                im_prewash.mark_sent(code)
+                _set_report_expected_results(code, _delivered_file_count(code))
+                im_prewash.mark_finalized(code)
+                await _progress_tick(bot, code)
+                if await asyncio.to_thread(im_prewash.has_sent_list, code):
+                    await _reconcile_rejected_apples(code)
+                tasks = _im_downgrade_tasks.pop(code, set())
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.to_thread(im_prewash.cleanup_source_payloads, code)
+                return
+            await _progress_tick(bot, code)
     except Exception as e:
         print(f"[im-pre] 安卓差集生成失败 {code}: {e}")
     finally:
-        if _im_finalize_tasks.get(code) is me:
-            _im_finalize_tasks.pop(code, None)
+        _im_finalize_tasks.pop(code, None)
+        _im_finalize_pending.discard(code)
 
 
 async def _reconcile_rejected_apples(code: str) -> None:
@@ -662,14 +677,10 @@ def _downgrade_phone_files(paths: list[str]) -> dict:
 
 async def _downgrade_residual_files(code: str, residuals: list[dict]) -> None:
     """在未启用预撞库时，按「源文件减去洗回苹果」结果独立执行自动降级。"""
-    with SessionLocal() as session:
-        flag = (get_config(session, "im_prewash_downgrade", "1") or "1").strip().lower()
-    if flag in ("0", "false", "off", "no", "关", "关闭"):
-        return
-    paths = [str(item.get("path") or "") for item in residuals if item.get("path")]
-    if not paths:
-        return
     try:
+        if not _im_downgrade_on():
+            return
+        paths = [item["path"] for item in residuals]
         stat = await asyncio.to_thread(_downgrade_phone_files, paths)
         print(
             f"[im-lib] {code} 按安卓结果自动降级：检查 {stat['checked']:,} 个，"
@@ -824,21 +835,22 @@ _report_tasks: dict[str, asyncio.Task] = {}
 REPORT_QUIET_SECONDS = 60
 
 
-def _schedule_report(bot, code: str) -> None:
+def _schedule_report(bot, code: str, delay: int = REPORT_QUIET_SECONDS) -> None:
     """安排一次报告：期间每来一个新结果就重新计时。"""
     old = _report_tasks.get(code)
     if old is not None and not old.done():
+        if delay == 0:
+            return
         old.cancel()
-    _report_tasks[code] = asyncio.create_task(_report_after_quiet(bot, code))
+    if code not in _report_sent:
+        _report_tasks[code] = asyncio.create_task(_report_after_quiet(bot, code, delay))
 
 
-async def _report_after_quiet(bot, code: str) -> None:
+async def _report_after_quiet(bot, code: str, delay: int = REPORT_QUIET_SECONDS) -> None:
     me = asyncio.current_task()
     try:
-        await asyncio.sleep(REPORT_QUIET_SECONDS)
-    except asyncio.CancelledError:
-        return
-    try:
+        if delay:
+            await asyncio.sleep(delay)
         await _maybe_send_report(bot, code)
     finally:
         if _report_tasks.get(code) is me:
@@ -856,10 +868,11 @@ async def _maybe_send_report(bot, code: str) -> None:
             total = int(get_config(session, f"wash_prog_total:{code}", "0") or 0)
             raw = get_config(session, f"wash_meta:{code}", "")
             user_id_str = get_config(session, f"wash_code:{code}", "")
-        # 最少等到提交给群端的文件都有回传，再等静默窗口收齐额外分类结果。
-        if total <= 0 or _progress_count(code) < total:
+        im_state = im_prewash.load_state(code) or {}
+        by_source = isinstance(im_state.get("sources"), list)
+        if total <= 0 or (by_source and not im_state.get("finalized")):
             return
-        if not im_prewash.is_finalized(code):
+        if not by_source and _progress_count(code) < total:
             return
 
         meta = json.loads(raw) if raw else {}
@@ -872,7 +885,7 @@ async def _maybe_send_report(bot, code: str) -> None:
         if delivered < expected_results:
             return
         if (
-            "苹果" in str(meta.get("service") or "")
+            not by_source and "苹果" in str(meta.get("service") or "")
             and await asyncio.to_thread(im_prewash.has_sent_list, code)
         ):
             await _reconcile_rejected_apples(code)
@@ -3612,10 +3625,11 @@ async def _send_android_only(
     sent = 0
     for f in prewash.get("android_files") or []:
         try:
+            name = f.get("delivery_name") or f["name"]
             await bot.send_document(
                 chat_id=cq.message.chat.id,
-                document=FSInputFile(f["path"], filename=f["name"]),
-                caption=f"✅ 你的洗数据已完成！\n原文件：{html.escape(f['name'])}",
+                document=FSInputFile(f["path"], filename=f"{history_code}_{name}"),
+                caption=f"✅ 你的洗数据已完成！\n原文件：{html.escape(f.get('source') or name)}",
             )
             sent += 1
         except Exception as e:
@@ -3628,7 +3642,7 @@ async def _send_android_only(
         "🍎 <b>苹果 iMessage</b>\n\n"
         f"本批共 {stats['phones']:,} 个号码，处理完成。\n"
         "这批里没有可用的苹果号，<b>本次没有扣费</b>。\n\n"
-        f"结果已按「原名_安卓_数量」发出（{sent} 个文件）。"
+        f"已发送 {sent} 份安卓结果。"
         + warn,
         reply_markup=menu_kb(user_id),
     )
@@ -3928,35 +3942,25 @@ async def _wash_submit_locked(
         stem, ext = os.path.splitext(clean_name)
         candidate = clean_name
         suffix = 2
-        while candidate.casefold() in used_group_names:
-            candidate = f"{stem}_{suffix}{ext}"
+        while im_prewash.clean_stem(candidate).casefold() in used_group_names:
+            trailer = f"-{suffix}"
+            candidate = f"{stem[:50 - len(trailer)]}{trailer}{ext}"
             suffix += 1
         f["wash_route_name"] = candidate
-        used_group_names.add(candidate.casefold())
+        used_group_names.add(im_prewash.clean_stem(candidate).casefold())
 
-    if svc_code == "im":
-        android_phones = prewash.get("android") or [] if prewash else []
-        if prewash:
-            sent_routes = {
-                f.get("name"): f.get("wash_route_name") for f in submit_files
-            }
-            android_sources = []
-            for source in prewash.get("source_files") or []:
-                source_record = dict(source)
-                source_record["route"] = sent_routes.get(
-                    source.get("route") or "", ""
-                )
-                android_sources.append(source_record)
-        else:
-            android_sources = await asyncio.to_thread(
-                im_prewash.prepare_source_records, files, workdir
-            )
+    if prewash:
+        sent_routes = {f["name"]: f["wash_route_name"] for f in submit_files}
+        android_sources = [
+            {**source, "route": sent_routes.get(source.get("route") or "", "")}
+            for source in prewash["source_files"]
+        ]
         ok_state = await asyncio.to_thread(
             im_prewash.save_state,
             random_code,
             user_id,
             im_prewash.file_stem(files[0].get("name") or "result"),
-            android_phones,
+            prewash.get("android") or [],
             len(submit_files),
             android_sources,
         )
@@ -3973,22 +3977,14 @@ async def _wash_submit_locked(
             )
             await cleanup_state(state)
             return
-        _report_begin(
-            random_code,
-            len(submit_files),
-            total_lines,
-            total_phones,
-            cost,
-            svc_label,
-            len(submit_files) + (len(prewash.get("android_files") or []) if prewash else 0),
+        saved_sent = await asyncio.to_thread(
+            im_prewash.save_sent, random_code, prewash.get("apple") or [],
         )
-        if prewash:
-            saved_sent = await asyncio.to_thread(
-                im_prewash.save_sent,
-                random_code,
-                prewash.get("apple") or [],
-            )
-            print(f"[im-pre] {random_code} 已登记送群苹果 {saved_sent:,} 个")
+        print(f"[im-pre] {random_code} 已登记送群苹果 {saved_sent:,} 个")
+
+    if svc_code == "im":
+        # 即使不预撞库，也要让快速回传的结果能触发自动入库和降级。
+        _report_begin(random_code, len(submit_files), total_lines, total_phones, cost, svc_label)
 
     # 逐个转发给小号（文件名加随机码前缀，回传时靠它识别）
     sent_ok = 0
@@ -4041,7 +4037,7 @@ async def _wash_submit_locked(
                     f"wash_src:{random_code}",
                     json.dumps(sent_names, ensure_ascii=False),
                 )
-        if svc_code == "im":
+        if prewash:
             await asyncio.to_thread(
                 im_prewash.set_active_routes,
                 random_code,
@@ -4113,13 +4109,14 @@ async def _wash_submit_locked(
                     f"⏳ <b>洗数据处理中</b>\n\n进度：<b>0/{sent_ok}</b> 请耐心等待。"
                 )
                 _progress_begin(random_code, sent_ok, prog_msg.chat.id, prog_msg.message_id)
-                await _progress_tick(bot, random_code)
             except Exception as e:
                 print(f"[wash-progress] 登记部分发送任务进度失败: {e}")
+                _progress_begin(random_code, sent_ok, 0, 0)
+            await _progress_tick(bot, random_code)
         await cleanup_state(state)
         return
 
-    if svc_code == "im":
+    if prewash:
         await asyncio.to_thread(
             im_prewash.set_active_routes,
             random_code,
@@ -4154,6 +4151,7 @@ async def _wash_submit_locked(
         _progress_begin(random_code, sent_ok, prog_msg.chat.id, prog_msg.message_id)
     except Exception as e:
         print(f"[wash-progress] 发送进度消息失败: {e}")
+        _progress_begin(random_code, sent_ok, 0, 0)
     # 记录本批输入数据，全部回传后用来出统计报告
     # 「号码总数」按用户上传的号码算：报告里行数和号码数必须对得上，
     # 否则客户会追问「我传了 6 行怎么只有 2 个号」，等于把内部拆分暴露出去。
@@ -4274,129 +4272,112 @@ async def alt_user_reply(message: Message, bot: Bot):
     # 兼容两种格式：旧格式纯 user_id，新格式 "user_id:时间戳"
     user_id = int(user_id_str.split(":")[0])
 
-    # 提取原文件名：只取文件名本身，不要把消息 caption（如“蓝号(IOS/imessage/FaceTime)”）拼进去
+    await _process_wash_document(
+        bot, random_code, user_id, filename, caption, doc, is_im_task=is_im_task,
+    )
+
+
+async def _process_wash_document(
+    bot, random_code: str, user_id: int, filename: str, caption: str, doc,
+    *, is_im_task: bool, local_path: str | None = None,
+) -> None:
+    """Use the same file classification and delivery rules for live results and recovery."""
+    im_state = im_prewash.load_state(random_code) if is_im_task else None
+    by_source = isinstance((im_state or {}).get("sources"), list)
+
+    async def result_phones():
+        if local_path is None:
+            return await _download_result_phones(bot, doc)
+        from services.file_ops import decode_bytes, read_file
+        from utils.phone_db import extract_numbers
+
+        return await asyncio.to_thread(lambda: extract_numbers(decode_bytes(read_file(local_path))))
+
     original_name = _washed_original_name(filename)
-
-    # 这份是「洗好的苹果」还是「群里判定不是苹果的」？
-    # 群里的结果名常把两种数量都写上（原名-苹果-285-安卓-205.txt），
-    # 这时光看名字分不出装的是哪一半，得先数行数，再按 285/205 对号入座。
-    phones = None
-    line_count = None
-    if im_prewash.needs_count_probe(filename):
-        phones = await _download_result_phones(bot, doc)
-        line_count = len(phones) or None
-    is_android = im_prewash.is_android_result(filename, caption, line_count)
-
-    # ① 先把文件交给用户：这是用户唯一关心的结果。
-    #    记账放在后面，记账只要出一点问题都不能影响交付（以前是先记账后发送，
-    #    记账一抛异常就整条 update 被全局错误处理器吞掉，用户永远收不到文件）。
     dkey = _delivery_key(doc, filename)
-    # 补发扫描用的是「文件名|大小」，这里必须同时记一份，否则实时发过的文件
-    # 在补发扫描里查不到（老版本就是这样把同一个文件又发了一遍）。
     dkey_size = _delivery_key_size(filename, getattr(doc, "file_size", 0))
-    if _already_delivered(random_code, dkey) or _already_delivered(
-        random_code, dkey_size
-    ):
-        print(f"⚠️ 这个结果文件已经发过了，跳过重复投递: {filename}")
+    already_sent = _already_delivered(random_code, dkey) or _already_delivered(random_code, dkey_size)
+    if already_sent and not (by_source and local_path):
         return
 
+    phones = await result_phones() if im_prewash.needs_count_probe(filename) else None
+    is_android = im_prewash.is_android_result(filename, caption, len(phones or []) or None)
+    if is_android and already_sent:
+        return
     if is_android:
-        # iMessage 安卓留给源文件差集生成；其他业务仍原样发送安卓分类文件。
-        if phones is None:
-            phones = await _download_result_phones(bot, doc)
-        if not phones and not is_im_task:
-            # 下载失败（拿不到号码）时宁可退回老行为，也不能把用户的数据丢了
-            print(f"[im-pre] 安卓结果下载失败，改为原样转发: {filename}")
-            is_android = False
-
-    if phones is None:
-        # 号码用于苹果入库、对账或 Android 降级；文件仍原样发回。
-        phones = await _download_result_phones(bot, doc)
-    result_type = (
-        "安卓"
-        if is_android
-        else "苹果"
-        if "苹果" in filename or "苹果" in caption
-        else "洗数据"
-    )
-    # Apple library ingestion follows its own switch and the wash result;
-    # it does not depend on the prewash switch or on user delivery succeeding.
-    if is_im_task and not is_android:
-        await asyncio.to_thread(
-            im_prewash.add_washed_apple,
-            random_code,
-            phones,
-            original_name,
-            bool(phones),
-        )
-        await _remember_washed_apples(bot, doc, random_code, phones)
-        if phones:
-            try:
-                await asyncio.to_thread(im_prewash.add_got, random_code, phones)
-            except Exception as e:
-                print(f"[im-pre] 记录已回苹果失败：{e}")
-    hold_for_residual = is_im_task and is_android
-    if hold_for_residual:
-        print(f"🧮 {random_code} 暂存群回安卓分类，最终按源文件减去苹果结果生成唯一安卓文件")
+        result_type = "安卓"
+    elif is_im_task or "苹果" in filename or "苹果" in caption:
+        result_type = "苹果"
     else:
-        ok = await _send_document_retry(
-            bot,
-            user_id,
-            doc.file_id,
+        result_type = "洗数据"
+    zero_apple = by_source and im_prewash.declares_no_apple(filename, caption)
+    hold_for_residual = by_source and (is_android or zero_apple)
+    sent = already_sent
+    if not hold_for_residual and not sent:
+        document = FSInputFile(local_path, filename=filename) if local_path else doc.file_id
+        sent = await _send_document_retry(
+            bot, user_id, document,
             f"✅ 你的洗数据已完成！\n结果类型：{result_type}\n原文件：{html.escape(original_name)}",
         )
-        if not ok:
-            # 没送到用户手上：不记账（不扣钱），通知管理员人工补发
+        if sent:
+            _remember_delivery(
+                random_code, dkey, msg_id=getattr(sent, "message_id", None), chat_id=user_id
+            )
+        else:
             await _alert_undelivered(bot, filename, random_code, user_id)
-            if is_im_task:
-                _progress_mark(random_code, dkey)
-                await _progress_tick(bot, random_code)
-            return
-        print(f"✅ 已把{result_type}结果单独发给用户 {user_id}")
-        _remember_delivery(
-            random_code,
-            dkey,
-            msg_id=getattr(ok, "message_id", None),
-            chat_id=user_id,
-        )
 
-    if is_android:
-        if phones:
-            try:
-                if not im_prewash.state_exists(random_code):
-                    im_prewash.ensure_state(
-                        random_code,
-                        user_id,
-                        im_prewash.clean_stem(original_name),
-                    )
-                added = await asyncio.to_thread(
-                    im_prewash.add_washed_android,
-                    random_code,
-                    phones,
-                    original_name,
+    if hold_for_residual or sent:
+        _remember_delivery(random_code, dkey)
+        _remember_delivery(random_code, dkey_size)
+        _progress_mark(random_code, dkey)
+        if zero_apple:
+            await asyncio.to_thread(
+                im_prewash.confirm_source_result, random_code, original_name, no_apple=True
+            )
+        if not by_source or zero_apple or is_android:
+            await _progress_tick(bot, random_code)
+
+    if is_im_task and phones is None and (is_android or not zero_apple):
+        phones = await result_phones()
+
+    confirmed_source = None
+    if is_im_task and not is_android and not zero_apple:
+        if by_source:
+            expected = im_prewash.apple_result_count(filename)
+            parse_ok = bool(phones) and (expected is None or expected == len(phones))
+            await asyncio.to_thread(
+                im_prewash.add_washed_apple, random_code, phones, original_name, parse_ok
+            )
+            if parse_ok:
+                await asyncio.to_thread(im_prewash.add_got, random_code, phones)
+            if sent and parse_ok:
+                confirmed_source = await asyncio.to_thread(
+                    im_prewash.confirm_source_result, random_code, original_name
                 )
-                print(f"[im-pre] {random_code} 已登记单独发送的安卓号码 +{added} 个")
-            except Exception as e:
-                print(f"[im-pre] 记录安卓结果失败（不影响交付）：{e}")
-            # 自动降级只处理 iMessage 号码；其他洗数据类型不能改苹果库状态。
-            if is_im_task:
-                await _remember_rejected_apples(phones, random_code)
-    _remember_delivery(random_code, dkey)
-    _remember_delivery(random_code, dkey_size)
+                await _progress_tick(bot, random_code)
+        await _remember_washed_apples(bot, doc, random_code, phones)
+    elif is_im_task and is_android and phones:
+        try:
+            await asyncio.to_thread(
+                im_prewash.ensure_state, random_code, user_id, im_prewash.clean_stem(original_name)
+            )
+            await asyncio.to_thread(
+                im_prewash.add_washed_android, random_code, phones, original_name
+            )
+        except Exception as exc:
+            print(f"[im-pre] 记录安卓结果失败（不影响交付）：{exc}")
+        await _remember_rejected_apples(phones, random_code)
 
-    _progress_mark(random_code, dkey)
-    await _progress_tick(bot, random_code)
-
-    # ② 送达后再记账（费用提交时已预扣，这里只记流水，不重复扣费）
+    if not sent or (by_source and confirmed_source is None):
+        return
     try:
         settle_cost, settle_lines, done = await _settle_wash_result(
             random_code, user_id, original_name
         )
         print(f"💳 结算：{settle_lines} 行 / ¥{settle_cost}，本任务{'已结清' if done else '还有未回传部分'}")
-    except Exception as e:
-        print(f"[wash] settle failed for {random_code}: {e}")
-        admin_ids = set(settings.ADMIN_IDS) | set(settings.SUPER_ADMIN_IDS)
-        for admin_id in admin_ids:
+    except Exception as exc:
+        print(f"[wash] settle failed for {random_code}: {exc}")
+        for admin_id in set(settings.ADMIN_IDS) | set(settings.SUPER_ADMIN_IDS):
             try:
                 await bot.send_message(
                     admin_id,
@@ -4404,13 +4385,12 @@ async def alt_user_reply(message: Message, bot: Bot):
                     f"用户：<code>{user_id}</code>\n"
                     f"随机码：<code>{random_code}</code>\n"
                     f"文件：<code>{html.escape(filename)}</code>\n"
-                    f"错误：<code>{html.escape(str(e)[:200])}</code>\n\n"
+                    f"错误：<code>{html.escape(str(exc)[:200])}</code>\n\n"
                     "文件已发给用户，只有账单没记上，请手动核对。",
                 )
             except Exception:
                 pass
 
-    # 洗数据完成，判定隐藏掉落（2%，不限制频率）
     try:
         from utils.drops import notify_drop_chat, roll_drop
         with SessionLocal() as session:
@@ -4419,7 +4399,6 @@ async def alt_user_reply(message: Message, bot: Bot):
             await notify_drop_chat(bot, user_id, "洗数据", drop_days)
     except Exception:
         pass
-    return
 
 
 # ---------------- 超时退款：管理员审批 ----------------

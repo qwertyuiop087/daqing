@@ -257,6 +257,7 @@ def split_files(files: list, workdir: str) -> dict:
     source_files: list[dict] = []
     android_all: list[str] = []
     used_names: set = set()
+    used_delivery_names: set[str] = set()
     apple_total = 0
     apple_all: list[str] = []
     phone_total = 0
@@ -312,6 +313,11 @@ def split_files(files: list, workdir: str) -> dict:
             android_files.append(
                 {
                     "name": name,
+                    "delivery_name": _unique_name(
+                        f"{file_stem(f.get('name') or base)}-安卓-{len(android)}.txt",
+                        used_delivery_names,
+                    ),
+                    "source": f.get("name") or base,
                     "path": android_path,
                     "lines": len(android),
                     "phones": len(android),
@@ -344,29 +350,6 @@ def split_files(files: list, workdir: str) -> dict:
             "android": len(android_all),
         },
     }
-
-
-def prepare_source_records(files: list, workdir: str) -> list[dict]:
-    """无本地预筛时，写出每个原文件的规范号码清单供最终差集使用。"""
-    os.makedirs(workdir, exist_ok=True)
-    records = []
-    for index, source in enumerate(files or []):
-        phones = [p for p in _read_phones(source.get("path") or "") if p]
-        input_path = os.path.join(workdir, f"source{index}_input.txt")
-        _write_lines(input_path, phones)
-        records.append(
-            {
-                "source_index": index,
-                "input_path": input_path,
-                "input_count": len(phones),
-                "route": str(source.get("wash_route_name") or ""),
-                "stem": clean_stem(source.get("name") or "result.txt"),
-                "source": str(source.get("name") or ""),
-                "pre_path": "",
-                "pre_count": 0,
-            }
-        )
-    return records
 
 
 # ---------------- 状态落盘 ----------------
@@ -587,6 +570,7 @@ def save_state(
                             "apple_count": 0,
                             "apple_seen": False,
                             "apple_parse_failed": False,
+                            "result_ready": False,
                             "residual_sent": False,
                             "active": True,
                             "pre_file": os.path.basename(source_pre),
@@ -606,6 +590,7 @@ def save_state(
                     os.path.join(STATE_DIR, f"{code}.unmatched.apple.txt")
                 )
                 meta["unmatched_apple"] = 0
+                meta["routing_ready"] = False
                 meta["finalized"] = False
                 _write_lines(os.path.join(STATE_DIR, meta["unmatched_file"]), [])
                 _write_lines(os.path.join(STATE_DIR, meta["unmatched_apple_file"]), [])
@@ -675,12 +660,12 @@ def add_washed_android(code: str, phones: list, source_name: str = "") -> int:
                         if source.get("route")
                         and file_stem(clean_stem(source["route"])) == route_key
                     ]
-                if len(matches) == 1:
+                if len(matches) == 1 and not meta.get("finalized"):
                     matched_source = matches[0]
                     target_path = os.path.join(
                         STATE_DIR, os.path.basename(matched_source["post_file"])
                     )
-                elif "unmatched_file" in meta:
+                elif "unmatched_file" in meta and not meta.get("finalized"):
                     target_path = os.path.join(
                         STATE_DIR, os.path.basename(meta["unmatched_file"])
                     )
@@ -700,10 +685,8 @@ def add_washed_android(code: str, phones: list, source_name: str = "") -> int:
                     print(f"[im-pre] 追加安卓兼容清单失败 {code}: {e}")
             if matched_source is not None:
                 matched_source["post"] = int(matched_source.get("post") or 0) + len(phones)
-                meta["finalized"] = False
             elif "unmatched_file" in meta:
                 meta["unmatched"] = int(meta.get("unmatched") or 0) + len(phones)
-                meta["finalized"] = False
             meta["post"] = int(meta.get("post") or 0) + len(phones)
             _write_meta(meta_path, meta)
         except Exception as e:
@@ -729,13 +712,13 @@ def add_washed_apple(
             sources = meta.get("sources")
             if not isinstance(sources, list):
                 return 0
-            route_key = file_stem(clean_stem(source_name)) if source_name else ""
+            route_key = file_stem(clean_stem(source_name)).casefold() if source_name else ""
             matches = [
                 source
                 for source in sources
                 if route_key
                 and source.get("route")
-                and file_stem(clean_stem(source["route"])) == route_key
+                and file_stem(clean_stem(source["route"])).casefold() == route_key
             ]
             if len(matches) != 1:
                 unmatched_file = meta.get("unmatched_apple_file")
@@ -752,9 +735,10 @@ def add_washed_apple(
                 return 0
 
             source = matches[0]
+            if source.get("residual_sent") or source.get("result_ready"):
+                return 0
             source["apple_seen"] = True
-            if not parse_ok:
-                source["apple_parse_failed"] = True
+            source["apple_parse_failed"] = not parse_ok
             if phones:
                 apple_path = os.path.join(
                     STATE_DIR, os.path.basename(source.get("apple_file") or "")
@@ -771,7 +755,56 @@ def add_washed_apple(
             return 0
 
 
-def build_android_residual_files(code: str) -> list[dict]:
+def confirm_source_result(code: str, source_name: str, *, no_apple: bool = False) -> int | None:
+    """Confirm one source after delivering Apple, or receiving an explicit zero Apple count."""
+    code = _safe_code(code)
+    if not code or not source_name:
+        return None
+    meta_path, _, _ = _paths(code)
+    route = file_stem(clean_stem(source_name)).casefold()
+    with _LOCK:
+        meta = load_state(code) or {}
+        matches = [
+            (index, source) for index, source in enumerate(meta.get("sources") or [])
+            if source.get("active", True)
+            and source.get("route")
+            and file_stem(clean_stem(source["route"])).casefold() == route
+        ]
+        if len(matches) != 1:
+            return None
+        index, source = matches[0]
+        if no_apple:
+            if source.get("apple_count") or source.get("apple_parse_failed"):
+                return None
+        elif not source.get("apple_seen") or source.get("apple_parse_failed"):
+            return None
+        if source.get("residual_sent") or source.get("result_ready"):
+            return None
+        source["result_ready"] = True
+        source["no_apple_confirmed"] = no_apple
+        _write_meta(meta_path, meta)
+        return index
+
+
+def source_ready(source: dict) -> bool:
+    return not source.get("route") or bool(source.get("result_ready"))
+
+
+def needs_apple_recovery(state: dict, filename: str, caption: str) -> bool:
+    if not needs_count_probe(filename) and is_android_result(filename, caption):
+        return False
+    route = file_stem(clean_stem(filename)).casefold()
+    return any(
+        source.get("active", True)
+        and source.get("route")
+        and not source_ready(source)
+        and not source.get("residual_sent")
+        and file_stem(clean_stem(source["route"])).casefold() == route
+        for source in state.get("sources") or []
+    )
+
+
+def build_android_residual_files(code: str, *, ready_only: bool = False) -> list[dict]:
     """Build one Android file per source: original numbers minus returned Apple numbers."""
     code = _safe_code(code)
     meta = load_state(code) if code else None
@@ -779,15 +812,15 @@ def build_android_residual_files(code: str) -> list[dict]:
         return []
 
     outputs: list[dict] = []
-    used_names: set[str] = set()
     with _LOCK:
         meta = load_state(code) or {}
         sources = meta.get("sources") or []
-        if meta.get("unmatched_apple_parse_failed"):
+        used_names = {s["residual_name"] for s in sources if s.get("residual_name")}
+        if not ready_only and meta.get("unmatched_apple_parse_failed"):
             raise OSError(f"unmatched Apple result could not be parsed for {code}")
         unmatched_file = meta.get("unmatched_apple_file")
         unmatched_apple: set[str] = set()
-        if unmatched_file:
+        if not ready_only and unmatched_file:
             unmatched_path = os.path.join(STATE_DIR, os.path.basename(unmatched_file))
             if not os.path.isfile(unmatched_path):
                 raise FileNotFoundError(f"unmatched Apple state missing for {code}")
@@ -797,6 +830,8 @@ def build_android_residual_files(code: str) -> list[dict]:
 
         for index, source in enumerate(sources):
             if not source.get("active", True) or source.get("residual_sent"):
+                continue
+            if ready_only and not source_ready(source):
                 continue
             if source.get("apple_parse_failed"):
                 raise OSError(
@@ -836,10 +871,11 @@ def build_android_residual_files(code: str) -> list[dict]:
                     os.remove(temp_path)
                     source["residual_sent"] = True
                     continue
-                stem = file_stem(source.get("stem") or source.get("source") or "result")
-                name = _unique_name(
-                    f"{stem}_安卓_{residual_count}.txt", used_names
+                stem = file_stem(source.get("source") or source.get("stem") or "result")
+                name = source.get("residual_name") or _unique_name(
+                    f"{stem}-安卓-{residual_count}.txt", used_names
                 )
+                source["residual_name"] = name
                 path = os.path.join(STATE_DIR, f"{code}.android.residual{index}.txt")
                 os.replace(temp_path, path)
                 outputs.append(
@@ -848,6 +884,8 @@ def build_android_residual_files(code: str) -> list[dict]:
                         "name": name,
                         "total": residual_count,
                         "source_index": index,
+                        "source_name": source.get("source") or name,
+                        "no_apple_confirmed": bool(source.get("no_apple_confirmed")),
                     }
                 )
             except Exception:
@@ -1091,6 +1129,7 @@ def set_active_routes(code: str, active_routes: set[str]) -> None:
                 source["active"] = route in active_routes
                 if not source["active"]:
                     source["residual_sent"] = True
+        meta["routing_ready"] = True
         meta["finalized"] = False
         _write_meta(meta_path, meta)
 
@@ -1179,6 +1218,26 @@ def needs_count_probe(filename: str) -> bool:
     return count_pair(filename) is not None
 
 
+def declares_no_apple(filename: str, caption: str) -> bool:
+    """Only explicit upstream results can stand in for a missing Apple document."""
+    count = apple_result_count(filename)
+    if count is not None:
+        return count == 0
+    return bool(re.search(
+        r"(?m)^[^\w\n]{0,8}苹果(?:数量|数|号数量)[ \t]*[：:][ \t]*0[ \t]*(?:个|条)?[ \t]*$",
+        caption or "",
+    ))
+
+
+def apple_result_count(filename: str) -> int | None:
+    pair = count_pair(filename)
+    if pair is not None:
+        return pair[0]
+    match = re.search(r"(?:^|[-_—\s])(?:苹果|apple|ios)[-_—\s]*(\d{1,10})$",
+                      _strip_ext(filename), flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
 def is_android_result(
     filename: str, caption: str = "", line_count: int | None = None
 ) -> bool:
@@ -1209,6 +1268,8 @@ def is_android_result(
         label = fields[-2].strip().lower()
         if label in _ANDROID_LABELS:
             return True
+        if label in ("苹果", "apple", "ios"):
+            return False
         if any(label.endswith(tok) for tok in _ANDROID_TOKENS):
             return True
     if any(tok in str(caption or "").lower() for tok in _ANDROID_TOKENS):
