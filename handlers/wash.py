@@ -358,6 +358,12 @@ async def _progress_tick(bot, code: str) -> None:
         raw_done = _progress_count(code)
         done = min(raw_done, total)
         chat_id_s, msg_id_s = meta.split(":", 1)
+        im_state = im_prewash.load_state(code)
+        waiting_for_android = bool(
+            im_state
+            and isinstance(im_state.get("sources"), list)
+            and not im_prewash.is_finalized(code)
+        )
         try:
             expected_results = int(
                 (json.loads(report_meta) or {}).get("expected_results") or total
@@ -366,7 +372,13 @@ async def _progress_tick(bot, code: str) -> None:
             expected_results = total
         delivered = _delivered_file_count(code)
         waiting_for_outputs = delivered < expected_results
-        finished = raw_done >= total and not waiting_for_outputs
+        finished = (
+            raw_done >= total
+            and not waiting_for_android
+            and not waiting_for_outputs
+        )
+        if raw_done >= total and waiting_for_android:
+            _schedule_im_finalize(bot, code)
         if finished:
             _set_report_expected_results(code, delivered)
             _schedule_report(bot, code)
@@ -374,7 +386,13 @@ async def _progress_tick(bot, code: str) -> None:
             report_task = _report_tasks.get(code)
             if report_task is not None and not report_task.done():
                 report_task.cancel()
-        if raw_done >= total and waiting_for_outputs:
+        if raw_done >= total and waiting_for_android:
+            text = (
+                "⏳ <b>洗数据正在生成安卓结果</b>\n\n"
+                f"群端回传：<b>{done}/{total}</b>\n"
+                "正在从每个原文件中删除洗回来的苹果号码。"
+            )
+        elif raw_done >= total and waiting_for_outputs:
             text = (
                 "⏳ <b>洗数据正在发送结果</b>\n\n"
                 f"已送达：<b>{delivered}/{expected_results}</b> 个文件\n"
@@ -405,11 +423,11 @@ async def _progress_tick(bot, code: str) -> None:
 
 
 # ---------------- 苹果 iMessage 预撞库：结果分别交付 ----------------
-# 预筛出的安卓文件和群端返回的苹果/安卓文件都各自原样发送，不再生成合并文件。
+# 群洗回来的苹果原样发送；安卓由完整源文件减去洗回苹果后每源文件生成一份。
 
 
 async def _download_result_phones(bot, doc) -> list:
-    """把群回传的安卓结果下载下来取出号码（下载失败返回空列表）。"""
+    """下载群回传文件提取号码（下载失败返回空列表）。"""
     import tempfile
 
     from services.file_ops import decode_bytes, read_file
@@ -428,6 +446,89 @@ async def _download_result_phones(bot, doc) -> list:
         import shutil
 
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+IM_FINALIZE_QUIET_SECONDS = 60
+_im_finalize_tasks: dict[str, asyncio.Task] = {}
+
+
+def _schedule_im_finalize(bot, code: str) -> None:
+    """结果文件每到一份就延后安卓差集生成，等同一任务的回传安静下来。"""
+    state = im_prewash.load_state(code)
+    if not state or not isinstance(state.get("sources"), list):
+        return
+    old = _im_finalize_tasks.get(code)
+    if old is not None and not old.done():
+        old.cancel()
+    _im_finalize_tasks[code] = asyncio.create_task(_im_finalize_later(bot, code))
+
+
+async def _send_im_android_residuals(bot, code: str) -> bool:
+    state = im_prewash.load_state(code)
+    if not state:
+        return True
+    if im_prewash.already_sent(code) and im_prewash.is_finalized(code):
+        return True
+    user_id = int(state.get("user") or 0)
+    if not user_id:
+        return False
+
+    residuals = await asyncio.to_thread(
+        im_prewash.build_android_residual_files, code
+    )
+    for item in residuals:
+        source_index = int(item["source_index"])
+        delivery_key = f"im_android_residual:source:{source_index}"
+        if _already_delivered(code, delivery_key):
+            im_prewash.mark_source_sent(code, source_index, 0)
+            continue
+        ok = await _send_document_retry(
+            bot,
+            user_id,
+            FSInputFile(item["path"], filename=item["name"]),
+            f"✅ 你的洗数据已完成！\n结果类型：安卓\n原文件：{html.escape(item['name'])}",
+        )
+        if not ok:
+            await _alert_undelivered(bot, item["name"], code, user_id)
+            return False
+        _remember_delivery(
+            code,
+            delivery_key,
+            msg_id=getattr(ok, "message_id", None),
+            chat_id=user_id,
+        )
+        im_prewash.mark_source_sent(code, source_index, 0)
+        print(
+            f"[im-pre] {code} 安卓差集已单独发送 {item['name']} "
+            f"（{item['total']:,} 个）"
+        )
+    im_prewash.mark_sent(code)
+    return True
+
+
+async def _im_finalize_later(bot, code: str) -> None:
+    me = asyncio.current_task()
+    try:
+        await asyncio.sleep(IM_FINALIZE_QUIET_SECONDS)
+        with SessionLocal() as session:
+            total = int(get_config(session, f"wash_prog_total:{code}", "0") or 0)
+        if total <= 0 or _progress_count(code) < total:
+            return
+        completed = await _send_im_android_residuals(bot, code)
+        if not completed:
+            return
+        im_prewash.mark_finalized(code)
+        _set_report_expected_results(code, _delivered_file_count(code))
+        await _progress_tick(bot, code)
+        await _reconcile_rejected_apples(code)
+        await asyncio.to_thread(im_prewash.cleanup_source_payloads, code)
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        print(f"[im-pre] 安卓差集生成失败 {code}: {e}")
+    finally:
+        if _im_finalize_tasks.get(code) is me:
+            _im_finalize_tasks.pop(code, None)
 
 
 async def _reconcile_rejected_apples(code: str) -> None:
@@ -677,6 +778,8 @@ async def _maybe_send_report(bot, code: str) -> None:
             user_id_str = get_config(session, f"wash_code:{code}", "")
         # 最少等到提交给群端的文件都有回传，再等静默窗口收齐额外分类结果。
         if total <= 0 or _progress_count(code) < total:
+            return
+        if not im_prewash.is_finalized(code):
             return
 
         meta = json.loads(raw) if raw else {}
@@ -2751,33 +2854,6 @@ async def _send_android_only(
     await cleanup_state(state)
 
 
-async def _send_prewashed_android_files(
-    bot, user_id: int, code: str, files: list[dict]
-) -> None:
-    """把本地预筛出的安卓文件逐份发回，不和群端结果合并。"""
-    for index, item in enumerate(files or []):
-        name = str(item.get("name") or f"安卓结果_{index + 1}.txt")
-        delivery_key = f"im_pre_android:{index}:{name}"
-        if _already_delivered(code, delivery_key):
-            continue
-        ok = await _send_document_retry(
-            bot,
-            user_id,
-            FSInputFile(item["path"], filename=name),
-            f"✅ 你的洗数据已完成！\n结果类型：安卓\n原文件：{html.escape(name)}",
-        )
-        if not ok:
-            await _alert_undelivered(bot, name, code, user_id)
-            continue
-        _remember_delivery(
-            code,
-            delivery_key,
-            msg_id=getattr(ok, "message_id", None),
-            chat_id=user_id,
-        )
-        print(f"[im-pre] 已单独发送预筛安卓文件 {name} → {user_id}")
-
-
 async def _wash_submit_impl(
     cq: CallbackQuery,
     state: FSMContext,
@@ -2880,6 +2956,7 @@ async def _wash_submit_locked(
             # 跟安卓结果本来就分开发；撞库安卓等群洗回来后归到各自原文件。
     submit_files = files
     prewash = None
+    workdir = data.get("workdir") or get_workdir(cq.from_user.id)
     input_lines = total_lines  # 上传的原始行数（收费口径的基准）
     if svc_code == "im":
         # 这段是同步数据库检查：必须丢线程池，不能在事件循环里跑。
@@ -2910,9 +2987,6 @@ async def _wash_submit_locked(
             else:
                 print("[im-pre] 预撞库关闭或本地库没有苹果号，本次整批送群洗")
         if do_prewash:
-            workdir = (await state.get_data()).get("workdir") or get_workdir(
-                cq.from_user.id
-            )
             try:
                 prewash = await asyncio.to_thread(
                     im_prewash.split_files, files, workdir
@@ -3075,26 +3149,75 @@ async def _wash_submit_locked(
         await cleanup_state(state)
         return
 
+    # 先固定每个结果的回传路由并保存源文件状态，避免小号很快回传时还没有归属信息。
+    used_group_names: set[str] = set()
+    for f in submit_files:
+        clean_name = _clean_name_for_group(f["name"])
+        stem, ext = os.path.splitext(clean_name)
+        candidate = clean_name
+        suffix = 2
+        while candidate.casefold() in used_group_names:
+            candidate = f"{stem}_{suffix}{ext}"
+            suffix += 1
+        f["wash_route_name"] = candidate
+        used_group_names.add(candidate.casefold())
+
+    if svc_code == "im":
+        android_phones = prewash.get("android") or [] if prewash else []
+        if prewash:
+            sent_routes = {
+                f.get("name"): f.get("wash_route_name") for f in submit_files
+            }
+            android_sources = []
+            for source in prewash.get("source_files") or []:
+                source_record = dict(source)
+                source_record["route"] = sent_routes.get(
+                    source.get("route") or "", ""
+                )
+                android_sources.append(source_record)
+        else:
+            android_sources = await asyncio.to_thread(
+                im_prewash.prepare_source_records, files, workdir
+            )
+        ok_state = await asyncio.to_thread(
+            im_prewash.save_state,
+            random_code,
+            user_id,
+            im_prewash.file_stem(files[0].get("name") or "result"),
+            android_phones,
+            len(submit_files),
+            android_sources,
+        )
+        print(
+            f"[im-pre] {random_code} 原始号码与回传路由按 {len(android_sources)} 个文件登记，"
+            f"状态{'已登记' if ok_state else '登记失败'}"
+        )
+        if not ok_state:
+            _refund_full_batch(user_id, total_lines, cost, random_code, "源文件登记失败退款")
+            await _edit_or_answer(
+                cq,
+                "⚠️ 源文件登记失败，这次没有提交处理。\n\n费用已原路退回，请稍后重试。",
+                reply_markup=menu_kb(user_id),
+            )
+            await cleanup_state(state)
+            return
+        _report_begin(
+            random_code,
+            len(submit_files),
+            total_lines,
+            total_phones,
+            cost,
+            svc_label,
+            len(submit_files) + (len(prewash.get("android_files") or []) if prewash else 0),
+        )
+
     # 逐个转发给小号（文件名加随机码前缀，回传时靠它识别）
     sent_ok = 0
     send_error = None
     sent_names = []
-    used_group_names: set[str] = set()
     try:
         for f in submit_files:
-            # 名字洗干净：用户常把上次的结果再传一遍，旧任务码和「-苹果-967」
-            # 会跟新任务码叠在一起，群里回来的文件名就很难看
-            clean_name = _clean_name_for_group(f["name"])
-            stem, ext = os.path.splitext(clean_name)
-            candidate = clean_name
-            suffix = 2
-            while candidate.casefold() in used_group_names:
-                candidate = f"{stem}_{suffix}{ext}"
-                suffix += 1
-            clean_name = candidate
-            used_group_names.add(clean_name.casefold())
-            f["wash_route_name"] = clean_name
-            new_filename = f"{random_code}_{clean_name}"
+            new_filename = f"{random_code}_{f['wash_route_name']}"
             await bot.send_document(
                 chat_id=int(alt_user_id),
                 document=FSInputFile(f["path"], filename=new_filename),
@@ -3130,6 +3253,21 @@ async def _wash_submit_locked(
         # 部分已发出：只退回未发出部分的费用，已发出的继续等回传结算
         sent_files = submit_files[:sent_ok]
         unsent_files = submit_files[sent_ok:]
+        if sent_names:
+            with SessionLocal() as session:
+                from database import set_config
+
+                set_config(
+                    session,
+                    f"wash_src:{random_code}",
+                    json.dumps(sent_names, ensure_ascii=False),
+                )
+        if svc_code == "im":
+            await asyncio.to_thread(
+                im_prewash.set_active_routes,
+                random_code,
+                {f["wash_route_name"] for f in sent_files},
+            )
         sent_total = sum(int(f.get("bill_lines") or f["lines"]) for f in sent_files)
         unsent_lines = sum(int(f.get("bill_lines") or f["lines"]) for f in unsent_files)
         refund = round(cost * unsent_lines / total_lines, 4)
@@ -3162,6 +3300,25 @@ async def _wash_submit_locked(
                 f"{user_id}:{sent_total}:{remain_cost}:{int(time.time())}:{remain_map}",
             )
             session.commit()
+        if svc_code == "im":
+            if prewash:
+                submitted_apple = await asyncio.to_thread(
+                    im_prewash.read_files_phones, sent_files
+                )
+                await asyncio.to_thread(
+                    im_prewash.save_sent, random_code, submitted_apple
+                )
+            source_count = len((im_prewash.load_state(random_code) or {}).get("sources") or [])
+            expected_results = sent_ok + source_count
+            _report_begin(
+                random_code,
+                sent_ok,
+                sent_total,
+                sent_total,
+                remain_cost,
+                svc_label,
+                expected_results,
+            )
         await _edit_or_answer(
             cq,
             f"⚠️ 转发到第 {sent_ok + 1} 个文件时失败：{send_error[:100]}\n\n"
@@ -3169,23 +3326,23 @@ async def _wash_submit_locked(
             f"未发出的 <b>{len(unsent_files)}</b> 个文件已退回 ¥{refund:.4f}。",
             reply_markup=menu_kb(user_id),
         )
+        if svc_code == "im":
+            try:
+                prog_msg = await cq.message.answer(
+                    f"⏳ <b>洗数据处理中</b>\n\n进度：<b>0/{sent_ok}</b> 请耐心等待。"
+                )
+                _progress_begin(random_code, sent_ok, prog_msg.chat.id, prog_msg.message_id)
+                await _progress_tick(bot, random_code)
+            except Exception as e:
+                print(f"[wash-progress] 登记部分发送任务进度失败: {e}")
         await cleanup_state(state)
         return
 
-    # 保存安卓号码只供管理员的手动降级命令使用；发给用户时各结果文件保持独立。
     if svc_code == "im":
-        android_phones = prewash.get("android") or [] if prewash else []
-        ok_state = await asyncio.to_thread(
-            im_prewash.save_state,
+        await asyncio.to_thread(
+            im_prewash.set_active_routes,
             random_code,
-            user_id,
-            im_prewash.file_stem(files[0].get("name") or "result"),
-            android_phones,
-            sent_ok,
-        )
-        print(
-            f"[im-pre] {random_code} 安卓号码已登记供手动降级，"
-            f"状态{'已登记' if ok_state else '登记失败'}"
+            {f["wash_route_name"] for f in submit_files[:sent_ok]},
         )
 
     if prewash:
@@ -3240,11 +3397,6 @@ async def _wash_submit_locked(
         svc_label,
         expected_results,
     )
-    # 本地预筛出的安卓文件逐个发送；群端返回的苹果/安卓文件随后也逐个原样发送。
-    if svc_code == "im" and prewash:
-        await _send_prewashed_android_files(
-            bot, user_id, random_code, prewash.get("android_files") or []
-        )
     await _progress_tick(bot, random_code)
     await cleanup_state(state)
 
@@ -3278,6 +3430,13 @@ async def alt_user_reply(message: Message, bot: Bot):
     with SessionLocal() as session:
         wash_uid = get_config(session, f"wash_code:{code}", "")
         phone_uid = get_config(session, f"phone_check_code:{code}", "")
+        wash_meta_raw = get_config(session, f"wash_meta:{code}", "")
+
+    try:
+        wash_service = str((json.loads(wash_meta_raw) or {}).get("service") or "")
+    except Exception:
+        wash_service = ""
+    is_im_task = "imessage" in wash_service.lower()
 
     # 洗数据的结果一定带「苹果 / 安卓」标记（群里回传时加的）
     looks_washed = any(tok in filename for tok in ("苹果", "安卓"))
@@ -3366,10 +3525,10 @@ async def alt_user_reply(message: Message, bot: Bot):
         return
 
     if is_android:
-        # 安卓结果也原样发回；提取到的号码另外存一份供手动降级命令使用。
+        # iMessage 安卓留给源文件差集生成；其他业务仍原样发送安卓分类文件。
         if phones is None:
             phones = await _download_result_phones(bot, doc)
-        if not phones:
+        if not phones and not is_im_task:
             # 下载失败（拿不到号码）时宁可退回老行为，也不能把用户的数据丢了
             print(f"[im-pre] 安卓结果下载失败，改为原样转发: {filename}")
             is_android = False
@@ -3384,23 +3543,27 @@ async def alt_user_reply(message: Message, bot: Bot):
         if "苹果" in filename or "苹果" in caption
         else "洗数据"
     )
-    ok = await _send_document_retry(
-        bot,
-        user_id,
-        doc.file_id,
-        f"✅ 你的洗数据已完成！\n结果类型：{result_type}\n原文件：{html.escape(original_name)}",
-    )
-    if not ok:
-        # 没送到用户手上：不记账（不扣钱），通知管理员人工补发
-        await _alert_undelivered(bot, filename, random_code, user_id)
-        return
-    print(f"✅ 已把{result_type}结果单独发给用户 {user_id}")
-    _remember_delivery(
-        random_code,
-        dkey,
-        msg_id=getattr(ok, "message_id", None),
-        chat_id=user_id,
-    )
+    hold_for_residual = is_im_task and is_android
+    if hold_for_residual:
+        print(f"🧮 {random_code} 暂存群回安卓分类，最终按源文件减去苹果结果生成唯一安卓文件")
+    else:
+        ok = await _send_document_retry(
+            bot,
+            user_id,
+            doc.file_id,
+            f"✅ 你的洗数据已完成！\n结果类型：{result_type}\n原文件：{html.escape(original_name)}",
+        )
+        if not ok:
+            # 没送到用户手上：不记账（不扣钱），通知管理员人工补发
+            await _alert_undelivered(bot, filename, random_code, user_id)
+            return
+        print(f"✅ 已把{result_type}结果单独发给用户 {user_id}")
+        _remember_delivery(
+            random_code,
+            dkey,
+            msg_id=getattr(ok, "message_id", None),
+            chat_id=user_id,
+        )
 
     if is_android:
         if phones:
@@ -3411,8 +3574,11 @@ async def alt_user_reply(message: Message, bot: Bot):
                         user_id,
                         im_prewash.clean_stem(original_name),
                     )
-                added = im_prewash.add_washed_android(
-                    random_code, phones, source_name=original_name
+                added = await asyncio.to_thread(
+                    im_prewash.add_washed_android,
+                    random_code,
+                    phones,
+                    original_name,
                 )
                 print(f"[im-pre] {random_code} 已登记单独发送的安卓号码 +{added} 个")
             except Exception as e:
@@ -3420,6 +3586,14 @@ async def alt_user_reply(message: Message, bot: Bot):
             # 这些号本来是本地库判成苹果才送群的，群里却说不是 → 库里降级成安卓
             await _remember_rejected_apples(phones, random_code)
     else:
+        if is_im_task:
+            await asyncio.to_thread(
+                im_prewash.add_washed_apple,
+                random_code,
+                phones,
+                original_name,
+                bool(phones),
+            )
         # 洗完的苹果自动入库：下次别人送来同样的号，本地撞库直接命中
         await _remember_washed_apples(bot, doc, random_code, phones)
         # 记下「群里判定成苹果、已经回来了」的号码，用于完成后的对账

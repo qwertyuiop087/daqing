@@ -10,11 +10,11 @@
    先用本地库把这批号码拆成两份：
    · 苹果（本地库命中）→ 带随机码发给小号 → 洗数据群洗；
    · 安卓（本地库没命中，含库里没有的号）→ 不送群，留在本地；
-2. 本地预筛出的安卓文件逐份单独发回；
-3. 群洗回来的苹果、安卓结果都按收到的文件原样逐份发回，不再相互合并。
+2. 群洗回来的苹果结果单独发回，并按原文件记录洗回来的苹果号码；
+3. 等结果到齐后，从每个完整原文件里删掉这些苹果号码，每个原文件只发一份安卓差集。
 
 为什么只送苹果：安卓号送群洗是白花钱，本地库已经能判掉；
-而且用户真正要的是苹果号的清洗结果，安卓那份只是附带的产出。
+而且用户真正要的是苹果号的清洗结果；安卓结果按「原文件 - 洗回苹果」生成。
 
 号码状态按 7 位随机码落盘（`%TEMP%/dq_im_prewash` 下的 meta 与号码清单），
 供手动降级命令使用，7 天后自动清理。
@@ -180,6 +180,14 @@ def _read_phones(path: str) -> list[str]:
     return extract_phones(decode_bytes(read_file(path)))
 
 
+def read_files_phones(files: list) -> list[str]:
+    """Read and deduplicate phone numbers from a selected set of wash files."""
+    phones = []
+    for item in files or []:
+        phones.extend(_read_phones(item.get("path") or ""))
+    return list(dict.fromkeys(phone for phone in phones if phone))
+
+
 def _write_lines(path: str, lines: list[str]) -> None:
     """写文本文件（一行一个号码，UTF-8）。"""
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -236,16 +244,14 @@ def split_files(files: list, workdir: str) -> dict:
         apple_files    送群洗的苹果文件（可直接替换 files 传给转发流程）
         android_files  撞库安卓文件（全部安卓时直接发给用户）
         android        撞库安卓号码（原样保留，含重复，供兼容旧流程）
-        source_files   每个输入文件的安卓来源与回传路由
+        source_files   每个输入文件的原始号码清单、安卓预筛清单与回传路由
         stats          统计：files / phones / apple / android
     """
     from database import SessionLocal, lookup_phone_profiles
 
     os.makedirs(workdir, exist_ok=True)
 
-    # 逐文件处理（不要先把整批号码都读进内存）：
-    # 20 个 20MB 的文件全部留在内存里会把进程撑爆，
-    # 这里读完一个文件就写盘、只留安卓那份待合并。
+    # 逐文件处理，写出规范化的原始号码清单，后面用「原始清单 - 洗回苹果」生成唯一安卓文件。
     apple_files: list[dict] = []
     android_files: list[dict] = []
     source_files: list[dict] = []
@@ -273,6 +279,8 @@ def split_files(files: list, workdir: str) -> dict:
         # （去重只发生在「洗好的苹果自动入库」那一步，见 bulk_upsert_phone_profiles）
         android = [p for p in phones if kinds.get(p) != "苹果"]
         bill_lines = len(phones)
+        input_path = os.path.join(workdir, f"source{idx}_input.txt")
+        _write_lines(input_path, phones)
         apple_total += len(apple)
         apple_all.extend(apple)
         android_all.extend(android)
@@ -311,7 +319,10 @@ def split_files(files: list, workdir: str) -> dict:
             )
         source_files.append(
             {
-                # 回传文件里保留送群用的原名；用它把洗出的安卓归回对应输入文件。
+                "source_index": idx,
+                # 保存完整原始清单；最终安卓 = 原始清单减去群洗回来的苹果号码。
+                "input_path": input_path,
+                "input_count": bill_lines,
                 "route": apple_name or "",
                 "stem": base,
                 "source": f.get("name") or "",
@@ -333,6 +344,29 @@ def split_files(files: list, workdir: str) -> dict:
             "android": len(android_all),
         },
     }
+
+
+def prepare_source_records(files: list, workdir: str) -> list[dict]:
+    """无本地预筛时，写出每个原文件的规范号码清单供最终差集使用。"""
+    os.makedirs(workdir, exist_ok=True)
+    records = []
+    for index, source in enumerate(files or []):
+        phones = [p for p in _read_phones(source.get("path") or "") if p]
+        input_path = os.path.join(workdir, f"source{index}_input.txt")
+        _write_lines(input_path, phones)
+        records.append(
+            {
+                "source_index": index,
+                "input_path": input_path,
+                "input_count": len(phones),
+                "route": str(source.get("wash_route_name") or ""),
+                "stem": clean_stem(source.get("name") or "result.txt"),
+                "source": str(source.get("name") or ""),
+                "pre_path": "",
+                "pre_count": 0,
+            }
+        )
+    return records
 
 
 # ---------------- 状态落盘 ----------------
@@ -360,6 +394,14 @@ def _source_paths(code: str, index: int) -> tuple[str, str]:
         os.path.join(STATE_DIR, f"{code}.source{index}.pre.txt"),
         os.path.join(STATE_DIR, f"{code}.source{index}.post.txt"),
     )
+
+
+def _source_input_path(code: str, index: int) -> str:
+    return os.path.join(STATE_DIR, f"{code}.source{index}.input.txt")
+
+
+def _source_apple_path(code: str, index: int) -> str:
+    return os.path.join(STATE_DIR, f"{code}.source{index}.apple.txt")
 
 
 def _got_path(code: str) -> str:
@@ -511,26 +553,39 @@ def save_state(
                 source_records = []
                 for index, source in enumerate(sources):
                     source_pre, source_post = _source_paths(code, index)
-                    pre_path_src = str(source.get("pre_path") or "")
-                    if pre_path_src and os.path.isfile(pre_path_src):
-                        shutil.copyfile(pre_path_src, source_pre)
-                    else:
-                        if int(source.get("pre_count") or 0) > 0:
-                            raise FileNotFoundError(
-                                f"source Android file missing: {pre_path_src or source.get('source') or index}"
-                            )
-                        _write_lines(source_pre, [])
-                    if len(_read_lines(source_pre)) != int(source.get("pre_count") or 0):
-                        raise OSError(f"source Android file count mismatch: {source.get('source') or index}")
+                    source_input = _source_input_path(code, index)
+                    source_apple = _source_apple_path(code, index)
+                    # The complete source is stored once below; do not duplicate its
+                    # locally screened Android partition in the per-source state.
+                    _write_lines(source_pre, [])
                     _write_lines(source_post, [])
+                    input_path_src = str(source.get("input_path") or "")
+                    if not input_path_src or not os.path.isfile(input_path_src):
+                        raise FileNotFoundError(
+                            f"original source file missing: {input_path_src or source.get('source') or index}"
+                        )
+                    shutil.copyfile(input_path_src, source_input)
+                    input_count = int(source.get("input_count") or 0)
+                    if _count_lines(source_input) != input_count:
+                        raise OSError(f"original source count mismatch: {source.get('source') or index}")
+                    _write_lines(source_apple, [])
                     source_records.append(
                         {
+                            "source_index": int(source.get("source_index", index)),
                             "route": str(source.get("route") or ""),
                             "stem": str(source.get("stem") or "result"),
                             "source": str(source.get("source") or ""),
+                            "input_file": os.path.basename(source_input),
+                            "input_count": input_count,
+                            "apple_file": os.path.basename(source_apple),
+                            "apple_count": 0,
+                            "apple_seen": False,
+                            "apple_parse_failed": False,
+                            "residual_sent": False,
+                            "active": True,
                             "pre_file": os.path.basename(source_pre),
                             "post_file": os.path.basename(source_post),
-                            "pre": int(source.get("pre_count") or 0),
+                            "pre": 0,
                             "post": 0,
                             "sent": False,
                             "sent_post": 0,
@@ -541,8 +596,13 @@ def save_state(
                     os.path.join(STATE_DIR, f"{code}.unmatched.post.txt")
                 )
                 meta["unmatched"] = 0
+                meta["unmatched_apple_file"] = os.path.basename(
+                    os.path.join(STATE_DIR, f"{code}.unmatched.apple.txt")
+                )
+                meta["unmatched_apple"] = 0
                 meta["finalized"] = False
                 _write_lines(os.path.join(STATE_DIR, meta["unmatched_file"]), [])
+                _write_lines(os.path.join(STATE_DIR, meta["unmatched_apple_file"]), [])
             _write_meta(meta_path, meta)
             return True
         except Exception as e:
@@ -646,12 +706,170 @@ def add_washed_android(code: str, phones: list, source_name: str = "") -> int:
     return len(phones)
 
 
+def add_washed_apple(
+    code: str, phones: list, source_name: str, parse_ok: bool = True
+) -> int:
+    """记录按来源回来的苹果号码，最终从原文件中删除这些号码。"""
+    code = _safe_code(code)
+    phones = [p for p in (phones or []) if p]
+    if not code:
+        return 0
+    meta_path, _pre, _post = _paths(code)
+    with _LOCK:
+        if not os.path.isfile(meta_path):
+            return 0
+        try:
+            meta = load_state(code) or {}
+            sources = meta.get("sources")
+            if not isinstance(sources, list):
+                return 0
+            route_key = file_stem(clean_stem(source_name)) if source_name else ""
+            matches = [
+                source
+                for source in sources
+                if route_key
+                and source.get("route")
+                and file_stem(clean_stem(source["route"])) == route_key
+            ]
+            if len(matches) != 1:
+                unmatched_file = meta.get("unmatched_apple_file")
+                if unmatched_file and phones:
+                    unmatched_path = os.path.join(
+                        STATE_DIR, os.path.basename(unmatched_file)
+                    )
+                    with open(unmatched_path, "a", encoding="utf-8", newline="\n") as fh:
+                        fh.write("\n".join(phones) + "\n")
+                    meta["unmatched_apple"] = int(meta.get("unmatched_apple") or 0) + len(phones)
+                if not parse_ok:
+                    meta["unmatched_apple_parse_failed"] = True
+                _write_meta(meta_path, meta)
+                return 0
+
+            source = matches[0]
+            source["apple_seen"] = True
+            if not parse_ok:
+                source["apple_parse_failed"] = True
+            if phones:
+                apple_path = os.path.join(
+                    STATE_DIR, os.path.basename(source.get("apple_file") or "")
+                )
+                with open(apple_path, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write("\n".join(phones) + "\n")
+                source["apple_count"] = int(source.get("apple_count") or 0) + len(phones)
+            if not source.get("residual_sent"):
+                meta["finalized"] = False
+            _write_meta(meta_path, meta)
+            return len(phones)
+        except Exception as e:
+            print(f"[im-pre] 记录洗回苹果失败 {code}: {e}")
+            return 0
+
+
+def build_android_residual_files(code: str) -> list[dict]:
+    """Build one Android file per source: original numbers minus returned Apple numbers."""
+    code = _safe_code(code)
+    meta = load_state(code) if code else None
+    if not meta or not isinstance(meta.get("sources"), list):
+        return []
+
+    outputs: list[dict] = []
+    used_names: set[str] = set()
+    with _LOCK:
+        meta = load_state(code) or {}
+        sources = meta.get("sources") or []
+        if meta.get("unmatched_apple_parse_failed"):
+            raise OSError(f"unmatched Apple result could not be parsed for {code}")
+        unmatched_file = meta.get("unmatched_apple_file")
+        unmatched_apple: set[str] = set()
+        if unmatched_file:
+            unmatched_path = os.path.join(STATE_DIR, os.path.basename(unmatched_file))
+            if not os.path.isfile(unmatched_path):
+                raise FileNotFoundError(f"unmatched Apple state missing for {code}")
+            if _count_lines(unmatched_path) != int(meta.get("unmatched_apple") or 0):
+                raise OSError(f"unmatched Apple count mismatch for {code}")
+            unmatched_apple.update(_read_line_set(unmatched_path))
+
+        for index, source in enumerate(sources):
+            if not source.get("active", True) or source.get("residual_sent"):
+                continue
+            if source.get("apple_parse_failed"):
+                raise OSError(
+                    f"Apple result for {source.get('source') or index} could not be parsed"
+                )
+            input_path = os.path.join(
+                STATE_DIR, os.path.basename(source.get("input_file") or "")
+            )
+            apple_path = os.path.join(
+                STATE_DIR, os.path.basename(source.get("apple_file") or "")
+            )
+            if not os.path.isfile(input_path) or not os.path.isfile(apple_path):
+                raise FileNotFoundError(f"source state missing for {code}, index {index}")
+            if _count_lines(apple_path) != int(source.get("apple_count") or 0):
+                raise OSError(f"Apple count mismatch for {code}, index {index}")
+            apple_set = _read_line_set(apple_path)
+            apple_set.update(unmatched_apple)
+
+            temp_path = os.path.join(STATE_DIR, f"{code}.android.residual{index}.tmp")
+            input_count = 0
+            residual_count = 0
+            try:
+                with open(input_path, "r", encoding="utf-8") as src, open(
+                    temp_path, "w", encoding="utf-8", newline="\n"
+                ) as dst:
+                    for line in src:
+                        phone = line.strip()
+                        if not phone:
+                            continue
+                        input_count += 1
+                        if phone not in apple_set:
+                            dst.write(phone + "\n")
+                            residual_count += 1
+                if input_count != int(source.get("input_count") or 0):
+                    raise OSError(f"original count mismatch for {code}, index {index}")
+                if residual_count == 0:
+                    os.remove(temp_path)
+                    source["residual_sent"] = True
+                    continue
+                stem = file_stem(source.get("stem") or source.get("source") or "result")
+                name = _unique_name(
+                    f"{stem}_安卓_{residual_count}.txt", used_names
+                )
+                path = os.path.join(STATE_DIR, f"{code}.android.residual{index}.txt")
+                os.replace(temp_path, path)
+                outputs.append(
+                    {
+                        "path": path,
+                        "name": name,
+                        "total": residual_count,
+                        "source_index": index,
+                    }
+                )
+            except Exception:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+                raise
+        _write_meta(_paths(code)[0], meta)
+    return outputs
+
+
 def _read_lines(path: str) -> list[str]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return [ln.strip() for ln in fh if ln.strip()]
     except Exception:
         return []
+
+
+def _count_lines(path: str) -> int:
+    with open(path, "r", encoding="utf-8") as fh:
+        return sum(1 for line in fh if line.strip())
+
+
+def _read_line_set(path: str) -> set[str]:
+    with open(path, "r", encoding="utf-8") as fh:
+        return {line.strip() for line in fh if line.strip()}
 
 
 def washed_android(code: str) -> list[str]:
@@ -851,6 +1069,58 @@ def mark_finalized(code: str) -> None:
         _write_meta(meta_path, meta)
 
 
+def set_active_routes(code: str, active_routes: set[str]) -> None:
+    """Exclude source files that failed to reach the wash service."""
+    code = _safe_code(code)
+    if not code:
+        return
+    meta_path, _pre, _post = _paths(code)
+    with _LOCK:
+        meta = load_state(code)
+        if not meta or not isinstance(meta.get("sources"), list):
+            return
+        for source in meta["sources"]:
+            route = str(source.get("route") or "")
+            if route:
+                source["active"] = route in active_routes
+                if not source["active"]:
+                    source["residual_sent"] = True
+        meta["finalized"] = False
+        _write_meta(meta_path, meta)
+
+
+def cleanup_source_payloads(code: str) -> None:
+    """Release copied full-source and returned-Apple files after residual delivery."""
+    code = _safe_code(code)
+    if not code:
+        return
+    meta = load_state(code)
+    if not meta or not meta.get("finalized"):
+        return
+    for index, source in enumerate(meta.get("sources") or []):
+        for key in ("input_file", "apple_file", "pre_file", "post_file"):
+            name = os.path.basename(str(source.get(key) or ""))
+            if not name:
+                continue
+            try:
+                os.remove(os.path.join(STATE_DIR, name))
+            except OSError:
+                pass
+        residual_path = os.path.join(
+            STATE_DIR, f"{code}.android.residual{index}.txt"
+        )
+        try:
+            os.remove(residual_path)
+        except OSError:
+            pass
+    unmatched = os.path.basename(str(meta.get("unmatched_apple_file") or ""))
+    if unmatched:
+        try:
+            os.remove(os.path.join(STATE_DIR, unmatched))
+        except OSError:
+            pass
+
+
 def mark_source_sent(code: str, source_index: int | None, post_version: int) -> None:
     """Record a completed per-source Android output so retries do not duplicate it."""
     code = _safe_code(code)
@@ -871,6 +1141,7 @@ def mark_source_sent(code: str, source_index: int | None, post_version: int) -> 
                 return
             source = sources[source_index]
             source["sent"] = True
+            source["residual_sent"] = True
             source["sent_post"] = max(
                 int(source.get("sent_post") or 0), int(post_version)
             )
