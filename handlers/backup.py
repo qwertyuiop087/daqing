@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
@@ -21,6 +21,9 @@ _uploads = {}
 _busy = False
 PART = re.compile(r"^daqing-([a-f0-9]{12})-(\d{5})-of-(\d{5})\.dqpart$")
 EXPORT_TIMEOUT = 2 * 60 * 60
+PART_UPLOAD_TIMEOUT = 90
+PART_UPLOAD_BUDGET = 300
+PART_UPLOAD_ATTEMPTS = 3
 
 async def _wait_with_progress(task, status, label):
     started = asyncio.get_running_loop().time()
@@ -87,6 +90,20 @@ async def _edit_imdb_progress(status, text):
     return True
 
 
+class _ExportInputFile(FSInputFile):
+    def __init__(self, path, on_progress):
+        super().__init__(str(path))
+        self.on_progress = on_progress
+
+    async def read(self, bot):
+        read_bytes = 0
+        self.on_progress(read_bytes)
+        async for chunk in super().read(bot):
+            read_bytes += len(chunk)
+            self.on_progress(read_bytes)
+            yield chunk
+
+
 @router.callback_query(F.data == "admin:imdb_export")
 @router.message(Command("导出撞库数据"))
 async def imdb_export(event):
@@ -109,10 +126,40 @@ async def imdb_export(event):
     status = await msg.answer("⏳ 正在统计号码库总数，随后按苹果、安卓逐段发送。")
     total = None
 
-    async def send_part(path):
-        if cancel.is_set():
-            raise TimeoutError("导出已结束")
-        await msg.bot.send_document(user.id, FSInputFile(str(path)), request_timeout=600)
+    async def send_part(path, label, size):
+        deadline = min(loop.time() + PART_UPLOAD_BUDGET, started + EXPORT_TIMEOUT)
+        try:
+            for attempt in range(1, PART_UPLOAD_ATTEMPTS + 1):
+                timeout = min(PART_UPLOAD_TIMEOUT, deadline - loop.time())
+                if cancel.is_set() or timeout <= 0:
+                    raise TimeoutError(f"{label}超过上传时限")
+
+                progress["stage"] = f"{label}（第 {attempt}/{PART_UPLOAD_ATTEMPTS} 轮）"
+                progress["upload"] = (0, size)
+
+                def report(read_bytes):
+                    progress["upload"] = (read_bytes, size)
+
+                try:
+                    await asyncio.wait_for(
+                        msg.bot.send_document(user.id, _ExportInputFile(path, report), request_timeout=PART_UPLOAD_TIMEOUT),
+                        timeout=timeout,
+                    )
+                    return
+                except TelegramRetryAfter as exc:
+                    delay = exc.retry_after
+                    reason = f"Telegram 限流，要求等待 {delay} 秒"
+                except (TelegramNetworkError, TelegramServerError, TimeoutError):
+                    delay = attempt * 3
+                    reason = "上传连接异常或 Telegram 响应超时"
+
+                progress["upload"] = None
+                if attempt == PART_UPLOAD_ATTEMPTS or loop.time() + delay >= deadline:
+                    raise RuntimeError(f"{label}失败。{reason}")
+                progress["stage"] = f"{label}，{reason}，将在 {delay} 秒后重试"
+                await asyncio.sleep(delay)
+        finally:
+            progress["upload"] = None
 
     def export_and_send():
         limit = 19 * 1024 * 1024
@@ -125,13 +172,13 @@ async def imdb_export(event):
                     raise TimeoutError("导出已结束")
                 path = Path(folder) / f"imdb-{label}-{part:04d}.txt"
                 path.write_bytes(batch)
-                progress["stage"] = f"发送{kind}第 {part} 段（{batch_bytes / 1024**2:.1f} MB）"
-                future = asyncio.run_coroutine_threadsafe(send_part(path), loop)
+                label_text = f"发送{kind}第 {part} 段"
+                future = asyncio.run_coroutine_threadsafe(send_part(path, label_text, batch_bytes), loop)
                 try:
-                    future.result(timeout=660)
+                    future.result(timeout=PART_UPLOAD_BUDGET + 10)
                 except TimeoutError:
                     future.cancel()
-                    raise TimeoutError(f"发送{kind}第 {part} 段超时") from None
+                    raise TimeoutError(f"{label_text}超时") from None
                 files, rows = progress["sent"]
                 progress["sent"] = (files + 1, rows + batch.count(b"\n"))
                 path.unlink()
@@ -182,6 +229,12 @@ async def imdb_export(event):
                 files, rows = progress["sent"]
                 minutes, seconds = divmod(int(loop.time() - started), 60)
                 lines = ["📤 撞库号码库导出中", f"阶段：{progress['stage']}"]
+                if upload := progress.get("upload"):
+                    read_bytes, size = upload
+                    if read_bytes < size:
+                        lines.append(f"上传已读取：{read_bytes / 1024**2:.1f} / {size / 1024**2:.1f} MB")
+                    else:
+                        lines.append("文件已读完，等待 Telegram 确认收件")
                 if total is not None and total > 0:
                     percent = min(99.9, scanned * 100 / total)
                     filled = int(percent // 10)
