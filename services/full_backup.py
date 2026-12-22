@@ -37,6 +37,8 @@ def export_database(engine, path):
         if engine.dialect.name == 'postgresql':
             conn = conn.execution_options(isolation_level='REPEATABLE READ')
         with conn.begin():
+            if engine.dialect.name == 'postgresql':
+                conn.exec_driver_sql("SET LOCAL statement_timeout = '7200000ms'")
             meta = MetaData()
             meta.reflect(bind=conn)
             manifest = {'format': FORMAT, 'created_at': dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -98,6 +100,8 @@ def restore_database(engine, path):
     with engine.connect() as conn, conn.begin():
         if engine.dialect.name == 'sqlite':
             conn.exec_driver_sql('BEGIN IMMEDIATE')
+        else:
+            conn.exec_driver_sql("SET LOCAL statement_timeout = '7200000ms'")
         meta = MetaData()
         meta.reflect(bind=conn)
         tables = list(meta.sorted_tables)

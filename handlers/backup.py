@@ -16,6 +16,20 @@ router = Router()
 _uploads = {}
 _busy = False
 PART = re.compile(r"^daqing-([a-f0-9]{12})-(\d{5})-of-(\d{5})\.dqpart$")
+EXPORT_TIMEOUT = 2 * 60 * 60
+
+async def _wait_with_progress(task, status, label):
+    started = asyncio.get_running_loop().time()
+    while not task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=15)
+        except asyncio.TimeoutError:
+            elapsed = int(asyncio.get_running_loop().time() - started)
+            if elapsed >= EXPORT_TIMEOUT:
+                raise TimeoutError(f"导出超过 {EXPORT_TIMEOUT // 3600} 小时，已停止等待。请检查数据库和服务器负载后重试。")
+            minutes, seconds = divmod(elapsed, 60)
+            await status.edit_text(f"⏳ {label}仍在进行，已用时 {minutes} 分 {seconds} 秒。数据库较大时可能需要较久，请勿重复点击。")
+    return task.result()
 
 def _admin(uid):
     from utils.roles import is_admin
@@ -47,7 +61,8 @@ async def full_export(event):
         from services.full_backup import export_database, split_archive
         folder = Path(tempfile.mkdtemp(prefix="dq_backup_"))
         archive = folder / "database.dqbackup"
-        manifest = await asyncio.to_thread(export_database, engine, archive)
+        task = asyncio.create_task(asyncio.to_thread(export_database, engine, archive))
+        manifest = await _wait_with_progress(task, status, "正在流式导出全部数据")
         token = uuid.uuid4().hex[:12]
         parts = await asyncio.to_thread(lambda: list(split_archive(archive, folder, token)))
         await status.edit_text(f"✅ 数据库备份完成，共 {sum(x['rows'] for x in manifest['tables'].values()):,} 条记录，分 {len(parts)} 段发送。")
@@ -86,7 +101,8 @@ async def imdb_export(event):
                     if total == 0:
                         p = folder / f"imdb-{label}-0001.txt"; p.write_text("", encoding="utf-8"); files.append(p)
             return files
-        files = await asyncio.to_thread(export)
+        task = asyncio.create_task(asyncio.to_thread(export))
+        files = await _wait_with_progress(task, status, "正在扫描并分段写出苹果、安卓号码")
         await status.edit_text(f"✅ 撞库数据已分段导出，共 {len(files)} 个文件，每段最多 20 万条。")
         await _send_parts(msg.bot, event.from_user.id, files, "📤 撞库号码库分段文件")
     except Exception as exc: await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
