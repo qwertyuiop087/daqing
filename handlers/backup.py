@@ -28,7 +28,9 @@ async def _wait_with_progress(task, status, label):
             if elapsed >= EXPORT_TIMEOUT:
                 raise TimeoutError(f"导出超过 {EXPORT_TIMEOUT // 3600} 小时，已停止等待。请检查数据库和服务器负载后重试。")
             minutes, seconds = divmod(elapsed, 60)
-            await status.edit_text(f"⏳ {label}仍在进行，已用时 {minutes} 分 {seconds} 秒。数据库较大时可能需要较久，请勿重复点击。")
+            phase = (elapsed // 5) % 10
+            bar = '█' * phase + '▶' + '░' * (9 - phase)
+            await status.edit_text(f"📤 {label}中`n`n{bar}`n已运行 {minutes} 分 {seconds} 秒`n每 15 秒刷新一次，请勿重复点击。")
     return task.result()
 
 def _admin(uid):
@@ -205,4 +207,5 @@ async def full_restore(cq: CallbackQuery):
 @router.callback_query(F.data == 'admin:full_restore_cancel')
 async def full_restore_cancel(cq: CallbackQuery):
     await cq.answer('已取消'); await cq.message.edit_text('已取消，数据库未修改。')
+
 
