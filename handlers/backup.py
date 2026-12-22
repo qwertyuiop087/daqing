@@ -108,7 +108,9 @@ async def imdb_export(event):
                 for kind, label in (("苹果", "apple"), ("安卓", "android")):
                     current_kind = kind
                     progress['kind'] = kind
-                    result = s.execute(sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind).order_by(PhoneProfile.phone).execution_options(stream_results=True)).scalars()
+                    # Keep the indexed kind scan unsorted. Sorting tens of millions of rows
+                    # can delay the first result, making live progress stay at zero.
+                    result = s.execute(sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind).execution_options(stream_results=True)).scalars()
                     batch, batch_bytes, part, total = [], 0, 0, 0
                     for phone in result:
                         if cancel.is_set(): raise TimeoutError("导出超过 2 小时，数据库语句已超时")
