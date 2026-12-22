@@ -1,18 +1,22 @@
 """Administrator database and phone library backups."""
 import asyncio
+import logging
 import os
 import re
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
+from threading import Event
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 router = Router()
+logger = logging.getLogger(__name__)
 _uploads = {}
 _busy = False
 PART = re.compile(r"^daqing-([a-f0-9]{12})-(\d{5})-of-(\d{5})\.dqpart$")
@@ -73,88 +77,140 @@ async def full_export(event):
         _busy = False
         if 'folder' in locals(): await asyncio.to_thread(shutil.rmtree, folder, True)
 
+async def _edit_imdb_progress(status, text):
+    try:
+        await status.edit_text(text, parse_mode=None)
+    except TelegramAPIError:
+        # A failed status edit must not interrupt data delivery.
+        logger.warning("Could not update phone export status", exc_info=True)
+        return False
+    return True
+
+
 @router.callback_query(F.data == "admin:imdb_export")
 @router.message(Command("导出撞库数据"))
 async def imdb_export(event):
-    if not _admin(event.from_user.id):
-        if isinstance(event, CallbackQuery): await event.answer("没有权限", show_alert=True)
+    user = event.from_user
+    if not _admin(user.id):
+        if isinstance(event, CallbackQuery):
+            await event.answer("没有权限", show_alert=True)
         return
     msg = event.message if isinstance(event, CallbackQuery) else event
-    if isinstance(event, CallbackQuery): await event.answer()
-    from database import SessionLocal, PhoneProfile
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+
+    from database import SessionLocal, PhoneProfile, count_phone_profiles
     import sqlalchemy as sa
-    folder = Path(tempfile.mkdtemp(prefix="dq_imdb_export_"))
+
     loop = asyncio.get_running_loop()
-    cancel = __import__('threading').Event()
-    try:
-        status = await msg.answer("⏳ 正在按苹果、安卓分别导出，每段最多 19 MB；每段生成后立即发送…")
-        from database import count_phone_profiles
-        def get_totals():
-            with SessionLocal() as session: return count_phone_profiles(session)
-        totals_task = asyncio.create_task(asyncio.to_thread(get_totals))
-        totals = await _wait_with_progress(totals_task, status, "正在统计号码库总数")
-        progress = {'scanned': 0, 'sent_files': 0, 'sent_rows': 0, 'kind': '苹果'}
-        def export_and_send():
-            sent_files = 0
-            sent_rows = 0
-            current_kind = "苹果"
-            def send_status(text):
-                future = asyncio.run_coroutine_threadsafe(status.edit_text(text), loop)
-                try: future.result(timeout=30)
-                except Exception: pass
-            with SessionLocal() as s:
-                if s.bind is not None and s.bind.dialect.name == 'postgresql':
-                    s.execute(sa.text("SET statement_timeout = '7200000ms'"))
-                for kind, label in (("苹果", "apple"), ("安卓", "android")):
-                    current_kind = kind
-                    progress['kind'] = kind
-                    # Keep the indexed kind scan unsorted. Sorting tens of millions of rows
-                    # can delay the first result, making live progress stay at zero.
-                    result = s.execute(sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind).execution_options(stream_results=True)).scalars()
-                    batch, batch_bytes, part, total = [], 0, 0, 0
+    started = loop.time()
+    cancel = Event()
+    progress = {"scanned": 0, "sent": (0, 0), "stage": "统计号码总数"}
+    status = await msg.answer("⏳ 正在统计号码库总数，随后按苹果、安卓逐段发送。")
+    total = None
+
+    async def send_part(path):
+        if cancel.is_set():
+            raise TimeoutError("导出已结束")
+        await msg.bot.send_document(user.id, FSInputFile(str(path)), request_timeout=600)
+
+    def export_and_send():
+        limit = 19 * 1024 * 1024
+        with tempfile.TemporaryDirectory(prefix="dq_imdb_export_") as folder, SessionLocal() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(sa.text("SET LOCAL statement_timeout = '7200000ms'"))
+
+            def deliver(kind, label, part, batch, batch_bytes):
+                if cancel.is_set():
+                    raise TimeoutError("导出已结束")
+                path = Path(folder) / f"imdb-{label}-{part:04d}.txt"
+                path.write_bytes(batch)
+                progress["stage"] = f"发送{kind}第 {part} 段（{batch_bytes / 1024**2:.1f} MB）"
+                future = asyncio.run_coroutine_threadsafe(send_part(path), loop)
+                try:
+                    future.result(timeout=660)
+                except TimeoutError:
+                    future.cancel()
+                    raise TimeoutError(f"发送{kind}第 {part} 段超时") from None
+                files, rows = progress["sent"]
+                progress["sent"] = (files + 1, rows + batch.count(b"\n"))
+                path.unlink()
+
+            for kind, label in (("苹果", "apple"), ("安卓", "android")):
+                if cancel.is_set():
+                    raise TimeoutError("导出已结束")
+                progress["stage"] = f"读取{kind}号码"
+                query = sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind)
+                result = session.execute(query.execution_options(yield_per=2000)).scalars()
+                part = 1
+                batch = bytearray()
+                try:
                     for phone in result:
-                        if cancel.is_set(): raise TimeoutError("导出超过 2 小时，数据库语句已超时")
-                        line = phone + "\n"
-                        line_bytes = len(line.encode("utf-8"))
-                        if batch and batch_bytes + line_bytes > 19 * 1024 * 1024:
+                        if cancel.is_set():
+                            raise TimeoutError("导出已结束")
+                        line = (phone + "\n").encode("utf-8")
+                        if len(batch) + len(line) > limit:
+                            deliver(kind, label, part, batch, len(batch))
                             part += 1
-                            p = folder / f"imdb-{label}-{part:04d}.txt"
-                            p.write_text("".join(batch), encoding="utf-8")
-                            fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop)
-                            fut.result(timeout=660)
-                            p.unlink(missing_ok=True)
-                            sent_files += 1; sent_rows += len(batch); batch.clear(); batch_bytes = 0
-                            progress['sent_files'] = sent_files; progress['sent_rows'] = sent_rows
-                            send_status(f"⏳ 撞库库仍在导出，已发送 {sent_files} 段、{sent_rows:,} 条；当前正在处理{kind}号码。每段不超过 19 MB。")
-                        batch.append(line); batch_bytes += line_bytes; total += 1
-                        progress['scanned'] += 1
-                    if batch:
-                        part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("".join(batch), encoding="utf-8")
-                        fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop); fut.result(timeout=660); p.unlink(missing_ok=True)
-                        sent_files += 1; sent_rows += len(batch)
-                        progress['sent_files'] = sent_files; progress['sent_rows'] = sent_rows
-                    if total == 0:
-                        p = folder / f"imdb-{label}-0001.txt"; p.write_text("", encoding="utf-8"); fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop); fut.result(timeout=660); p.unlink(missing_ok=True); sent_files += 1
-            return sent_files, sent_rows
-        task = asyncio.create_task(asyncio.to_thread(export_and_send))
-        started = asyncio.get_running_loop().time()
-        while not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=5)
-            except asyncio.TimeoutError:
-                elapsed = int(asyncio.get_running_loop().time() - started)
-                total = max(1, totals['total']); scanned = progress['scanned']
-                pct = min(99, scanned * 100 // total)
-                bar = '█' * (pct // 10) + '░' * (10 - pct // 10)
-                minutes, seconds = divmod(elapsed, 60)
-                await status.edit_text(f"📤 撞库号码库真实进度\n\n{bar} {pct}%\n正在处理：{progress['kind']}\n已扫描：{scanned:,} / {total:,}\n已发送：{progress['sent_rows']:,} 条，{progress['sent_files']} 段\n用时：{minutes} 分 {seconds} 秒\n每段最多 19 MB，完成一段立即发送。")
-                if elapsed >= EXPORT_TIMEOUT:
-                    cancel.set()
-                    raise TimeoutError("导出超过 2 小时，请检查数据库与网络后重试。")
-        sent_files, sent_rows = task.result()
-        await status.edit_text(f"✅ 撞库数据导出发送完成，共 {sent_files} 段、{sent_rows:,} 条；每段不超过 19 MB。")
-    except Exception as exc: await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
-    finally: await asyncio.to_thread(shutil.rmtree, folder, True)
+                            batch.clear()
+                            progress["stage"] = f"读取{kind}号码"
+                        batch.extend(line)
+                        progress["scanned"] += 1
+                finally:
+                    result.close()
+                if batch:
+                    deliver(kind, label, part, batch, len(batch))
+
+    def get_totals():
+        with SessionLocal() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(sa.text("SET LOCAL statement_timeout = '7200000ms'"))
+            return count_phone_profiles(session)["total"]
+
+    async def wait_for_phase(worker):
+        task = asyncio.create_task(asyncio.to_thread(worker))
+        try:
+            while True:
+                remaining = EXPORT_TIMEOUT - (loop.time() - started)
+                if remaining <= 0:
+                    raise TimeoutError("导出超过 2 小时")
+                done, _ = await asyncio.wait({task}, timeout=min(5, remaining))
+                if done:
+                    return task.result()
+
+                scanned = progress["scanned"]
+                files, rows = progress["sent"]
+                minutes, seconds = divmod(int(loop.time() - started), 60)
+                lines = ["📤 撞库号码库导出中", f"阶段：{progress['stage']}"]
+                if total is not None and total > 0:
+                    percent = min(99.9, scanned * 100 / total)
+                    filled = int(percent // 10)
+                    bar = "█" * filled + "░" * (10 - filled)
+                    lines.extend((f"{bar} {percent:.1f}%", f"已扫描：{scanned:,} / {total:,} 条"))
+                lines.extend((f"已发送：{files} 段、{rows:,} 条", f"用时：{minutes} 分 {seconds} 秒"))
+                await _edit_imdb_progress(status, "\n".join(lines))
+        finally:
+            if not task.done():
+                cancel.set()
+                task.add_done_callback(_consume_export_result)
+
+    try:
+        total = await wait_for_phase(get_totals)
+        await wait_for_phase(export_and_send)
+    except Exception as exc:
+        logger.exception("Phone library export failed")
+        files, rows = progress["sent"]
+        summary = f"⚠️ 撞库数据导出中断。已发送 {files} 段、{rows:,} 条。\n{str(exc)[:240]}"
+    else:
+        files, rows = progress["sent"]
+        summary = f"✅ 撞库数据导出完成 100%\n已发送 {files} 段、{rows:,} 条。每段最多 19 MB。"
+    if not await _edit_imdb_progress(status, summary):
+        await msg.answer(summary, parse_mode=None)
+
+
+def _consume_export_result(task):
+    if not task.cancelled():
+        task.exception()
 
 @router.callback_query(F.data == "admin:full_import")
 @router.message(Command("导入全部数据"))
