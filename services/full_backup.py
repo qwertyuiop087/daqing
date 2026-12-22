@@ -47,7 +47,7 @@ def export_database(engine, path):
             manifest = {'format': FORMAT, 'created_at': dt.datetime.now(dt.timezone.utc).isoformat(),
                         'schema': schema(meta), 'tables': {}}
             with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-            for i, table in enumerate(t for t in meta.sorted_tables if t.name not in EXCLUDED_TABLES):
+                for i, table in enumerate(t for t in meta.sorted_tables if t.name not in EXCLUDED_TABLES):
                     member = f'tables/{i}.jsonl'
                     count = 0
                     digest = hashlib.sha256()
