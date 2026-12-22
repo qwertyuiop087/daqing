@@ -45,6 +45,7 @@ from database import (
 )
 from states import AdminStates, WashStates
 from services import im_prewash, wash_history
+from services import full_backup
 from utils.dali_client import get_client
 from utils.helpers import cleanup_state, get_workdir
 from utils.keyboards import cancel_kb, menu_kb

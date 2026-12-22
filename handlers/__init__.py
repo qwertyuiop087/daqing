@@ -4,6 +4,7 @@ from aiogram import Dispatcher
 from handlers import (
     add_area_code,
     buy,
+    backup,
     classify,
     cut_by_phone,
     dedup,
@@ -49,5 +50,6 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(sort.router)
     dp.include_router(plate.router)
     dp.include_router(xlsx_convert.router)
+    dp.include_router(backup.router)
     # wash 路由放最后，避免通用文件 handler 拦截其他功能的文件
     dp.include_router(wash.router)

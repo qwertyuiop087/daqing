@@ -1,0 +1,165 @@
+"""Administrator database and phone library backups."""
+import asyncio
+import os
+import re
+import shutil
+import tempfile
+import uuid
+from pathlib import Path
+
+from aiogram import F, Router
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, FSInputFile, Message
+
+router = Router()
+_uploads = {}
+_busy = False
+PART = re.compile(r"^daqing-([a-f0-9]{12})-(\d{5})-of-(\d{5})\.dqpart$")
+
+def _admin(uid):
+    from utils.roles import is_admin
+    return bool(uid and is_admin(uid))
+
+async def _send_parts(bot, chat_id, paths, caption):
+    await bot.send_message(chat_id, caption)
+    for p in paths:
+        await bot.send_document(chat_id, FSInputFile(str(p)), request_timeout=600)
+
+@router.callback_query(F.data == "admin:full_export")
+@router.message(Command("导出全部数据"))
+async def full_export(event):
+    global _busy
+    user = event.from_user
+    if not _admin(user.id):
+        if isinstance(event, CallbackQuery): await event.answer("没有权限", show_alert=True)
+        return
+    if _busy:
+        if isinstance(event, CallbackQuery): await event.answer("已有备份任务运行中", show_alert=True)
+        else: await event.answer("已有备份任务运行中")
+        return
+    _busy = True
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    try:
+        if isinstance(event, CallbackQuery): await event.answer()
+        status = await msg.answer("⏳ 正在流式导出全部数据库数据…")
+        from database import engine
+        from services.full_backup import export_database, split_archive
+        folder = Path(tempfile.mkdtemp(prefix="dq_backup_"))
+        archive = folder / "database.dqbackup"
+        manifest = await asyncio.to_thread(export_database, engine, archive)
+        token = uuid.uuid4().hex[:12]
+        parts = await asyncio.to_thread(lambda: list(split_archive(archive, folder, token)))
+        await status.edit_text(f"✅ 数据库备份完成，共 {sum(x['rows'] for x in manifest['tables'].values()):,} 条记录，分 {len(parts)} 段发送。")
+        await _send_parts(msg.bot, user.id, parts, "💾 全部数据备份分卷，请保存全部文件后再导入。")
+    except Exception as exc:
+        await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
+    finally:
+        _busy = False
+        if 'folder' in locals(): await asyncio.to_thread(shutil.rmtree, folder, True)
+
+@router.callback_query(F.data == "admin:imdb_export")
+@router.message(Command("导出撞库数据"))
+async def imdb_export(event):
+    if not _admin(event.from_user.id):
+        if isinstance(event, CallbackQuery): await event.answer("没有权限", show_alert=True)
+        return
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    if isinstance(event, CallbackQuery): await event.answer()
+    from database import SessionLocal, PhoneProfile
+    import sqlalchemy as sa
+    folder = Path(tempfile.mkdtemp(prefix="dq_imdb_export_"))
+    try:
+        status = await msg.answer("⏳ 正在按苹果、安卓分段导出号码库…")
+        def export():
+            files = []
+            with SessionLocal() as s:
+                for kind, label in (("苹果", "apple"), ("安卓", "android")):
+                    result = s.execute(sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind).order_by(PhoneProfile.phone).execution_options(stream_results=True)).scalars()
+                    batch, part, total = [], 0, 0
+                    for phone in result:
+                        batch.append(phone); total += 1
+                        if len(batch) == 200000:
+                            part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("\n".join(batch)+"\n", encoding="utf-8"); files.append(p); batch.clear()
+                    if batch:
+                        part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("\n".join(batch)+"\n", encoding="utf-8"); files.append(p)
+                    if total == 0:
+                        p = folder / f"imdb-{label}-0001.txt"; p.write_text("", encoding="utf-8"); files.append(p)
+            return files
+        files = await asyncio.to_thread(export)
+        await status.edit_text(f"✅ 撞库数据已分段导出，共 {len(files)} 个文件，每段最多 20 万条。")
+        await _send_parts(msg.bot, event.from_user.id, files, "📤 撞库号码库分段文件")
+    except Exception as exc: await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
+    finally: await asyncio.to_thread(shutil.rmtree, folder, True)
+
+@router.callback_query(F.data == "admin:full_import")
+@router.message(Command("导入全部数据"))
+async def full_import_start(event, state: FSMContext):
+    if not _admin(event.from_user.id):
+        if isinstance(event, CallbackQuery): await event.answer("没有权限", show_alert=True)
+        return
+    if isinstance(event, CallbackQuery): await event.answer()
+    await state.set_state("AdminStates:full_import")
+    await state.update_data(full_backup_parts=[])
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    await msg.answer("📥 请上传完整数据备份的全部 .dqpart 分卷，可一次多选或逐个发送。全部发完后发送 /完成备份。导入将完整覆盖现有数据库。")
+
+@router.message(Command("完成备份"))
+async def full_import_done(message: Message, state: FSMContext):
+    if not _admin(message.from_user.id) or await state.get_state() != "AdminStates:full_import": return
+    data = await state.get_data(); names = data.get("full_backup_parts", [])
+    groups = {}
+    for name in names:
+        m = PART.match(Path(name).name)
+        if m: groups.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3)), name))
+    valid = [(k,v) for k,v in groups.items() if len(v)==v[0][1] and sorted(x[0] for x in v)==list(range(1,v[0][1]+1))]
+    if len(valid) != 1:
+        await message.answer("⚠️ 分卷不完整或混有多份备份，请补齐后再发 /完成备份。"); return
+    token, parts = valid[0]; folder = Path(tempfile.mkdtemp(prefix="dq_restore_")); archive=folder/'database.dqbackup'
+    try:
+        with archive.open('wb') as out:
+            for _,_,p in sorted(parts):
+                with open(p,'rb') as f: shutil.copyfileobj(f,out,1024*1024)
+        from database import engine
+        from services.full_backup import inspect_backup, export_database, restore_database
+        manifest=await asyncio.to_thread(inspect_backup,engine,archive)
+        await message.answer(f"✅ 备份校验通过：{sum(v['rows'] for v in manifest['tables'].values()):,} 条记录。正在恢复前备份当前数据库…")
+        safety=folder/'before_restore.dqbackup'
+        await asyncio.to_thread(export_database,engine,safety)
+        safety_parts=await asyncio.to_thread(lambda:list(__import__('services.full_backup',fromlist=['split_archive']).split_archive(safety,folder,uuid.uuid4().hex[:12])))
+        await _send_parts(message.bot,message.from_user.id,safety_parts,"🛟 这是覆盖恢复前自动生成的当前数据库备份，请保存好这些分卷。")
+        status=await message.answer("⚠️ 即将完整覆盖现有数据，请再次确认。恢复期间数据库表会暂时锁定。",reply_markup=__import__('aiogram').types.InlineKeyboardMarkup(inline_keyboard=[[__import__('aiogram').types.InlineKeyboardButton(text='确认覆盖恢复',callback_data='admin:full_restore:'+token)],[__import__('aiogram').types.InlineKeyboardButton(text='取消',callback_data='admin:full_restore_cancel')]]))
+        _uploads[token]={'archive':str(archive),'safety':str(safety),'owner':message.from_user.id,'folder':str(folder),'message':status.message_id}
+    except Exception as exc:
+        await message.answer(f"⚠️ 备份校验失败，当前数据库未修改：{str(exc)[:300]}")
+        await asyncio.to_thread(shutil.rmtree,folder,True)
+
+@router.message(F.document)
+async def collect_backup_part(message: Message, state: FSMContext):
+    if not _admin(message.from_user.id) or await state.get_state() != "AdminStates:full_import": return
+    name=message.document.file_name or ''
+    if not PART.match(Path(name).name): await message.answer("⚠️ 文件名不是可识别的 .dqpart 备份分卷。"); return
+    folder=Path(tempfile.mkdtemp(prefix='dq_upload_')); path=folder/Path(name).name
+    await message.bot.download(message.document,file=path)
+    data=await state.get_data(); parts=data.get('full_backup_parts',[]); parts.append(str(path)); await state.update_data(full_backup_parts=parts)
+    await message.answer(f"✅ 已收下分卷 {len(parts)}：{name}")
+
+@router.callback_query(F.data.startswith("admin:full_restore:"))
+async def full_restore(cq: CallbackQuery):
+    token=cq.data.rsplit(':',1)[-1]; item=_uploads.get(token)
+    if not item or cq.from_user.id != item['owner'] or not _admin(cq.from_user.id): await cq.answer('无效或已过期',show_alert=True); return
+    await cq.answer('正在恢复')
+    await cq.message.edit_text('⏳ 正在完整覆盖恢复数据库，请勿重启机器人…')
+    try:
+        from database import engine
+        from services.full_backup import restore_database
+        manifest=await asyncio.to_thread(restore_database,engine,item['archive'])
+        await cq.message.edit_text(f"✅ 全部数据恢复完成，共 {sum(v['rows'] for v in manifest['tables'].values()):,} 条记录。恢复前备份已保存在服务器临时目录，建议立即下载保存。")
+    except Exception as exc:
+        await cq.message.edit_text(f"⚠️ 恢复失败，数据库事务已回滚：{str(exc)[:300]}。恢复前备份：{Path(item['safety']).name}")
+    finally:
+        _uploads.pop(token,None)
+
+@router.callback_query(F.data == 'admin:full_restore_cancel')
+async def full_restore_cancel(cq: CallbackQuery):
+    await cq.answer('已取消'); await cq.message.edit_text('已取消，数据库未修改。')

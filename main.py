@@ -37,6 +37,7 @@ from database import (
 )
 from handlers import register_all_routers
 from utils.dali_client import get_client
+from utils.file_sessions import FileSessionCleanup
 from utils.pay_credit import credit_order
 
 logging.basicConfig(level=logging.INFO)
@@ -427,8 +428,8 @@ def _cleanup_stale_config_keys() -> None:
             logging.info("🧹 已清理 %d 条过期空号检测映射", removed)
 
 
-def _cleanup_stale_tempdirs() -> None:
-    """删除系统临时目录里 24 小时前的 bot_ 工作目录（用户操作中断留下的）。"""
+def _cleanup_stale_tempdirs(managed_workdirs: set[str] | None = None) -> None:
+    """删除超过保留时间的孤立工作目录。"""
     import shutil
     import tempfile
 
@@ -440,7 +441,7 @@ def _cleanup_stale_tempdirs() -> None:
             if not name.startswith("bot_"):
                 continue
             p = os.path.join(root, name)
-            if not os.path.isdir(p):
+            if p in (managed_workdirs or ()) or not os.path.isdir(p):
                 continue
             try:
                 if os.path.getmtime(p) < cutoff:
@@ -454,12 +455,12 @@ def _cleanup_stale_tempdirs() -> None:
         logging.info("🧹 已清理 %d 个废弃临时目录", removed)
 
 
-async def start_temp_cleanup() -> None:
-    """每小时清理一次：废弃临时目录 + 过期的空号检测映射。"""
+async def start_temp_cleanup(file_sessions: FileSessionCleanup) -> None:
+    """定期清理孤立临时目录和过期的空号检测映射。"""
     while True:
         # 先清一次再睡：重启那一刻就把上次留下的垃圾收掉，避免磁盘被历史文件占满
         try:
-            await asyncio.to_thread(_cleanup_stale_tempdirs)
+            await asyncio.to_thread(_cleanup_stale_tempdirs, file_sessions.managed_workdirs())
         except Exception as e:
             logging.warning("⚠️ 临时目录清理异常：%s", e)
         try:
@@ -1470,7 +1471,10 @@ async def main() -> None:
     except Exception as e:
         logging.warning("返佣默认值迁移失败：%s", e)
 
-    dp = Dispatcher(storage=MemoryStorage())
+    storage = MemoryStorage()
+    dp = Dispatcher(storage=storage)
+    file_sessions = FileSessionCleanup(storage, idle_seconds=TEMP_KEEP_SECONDS)
+    dp.update.outer_middleware(file_sessions)
     register_all_routers(dp)
 
     # 管理员自检命令：/diag（一条命令看完 Telegram/DB/小号/磁盘）
@@ -1524,8 +1528,8 @@ async def main() -> None:
     # 启动支付自动到账轮询（本文件自带，不依赖额外文件）
     asyncio.create_task(start_auto_credit(bot))
 
-    # 启动废弃临时目录清理（每小时一次，删除 24 小时前的）
-    asyncio.create_task(start_temp_cleanup())
+    asyncio.create_task(file_sessions.run())
+    asyncio.create_task(start_temp_cleanup(file_sessions))
 
     # 启动超时退款通知补发（退款在数据库层静默发生，这里负责告知用户）
     asyncio.create_task(start_refund_notices(bot))

@@ -273,7 +273,7 @@ async def _finish_split_with_prefix(event, state: FSMContext, prefix: str):
             f.write(chunk)
         paths.append((p, fname))
 
-    await state.update_data(chunk_paths=paths, final_stem=final_stem)
+    await state.update_data(chunk_paths=paths, final_stem=final_stem, chunks=[])
 
     # 切出来的单份超过 19MB 时要提醒：Telegram 只允许机器人下载 20MB 以内
     # （正好 20.0MB 会被拒），这种大份传回来洗数据/合并都会被拒收。
