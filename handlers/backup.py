@@ -28,9 +28,7 @@ async def _wait_with_progress(task, status, label):
             if elapsed >= EXPORT_TIMEOUT:
                 raise TimeoutError(f"导出超过 {EXPORT_TIMEOUT // 3600} 小时，已停止等待。请检查数据库和服务器负载后重试。")
             minutes, seconds = divmod(elapsed, 60)
-            phase = (elapsed // 5) % 10
-            bar = '█' * phase + '▶' + '░' * (9 - phase)
-            await status.edit_text(f"📤 {label}中`n`n{bar}`n已运行 {minutes} 分 {seconds} 秒`n每 15 秒刷新一次，请勿重复点击。")
+            await status.edit_text(f"⏳ {label}仍在处理，已运行 {minutes} 分 {seconds} 秒。")
     return task.result()
 
 def _admin(uid):
@@ -90,6 +88,12 @@ async def imdb_export(event):
     cancel = __import__('threading').Event()
     try:
         status = await msg.answer("⏳ 正在按苹果、安卓分别导出，每段最多 19 MB；每段生成后立即发送…")
+        from database import count_phone_profiles
+        def get_totals():
+            with SessionLocal() as session: return count_phone_profiles(session)
+        totals_task = asyncio.create_task(asyncio.to_thread(get_totals))
+        totals = await _wait_with_progress(totals_task, status, "正在统计号码库总数")
+        progress = {'scanned': 0, 'sent_files': 0, 'sent_rows': 0, 'kind': '苹果'}
         def export_and_send():
             sent_files = 0
             sent_rows = 0
@@ -103,6 +107,7 @@ async def imdb_export(event):
                     s.execute(sa.text("SET statement_timeout = '7200000ms'"))
                 for kind, label in (("苹果", "apple"), ("安卓", "android")):
                     current_kind = kind
+                    progress['kind'] = kind
                     result = s.execute(sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind).order_by(PhoneProfile.phone).execution_options(stream_results=True)).scalars()
                     batch, batch_bytes, part, total = [], 0, 0, 0
                     for phone in result:
@@ -117,21 +122,34 @@ async def imdb_export(event):
                             fut.result(timeout=660)
                             p.unlink(missing_ok=True)
                             sent_files += 1; sent_rows += len(batch); batch.clear(); batch_bytes = 0
+                            progress['sent_files'] = sent_files; progress['sent_rows'] = sent_rows
                             send_status(f"⏳ 撞库库仍在导出，已发送 {sent_files} 段、{sent_rows:,} 条；当前正在处理{kind}号码。每段不超过 19 MB。")
                         batch.append(line); batch_bytes += line_bytes; total += 1
+                        progress['scanned'] += 1
                     if batch:
                         part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("".join(batch), encoding="utf-8")
                         fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop); fut.result(timeout=660); p.unlink(missing_ok=True)
                         sent_files += 1; sent_rows += len(batch)
+                        progress['sent_files'] = sent_files; progress['sent_rows'] = sent_rows
                     if total == 0:
                         p = folder / f"imdb-{label}-0001.txt"; p.write_text("", encoding="utf-8"); fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop); fut.result(timeout=660); p.unlink(missing_ok=True); sent_files += 1
             return sent_files, sent_rows
         task = asyncio.create_task(asyncio.to_thread(export_and_send))
-        try:
-            sent_files, sent_rows = await _wait_with_progress(task, status, "撞库号码库导出并逐段发送")
-        except TimeoutError:
-            cancel.set()
-            raise
+        started = asyncio.get_running_loop().time()
+        while not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5)
+            except asyncio.TimeoutError:
+                elapsed = int(asyncio.get_running_loop().time() - started)
+                total = max(1, totals['total']); scanned = progress['scanned']
+                pct = min(99, scanned * 100 // total)
+                bar = '█' * (pct // 10) + '░' * (10 - pct // 10)
+                minutes, seconds = divmod(elapsed, 60)
+                await status.edit_text(f"📤 撞库号码库真实进度\n\n{bar} {pct}%\n正在处理：{progress['kind']}\n已扫描：{scanned:,} / {total:,}\n已发送：{progress['sent_rows']:,} 条，{progress['sent_files']} 段\n用时：{minutes} 分 {seconds} 秒\n每段最多 19 MB，完成一段立即发送。")
+                if elapsed >= EXPORT_TIMEOUT:
+                    cancel.set()
+                    raise TimeoutError("导出超过 2 小时，请检查数据库与网络后重试。")
+        sent_files, sent_rows = task.result()
         await status.edit_text(f"✅ 撞库数据导出发送完成，共 {sent_files} 段、{sent_rows:,} 条；每段不超过 19 MB。")
     except Exception as exc: await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
     finally: await asyncio.to_thread(shutil.rmtree, folder, True)
