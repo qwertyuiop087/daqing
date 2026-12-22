@@ -56,7 +56,7 @@ async def full_export(event):
     msg = event.message if isinstance(event, CallbackQuery) else event
     try:
         if isinstance(event, CallbackQuery): await event.answer()
-        status = await msg.answer("⏳ 正在流式导出全部数据库数据…")
+        status = await msg.answer("⏳ 正在导出用户、余额、会员、账单、订单、设置等业务数据…撞库号码库不包含在此备份中。")
         from database import engine
         from services.full_backup import export_database, split_archive
         folder = Path(tempfile.mkdtemp(prefix="dq_backup_"))
@@ -65,8 +65,8 @@ async def full_export(event):
         manifest = await _wait_with_progress(task, status, "正在流式导出全部数据")
         token = uuid.uuid4().hex[:12]
         parts = await asyncio.to_thread(lambda: list(split_archive(archive, folder, token)))
-        await status.edit_text(f"✅ 数据库备份完成，共 {sum(x['rows'] for x in manifest['tables'].values()):,} 条记录，分 {len(parts)} 段发送。")
-        await _send_parts(msg.bot, user.id, parts, "💾 全部数据备份分卷，请保存全部文件后再导入。")
+        await status.edit_text(f"✅ 业务数据备份完成，共 {sum(x['rows'] for x in manifest['tables'].values()):,} 条记录，分 {len(parts)} 段发送。")
+        await _send_parts(msg.bot, user.id, parts, "💾 业务数据备份分卷，请保存全部文件后再导入。撞库号码库请用「导出撞库数据」单独备份。")
     except Exception as exc:
         await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
     finally:
@@ -84,27 +84,53 @@ async def imdb_export(event):
     from database import SessionLocal, PhoneProfile
     import sqlalchemy as sa
     folder = Path(tempfile.mkdtemp(prefix="dq_imdb_export_"))
+    loop = asyncio.get_running_loop()
+    cancel = __import__('threading').Event()
     try:
-        status = await msg.answer("⏳ 正在按苹果、安卓分段导出号码库…")
-        def export():
-            files = []
+        status = await msg.answer("⏳ 正在按苹果、安卓分别导出，每段最多 19 MB；每段生成后立即发送…")
+        def export_and_send():
+            sent_files = 0
+            sent_rows = 0
+            current_kind = "苹果"
+            def send_status(text):
+                future = asyncio.run_coroutine_threadsafe(status.edit_text(text), loop)
+                try: future.result(timeout=30)
+                except Exception: pass
             with SessionLocal() as s:
+                if s.bind is not None and s.bind.dialect.name == 'postgresql':
+                    s.execute(sa.text("SET statement_timeout = '7200000ms'"))
                 for kind, label in (("苹果", "apple"), ("安卓", "android")):
+                    current_kind = kind
                     result = s.execute(sa.select(PhoneProfile.phone).where(PhoneProfile.kind == kind).order_by(PhoneProfile.phone).execution_options(stream_results=True)).scalars()
-                    batch, part, total = [], 0, 0
+                    batch, batch_bytes, part, total = [], 0, 0, 0
                     for phone in result:
-                        batch.append(phone); total += 1
-                        if len(batch) == 200000:
-                            part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("\n".join(batch)+"\n", encoding="utf-8"); files.append(p); batch.clear()
+                        if cancel.is_set(): raise TimeoutError("导出超过 2 小时，数据库语句已超时")
+                        line = phone + "\n"
+                        line_bytes = len(line.encode("utf-8"))
+                        if batch and batch_bytes + line_bytes > 19 * 1024 * 1024:
+                            part += 1
+                            p = folder / f"imdb-{label}-{part:04d}.txt"
+                            p.write_text("".join(batch), encoding="utf-8")
+                            fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop)
+                            fut.result(timeout=660)
+                            p.unlink(missing_ok=True)
+                            sent_files += 1; sent_rows += len(batch); batch.clear(); batch_bytes = 0
+                            send_status(f"⏳ 撞库库仍在导出，已发送 {sent_files} 段、{sent_rows:,} 条；当前正在处理{kind}号码。每段不超过 19 MB。")
+                        batch.append(line); batch_bytes += line_bytes; total += 1
                     if batch:
-                        part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("\n".join(batch)+"\n", encoding="utf-8"); files.append(p)
+                        part += 1; p = folder / f"imdb-{label}-{part:04d}.txt"; p.write_text("".join(batch), encoding="utf-8")
+                        fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop); fut.result(timeout=660); p.unlink(missing_ok=True)
+                        sent_files += 1; sent_rows += len(batch)
                     if total == 0:
-                        p = folder / f"imdb-{label}-0001.txt"; p.write_text("", encoding="utf-8"); files.append(p)
-            return files
-        task = asyncio.create_task(asyncio.to_thread(export))
-        files = await _wait_with_progress(task, status, "正在扫描并分段写出苹果、安卓号码")
-        await status.edit_text(f"✅ 撞库数据已分段导出，共 {len(files)} 个文件，每段最多 20 万条。")
-        await _send_parts(msg.bot, event.from_user.id, files, "📤 撞库号码库分段文件")
+                        p = folder / f"imdb-{label}-0001.txt"; p.write_text("", encoding="utf-8"); fut = asyncio.run_coroutine_threadsafe(msg.bot.send_document(event.from_user.id, FSInputFile(str(p)), request_timeout=600), loop); fut.result(timeout=660); p.unlink(missing_ok=True); sent_files += 1
+            return sent_files, sent_rows
+        task = asyncio.create_task(asyncio.to_thread(export_and_send))
+        try:
+            sent_files, sent_rows = await _wait_with_progress(task, status, "撞库号码库导出并逐段发送")
+        except TimeoutError:
+            cancel.set()
+            raise
+        await status.edit_text(f"✅ 撞库数据导出发送完成，共 {sent_files} 段、{sent_rows:,} 条；每段不超过 19 MB。")
     except Exception as exc: await msg.answer(f"⚠️ 导出失败：{str(exc)[:300]}")
     finally: await asyncio.to_thread(shutil.rmtree, folder, True)
 
@@ -118,7 +144,7 @@ async def full_import_start(event, state: FSMContext):
     await state.set_state("AdminStates:full_import")
     await state.update_data(full_backup_parts=[])
     msg = event.message if isinstance(event, CallbackQuery) else event
-    await msg.answer("📥 请上传完整数据备份的全部 .dqpart 分卷，可一次多选或逐个发送。全部发完后发送 /完成备份。导入将完整覆盖现有数据库。")
+    await msg.answer("📥 请上传完整数据备份的全部 .dqpart 分卷，可一次多选或逐个发送。全部发完后发送 /完成备份。导入会覆盖用户、余额、会员、账单、订单、设置等业务数据；撞库号码库会保留现状。")
 
 @router.message(Command("完成备份"))
 async def full_import_done(message: Message, state: FSMContext):
@@ -144,7 +170,7 @@ async def full_import_done(message: Message, state: FSMContext):
         await asyncio.to_thread(export_database,engine,safety)
         safety_parts=await asyncio.to_thread(lambda:list(__import__('services.full_backup',fromlist=['split_archive']).split_archive(safety,folder,uuid.uuid4().hex[:12])))
         await _send_parts(message.bot,message.from_user.id,safety_parts,"🛟 这是覆盖恢复前自动生成的当前数据库备份，请保存好这些分卷。")
-        status=await message.answer("⚠️ 即将完整覆盖现有数据，请再次确认。恢复期间数据库表会暂时锁定。",reply_markup=__import__('aiogram').types.InlineKeyboardMarkup(inline_keyboard=[[__import__('aiogram').types.InlineKeyboardButton(text='确认覆盖恢复',callback_data='admin:full_restore:'+token)],[__import__('aiogram').types.InlineKeyboardButton(text='取消',callback_data='admin:full_restore_cancel')]]))
+        status=await message.answer("⚠️ 即将覆盖全部机器人业务数据，撞库号码库将保留。恢复期间数据库表会暂时锁定。",reply_markup=__import__('aiogram').types.InlineKeyboardMarkup(inline_keyboard=[[__import__('aiogram').types.InlineKeyboardButton(text='确认覆盖恢复',callback_data='admin:full_restore:'+token)],[__import__('aiogram').types.InlineKeyboardButton(text='取消',callback_data='admin:full_restore_cancel')]]))
         _uploads[token]={'archive':str(archive),'safety':str(safety),'owner':message.from_user.id,'folder':str(folder),'message':status.message_id}
     except Exception as exc:
         await message.answer(f"⚠️ 备份校验失败，当前数据库未修改：{str(exc)[:300]}")
@@ -179,3 +205,4 @@ async def full_restore(cq: CallbackQuery):
 @router.callback_query(F.data == 'admin:full_restore_cancel')
 async def full_restore_cancel(cq: CallbackQuery):
     await cq.answer('已取消'); await cq.message.edit_text('已取消，数据库未修改。')
+

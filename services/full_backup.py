@@ -9,6 +9,8 @@ from sqlalchemy import MetaData, select, text, func
 
 PART_SIZE = 18 * 1024 * 1024
 FORMAT = 'daqing-database-v1'
+# The collision phone library has its own dedicated segmented export/import flow.
+EXCLUDED_TABLES = {'phone_profiles'}
 
 def encode(value):
     if isinstance(value, (dt.datetime, dt.date, dt.time)):
@@ -30,7 +32,8 @@ def decode(value):
     raise ValueError('unsupported backup value')
 
 def schema(meta):
-    return {t.name: [c.name for c in t.columns] for t in meta.sorted_tables}
+    return {t.name: [c.name for c in t.columns] for t in meta.sorted_tables
+            if t.name not in EXCLUDED_TABLES}
 
 def export_database(engine, path):
     with engine.connect() as conn:
@@ -44,7 +47,7 @@ def export_database(engine, path):
             manifest = {'format': FORMAT, 'created_at': dt.datetime.now(dt.timezone.utc).isoformat(),
                         'schema': schema(meta), 'tables': {}}
             with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-                for i, table in enumerate(meta.sorted_tables):
+            for i, table in enumerate(t for t in meta.sorted_tables if t.name not in EXCLUDED_TABLES):
                     member = f'tables/{i}.jsonl'
                     count = 0
                     digest = hashlib.sha256()
@@ -104,7 +107,7 @@ def restore_database(engine, path):
             conn.exec_driver_sql("SET LOCAL statement_timeout = '7200000ms'")
         meta = MetaData()
         meta.reflect(bind=conn)
-        tables = list(meta.sorted_tables)
+        tables = [t for t in meta.sorted_tables if t.name not in EXCLUDED_TABLES]
         quote = conn.dialect.identifier_preparer.quote
         if engine.dialect.name == 'postgresql':
             conn.exec_driver_sql("SET LOCAL lock_timeout = '30s'")
