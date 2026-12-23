@@ -1775,7 +1775,7 @@ async def admin_edit_drop_template_input(message: Message, state: FSMContext):
 # 所有可设置图标的按钮列表
 BTN_ICONS_LIST = [
     ("文件切割", "menu:split"),
-    ("号码拆包", "menu:cut"),
+    ("号码拆包与剔除", "menu:cut"),
     ("解压Zip提取TXT", "menu:zip"),
     ("批量重命名", "menu:rename"),
     ("号码转VCF", "menu:vcf"),

@@ -11,6 +11,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from states import (
     AddAreaCodeStates,
+    AdminStates,
     ClassifyStates,
     CutByPhoneStates,
     DedupStates,
@@ -18,6 +19,7 @@ from states import (
     ExtractStates,
     MergeStates,
     PhoneCheckStates,
+    PhoneSubtractStates,
     PlateStates,
     RenameStates,
     SortStates,
@@ -31,11 +33,16 @@ FILE_STATES = frozenset(
     state
     for group in (
         AddAreaCodeStates, ClassifyStates, CutByPhoneStates, DedupStates,
-        DoubleRowStates, ExtractStates, MergeStates, PhoneCheckStates, PlateStates,
+        DoubleRowStates, ExtractStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
         RenameStates, SortStates, SplitStates, VcfStates, XlsxStates, ZipStates,
     )
     for state in group.__all_states_names__
-)
+) | frozenset((
+    AdminStates.imdb_apple_delete_upload.state,
+    AdminStates.imdb_apple_delete_download.state,
+    AdminStates.imdb_apple_delete_confirm.state,
+    AdminStates.imdb_apple_delete_running.state,
+))
 
 
 class FileSessionCleanup(BaseMiddleware):

@@ -1,7 +1,9 @@
 """Restore classified exports without changing the stored phone keys."""
 import re
 
+from sqlalchemy import delete
 from database import PhoneProfile, SessionLocal, utcnow
+from services.phone_key import encode_phone, uses_bigint
 
 
 EXPORT_NAME = re.compile(r"imdb-(apple|android)-\d{4,}\.txt", re.IGNORECASE | re.ASCII)
@@ -61,3 +63,39 @@ def restore_phone_export(path, kind: str) -> int:
             if batch:
                 write_batch(batch)
     return total
+
+
+def delete_apple_phones_from_file(path) -> tuple[int, int]:
+    """Delete matching Apple rows only, rolling back the file on invalid input."""
+    submitted = removed = 0
+    with SessionLocal.begin() as session:
+        dialect = session.get_bind().dialect
+        batch_size = 300 if dialect.name == "sqlite" else BATCH_SIZE
+
+        def delete_batch(batch):
+            result = session.execute(delete(PhoneProfile).where(
+                PhoneProfile.kind == "苹果", PhoneProfile.phone.in_(batch),
+            ).execution_options(synchronize_session=False))
+            return result.rowcount
+
+        batch = set()
+        with open(path, encoding="utf-8-sig") as source:
+            for line_no, line in enumerate(source, start=1):
+                phone = line.strip()
+                if not phone:
+                    continue
+                if len(phone) > 20 or PHONE.fullmatch(phone) is None:
+                    raise ValueError(f"第 {line_no:,} 行不是单个号码。本次删除已撤销。")
+                if uses_bigint(dialect):
+                    try:
+                        encode_phone(phone)
+                    except ValueError as exc:
+                        raise ValueError(f"第 {line_no:,} 行超出号码库支持的范围。本次删除已撤销。") from exc
+                batch.add(phone)
+                submitted += 1
+                if len(batch) >= batch_size:
+                    removed += delete_batch(batch)
+                    batch.clear()
+        if batch:
+            removed += delete_batch(batch)
+    return submitted, removed

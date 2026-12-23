@@ -24,6 +24,13 @@ class CutByPhoneStates(StatesGroup):
     waiting_name = State()      # 等待输入自定义文件名
 
 
+class PhoneSubtractStates(StatesGroup):
+    waiting_source = State()
+    receiving_source = State()
+    waiting_exclusions = State()
+    processing = State()
+
+
 class RenameStates(StatesGroup):
     waiting_files = State()     # 等待上传多个 TXT
     waiting_name = State()      # 等待新文件名前缀
@@ -101,8 +108,11 @@ class AdminStates(StatesGroup):
     alt_login_step1 = State()   # 小号登录：输入手机号
     alt_login_step2 = State()   # 小号登录：输入验证码
     alt_login_step3 = State()   # 小号登录：输入两步验证密码
-    imdb_import = State()       # 撞库：等待上传历史号码库
     imdb_restore = State()      # 撞库：恢复按类别导出的分段文件
+    imdb_apple_delete_upload = State()
+    imdb_apple_delete_download = State()
+    imdb_apple_delete_confirm = State()
+    imdb_apple_delete_running = State()
     full_import = State()       # 上传全量数据库备份分卷
     wash_backfill = State()     # 洗数据历史苹果/安卓结果补录
     bind_drop_chat = State()    # 等待绑定掉落通知群

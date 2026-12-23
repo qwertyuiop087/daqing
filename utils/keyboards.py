@@ -95,7 +95,7 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     buttons = [
         ("文件切割", "menu:split"),
-        ("号码拆包", "menu:cut"),
+        ("号码拆包与剔除", "menu:cut"),
         ("解压Zip提取TXT", "menu:zip"),
         ("批量重命名", "menu:rename"),
         ("号码转VCF", "menu:vcf"),
@@ -305,6 +305,7 @@ def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
         ("🗑 清空撞库库", "admin:imdb_clear"),
         ("📤 导出撞库数据", "admin:imdb_export"),
         ("📥 恢复撞库数据", "admin:imdb_restore"),
+        ("🗑 删除苹果号码", "admin:imdb_apple_delete"),
         ("💾 导出全部数据", "admin:full_export"),
         ("📥 导入全部数据", "admin:full_import"),
         ("洗数据账单", "admin:wash_orders"),

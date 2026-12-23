@@ -2532,64 +2532,6 @@ def _profile_total() -> int:
     return n
 
 
-def _import_report(stat: dict) -> str:
-    return (
-        "✅ <b>导入完成</b>\n\n"
-        f"有效行：{stat['rows']:,}\n"
-        f"已写入：{stat['added']:,}（重复自动跳过）\n"
-        f"无法识别：{stat['bad']:,}\n\n"
-        f"库内号码总数：<b>{_profile_total():,}</b>"
-    )
-
-
-async def _import_from_url(message: Message, url: str) -> None:
-    """从链接导入（不受 Telegram 20MB 限制）。"""
-    import aiohttp
-    from services.file_ops import decode_bytes, read_file
-
-    max_bytes = 500 * 1024 * 1024
-    workdir = get_workdir(message.from_user.id)
-    path = os.path.join(workdir, "import_url.txt")
-    tip = await message.answer("⏳ 正在从链接下载（上限 500MB）…")
-
-    size = 0
-    try:
-        timeout = aiohttp.ClientTimeout(total=1800)
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.get(url) as resp:
-                if resp.status != 200:
-                    await tip.edit_text(f"⚠️ 下载失败：HTTP {resp.status}")
-                    return
-                with open(path, "wb") as fh:
-                    async for chunk in resp.content.iter_chunked(256 * 1024):
-                        size += len(chunk)
-                        if size > max_bytes:
-                            await tip.edit_text("⚠️ 文件超过 500MB，请拆分后再导入。")
-                            return
-                        fh.write(chunk)
-    except Exception as e:
-        await tip.edit_text(f"⚠️ 下载失败：{str(e)[:150]}")
-        return
-
-    await tip.edit_text(
-        f"⏳ 下载完成（{size / 1024 / 1024:.1f}MB），正在流式解析并写库，请稍等…"
-    )
-    try:
-        # 大文件不能整份读进内存（几百 MB 的字符串 + 行列表能顶到 GB 级）
-        stat = await asyncio.to_thread(_import_stream_into_db, path)
-    except Exception as e:
-        await tip.edit_text(f"⚠️ 导入失败：{str(e)[:150]}")
-        return
-    finally:
-        # 这份下载文件几百 MB，导完就没用了，立刻删掉别占卷
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-
-    await tip.edit_text(_import_report(stat), parse_mode="HTML")
-
-
 _WASH_BACKFILL_EXTS = {".txt", ".text", ".csv", ".log", ".dat"}
 _WASH_BACKFILL_LOCKS: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _WASH_BACKFILL_BATCH = 400
@@ -3052,37 +2994,6 @@ async def _receive_wash_backfill_file(message: Message, state: FSMContext, bot: 
     )
 
 
-@router.message(Command("导入库", "imdb_import"))
-async def imdb_import_cmd(message: Message, state: FSMContext):
-    """管理员：导入撞库号码库。支持直接发文件、或 /导入库 <链接>。"""
-    from utils.roles import is_admin
-
-    if not is_admin(message.from_user.id):
-        return
-
-    parts = (message.text or "").split(maxsplit=1)
-    arg = parts[1].strip() if len(parts) > 1 else ""
-    if arg.startswith(("http://", "https://")):
-        await _import_from_url(message, arg)
-        return
-
-    await state.set_state(AdminStates.imdb_import)
-    await message.answer(
-        "📥 <b>导入撞库号码库</b>\n\n"
-        "库里的号码<b>全部当作苹果号</b>，每行一个号码即可（带其它字段也行）。\n\n"
-        "<b>三种方式：</b>\n"
-        "1️⃣ 直接发文件（≤19MB，Telegram 限制，正好 20.0MB 会传不上去）\n"
-        "2️⃣ <code>/导入库 https://.../库.txt</code>（大文件走链接，≤500MB）\n"
-        "3️⃣ 分多次发文件，发完发 <code>/完成导入</code>\n\n"
-        "每行示例：\n"
-        "<code>13800138000</code>\n"
-        "<code>13800138000,蓝号</code>\n"
-        "<code>+8613900139000</code>\n\n"
-        "要清空整个库：<code>/清空库</code>（管理面板里也有「🗑 清空撞库库」按钮）",
-        reply_markup=cancel_kb(),
-    )
-
-
 @router.callback_query(F.data == "admin:imdb_restore")
 @router.message(Command("恢复撞库数据"))
 async def imdb_restore_start(event, state: FSMContext):
@@ -3162,8 +3073,6 @@ async def imdb_import_done(message: Message, state: FSMContext):
             await state.clear()
         await message.answer(f"✅ 恢复已结束。库内共 {counts['total']:,} 条（苹果 {counts['apple']:,} / 安卓 {counts['android']:,}）。")
         return
-    if await state.get_state() == AdminStates.imdb_import.state:
-        await cleanup_state(state)
     await message.answer(
         f"✅ 已结束导入。\n\n库内号码总数：<b>{_profile_total():,}</b>",
         parse_mode="HTML",
@@ -3481,7 +3390,7 @@ async def _imdb_clear_page() -> tuple:
         "清空以后：\n"
         "· 「🍎 苹果iM撞库」查不到任何号，会全部按安卓出结果；\n"
         "· 「🍎 苹果 iMessage」洗数据会暂时跳过本地预撞库，整份文件送群洗。\n\n"
-        "<b>删除不可恢复</b>，确认请点下面的按钮（要重新导入用 /导入库）。"
+        "<b>删除不可恢复</b>，确认请点下面的按钮（要重新导入用 /恢复撞库数据）。"
     )
     return (text, kb.as_markup())
 
@@ -3499,8 +3408,8 @@ async def _show_imdb_clear(target, cq: CallbackQuery | None = None) -> None:
     await target.answer(text, reply_markup=markup)
 
 
-@router.message(Command("清空库", "imdb_clear", "清空撞库库"))
-async def imdb_clear_cmd(message: Message, state: FSMContext):
+@router.message(Command("清空库"))
+async def imdb_clear_cmd(message: Message):
     """管理员：清空撞库号码库（走二次确认，不可恢复）。"""
     from utils.roles import is_admin
 
@@ -3511,9 +3420,6 @@ async def imdb_clear_cmd(message: Message, state: FSMContext):
             parse_mode="HTML",
         )
         return
-    # 正在导入文件时先结束那个会话，否则后续发的文件还会被当成导入
-    if await state.get_state() == AdminStates.imdb_import.state:
-        await cleanup_state(state)
     await _show_imdb_clear(message)
 
 
@@ -3597,86 +3503,7 @@ async def imdb_clear_confirm(cq: CallbackQuery):
         f"🗑 <b>撞库号码库已清空</b>\n\n共删除 <b>{removed:,}</b> 条。\n\n"
         "现在「苹果iM撞库」没有可查的号；苹果 iMessage 洗数据会自动跳过"
         "本地预撞库（整份送群洗）。\n"
-        "要重新导入用 /导入库。",
-    )
-
-
-@router.message(AdminStates.imdb_import, F.document)
-async def imdb_import_file(message: Message, state: FSMContext, bot: Bot):
-    from services.file_ops import decode_bytes, read_file, sanitize_filename
-    from utils.roles import is_admin
-
-    if not is_admin(message.from_user.id):
-        return
-    doc = message.document
-    if doc.file_size and doc.file_size > settings.MAX_FILE_SIZE:
-        await message.answer(
-            "⚠️ 文件超过 19MB（Telegram 只给机器人下载 20MB 以内），改用链接方式：\n"
-            "把文件传到任意直链后发 <code>/导入库 https://...</code>",
-            parse_mode="HTML",
-        )
-        return
-
-    workdir = get_workdir(message.from_user.id)
-    name = sanitize_filename(doc.file_name or "import.txt")
-    path = os.path.join(workdir, name)
-    size_mb = (doc.file_size or 0) / 1024 / 1024
-    lock = _import_lock()
-    if lock.locked():
-        tip = await message.answer(
-            f"⏳ 已有文件在导入，这个（{size_mb:.1f}MB）排队等待…"
-        )
-    else:
-        tip = await message.answer(f"⏳ 开始下载（{size_mb:.1f}MB）…")
-
-    async with lock:
-        await _do_import_file(message, bot, tip, doc, path, size_mb)
-
-
-async def _do_import_file(message, bot, tip, doc, path, size_mb) -> None:
-    """真正的导入逻辑，由 _import_lock 保证同一时间只跑一个。"""
-    from services.file_ops import decode_bytes, read_file
-
-    name = os.path.basename(path)
-
-
-    def _say(text: str) -> None:
-        """尽量编辑提示消息；失败就另发一条，保证用户看得到。"""
-        async def _run():
-            try:
-                await tip.edit_text(text, parse_mode="HTML")
-            except Exception:
-                try:
-                    await message.answer(text, parse_mode="HTML")
-                except Exception:
-                    pass
-        return _run()
-
-    try:
-        print(f"[imdb] 下载开始 {name} {size_mb:.1f}MB", flush=True)
-        file = await bot.get_file(doc.file_id)
-        await bot.download_file(file.file_path, destination=path, timeout=600)
-        print(f"[imdb] 下载完成 {name}", flush=True)
-    except Exception as e:
-        print(f"[imdb] 下载失败 {name}: {e}", flush=True)
-        await _say(f"⚠️ 下载失败：{str(e)[:150]}")
-        return
-
-    await _say(f"⏳ 下载完成（{size_mb:.1f}MB），正在流式解析并写库（内存只占一个批次）…")
-    try:
-        stat = await asyncio.to_thread(_import_stream_into_db, path)
-    except Exception as e:
-        print(f"[imdb] 解析/写库失败: {e}", flush=True)
-        await _say(f"⚠️ 解析失败：{str(e)[:150]}")
-        return
-
-    if not stat["rows"]:
-        await _say("⚠️ 这个文件里没有识别到手机号。")
-        return
-
-    await _say(
-        _import_report(stat)
-        + "\n\n（可以继续发文件；全部发完发 <code>/完成导入</code>）"
+        "要重新导入用 /恢复撞库数据。",
     )
 
 

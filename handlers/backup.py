@@ -13,7 +13,7 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from states import AdminStates
 
@@ -266,6 +266,119 @@ async def imdb_export(event):
 def _consume_export_result(task):
     if not task.cancelled():
         task.exception()
+
+
+@router.callback_query(F.data == "admin:imdb_apple_delete")
+@router.message(Command("删除苹果号码"))
+async def apple_delete_start(event, state: FSMContext):
+    from utils.helpers import cleanup_state, get_workdir
+    from utils.keyboards import cancel_kb
+
+    callback = isinstance(event, CallbackQuery)
+    if not _admin(event.from_user.id):
+        if callback:
+            await event.answer("没有权限。", show_alert=True)
+        return
+    if await state.get_state() == AdminStates.imdb_apple_delete_running.state:
+        if callback:
+            await event.answer("正在删除，请稍等。", show_alert=True)
+        else:
+            await event.answer("正在删除，请稍等。")
+        return
+    await cleanup_state(state)
+    await state.set_data({"workdir": get_workdir(event.from_user.id)})
+    await state.set_state(AdminStates.imdb_apple_delete_upload)
+    if callback:
+        await event.answer()
+    message = event.message if callback else event
+    await message.answer("请上传一份 TXT 名单，一行一个号码。确认后只删除号码库中标为苹果的匹配记录。",
+                         reply_markup=cancel_kb())
+
+
+def _apple_delete_keyboard(token):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="确认删除苹果号码", callback_data=f"admin:imdb_apple_apply:{token}")],
+        [InlineKeyboardButton(text="取消", callback_data="cancel")],
+    ])
+
+
+@router.message(AdminStates.imdb_apple_delete_upload, F.document)
+async def apple_delete_receive(message: Message, state: FSMContext):
+    from config import settings
+    from services.file_ops import sanitize_filename
+
+    if not _admin(message.from_user.id) or await state.get_state() != AdminStates.imdb_apple_delete_upload.state:
+        return
+    document = message.document
+    if document.file_size and document.file_size > settings.MAX_FILE_SIZE:
+        await message.answer(f"文件过大，单份最多 {settings.MAX_FILE_SIZE // 1024**2} MB。")
+        return
+    name = sanitize_filename(document.file_name or "号码.txt")
+    if not name.lower().endswith((".txt", ".text", ".log")):
+        await message.answer("请上传一行一个号码的 TXT 文本。")
+        return
+    data = await state.get_data()
+    workdir = data.get("workdir")
+    if not workdir:
+        await message.answer("请重新选择「删除苹果号码」。")
+        return
+    path = Path(workdir) / "apple-delete.txt"
+    await state.set_state(AdminStates.imdb_apple_delete_download)
+    try:
+        await message.bot.download(document, destination=path, timeout=120)
+        if not 0 < path.stat().st_size <= settings.MAX_FILE_SIZE:
+            raise ValueError("文件为空或超过上传大小限制")
+    except Exception:
+        path.unlink(missing_ok=True)
+        if (await state.get_data()).get("workdir") == workdir:
+            await state.set_state(AdminStates.imdb_apple_delete_upload)
+            await message.answer("⚠️ 文件未收齐、为空或过大，请重发一份 TXT 名单。")
+        return
+    if (await state.get_data()).get("workdir") != workdir:
+        return
+    token = uuid.uuid4().hex[:12]
+    await state.update_data(apple_delete_token=token)
+    await state.set_state(AdminStates.imdb_apple_delete_confirm)
+    await message.answer(f"已收到 {name}。确认后会删除匹配的苹果记录，安卓记录会保留。",
+                         parse_mode=None, reply_markup=_apple_delete_keyboard(token))
+
+
+@router.callback_query(F.data.startswith("admin:imdb_apple_apply:"))
+async def apple_delete_apply(cq: CallbackQuery, state: FSMContext):
+    from handlers.wash import _import_lock, _invalidate_profile_total
+    from services import im_prewash
+    from services.phone_restore import delete_apple_phones_from_file
+    from utils.helpers import cleanup_state
+
+    data = await state.get_data()
+    token = cq.data.rsplit(":", 1)[-1]
+    if (not _admin(cq.from_user.id) or await state.get_state() != AdminStates.imdb_apple_delete_confirm.state
+            or token != data.get("apple_delete_token")):
+        await cq.answer("这条确认已失效或没有权限。", show_alert=True)
+        return
+    await state.set_state(AdminStates.imdb_apple_delete_running)
+    await cq.answer("正在处理名单")
+    try:
+        async with _import_lock():
+            if (await state.get_data()).get("apple_delete_token") != token:
+                return
+            submitted, removed = await asyncio.to_thread(delete_apple_phones_from_file, Path(data["workdir"]) / "apple-delete.txt")
+    except UnicodeError:
+        await cq.message.answer("⚠️ 文件编码不正确，本次没有删除。请保存为 UTF-8 后重新上传。")
+    except ValueError as exc:
+        await cq.message.answer(f"⚠️ {exc}", parse_mode=None)
+    except Exception:
+        logger.exception("Apple number deletion failed")
+        await cq.message.answer("⚠️ 删除失败，本次数据库事务已回滚。")
+    else:
+        if removed:
+            im_prewash.invalidate_library_cache()
+            _invalidate_profile_total()
+        await cq.message.answer(f"✅ 已处理 {submitted:,} 行，实际删除 {removed:,} 条苹果号码。")
+    finally:
+        if (await state.get_data()).get("apple_delete_token") == token:
+            await cleanup_state(state)
+
 
 @router.callback_query(F.data == "admin:full_import")
 @router.message(Command("导入全部数据"))
