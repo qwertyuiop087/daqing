@@ -15,6 +15,8 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
+from states import AdminStates
+
 router = Router()
 logger = logging.getLogger(__name__)
 _uploads = {}
@@ -272,12 +274,12 @@ async def full_import_start(event, state: FSMContext):
         if isinstance(event, CallbackQuery): await event.answer("没有权限", show_alert=True)
         return
     if isinstance(event, CallbackQuery): await event.answer()
-    await state.set_state("AdminStates:full_import")
+    await state.set_state(AdminStates.full_import)
     await state.update_data(full_backup_parts=[])
     msg = event.message if isinstance(event, CallbackQuery) else event
     await msg.answer("📥 请上传完整数据备份的全部 .dqpart 分卷，可一次多选或逐个发送。全部发完后发送 /完成备份。导入会覆盖用户、余额、会员、账单、订单、设置等业务数据；撞库号码库会保留现状。")
 
-@router.message(Command("完成备份"))
+@router.message(AdminStates.full_import, Command("完成备份"))
 async def full_import_done(message: Message, state: FSMContext):
     if not _admin(message.from_user.id) or await state.get_state() != "AdminStates:full_import": return
     data = await state.get_data(); names = data.get("full_backup_parts", [])
@@ -285,8 +287,12 @@ async def full_import_done(message: Message, state: FSMContext):
     for name in names:
         m = PART.match(Path(name).name)
         if m: groups.setdefault(m.group(1), []).append((int(m.group(2)), int(m.group(3)), name))
-    valid = [(k,v) for k,v in groups.items() if len(v)==v[0][1] and sorted(x[0] for x in v)==list(range(1,v[0][1]+1))]
-    if len(valid) != 1:
+    valid = [
+        (key, parts) for key, parts in groups.items()
+        if all(total == len(parts) for _, total, _ in parts)
+        and sorted(index for index, _, _ in parts) == list(range(1, len(parts) + 1))
+    ]
+    if len(groups) != 1 or len(valid) != 1:
         await message.answer("⚠️ 分卷不完整或混有多份备份，请补齐后再发 /完成备份。"); return
     token, parts = valid[0]; folder = Path(tempfile.mkdtemp(prefix="dq_restore_")); archive=folder/'database.dqbackup'
     try:
@@ -307,15 +313,31 @@ async def full_import_done(message: Message, state: FSMContext):
         await message.answer(f"⚠️ 备份校验失败，当前数据库未修改：{str(exc)[:300]}")
         await asyncio.to_thread(shutil.rmtree,folder,True)
 
-@router.message(F.document)
+@router.message(AdminStates.full_import, F.document)
 async def collect_backup_part(message: Message, state: FSMContext):
-    if not _admin(message.from_user.id) or await state.get_state() != "AdminStates:full_import": return
-    name=message.document.file_name or ''
-    if not PART.match(Path(name).name): await message.answer("⚠️ 文件名不是可识别的 .dqpart 备份分卷。"); return
-    folder=Path(tempfile.mkdtemp(prefix='dq_upload_')); path=folder/Path(name).name
-    await message.bot.download(message.document,file=path)
-    data=await state.get_data(); parts=data.get('full_backup_parts',[]); parts.append(str(path)); await state.update_data(full_backup_parts=parts)
-    await message.answer(f"✅ 已收下分卷 {len(parts)}：{name}")
+    if not _admin(message.from_user.id):
+        return
+    name = Path(message.document.file_name or '').name
+    if not PART.fullmatch(name):
+        await message.answer("⚠️ 文件名不是可识别的 .dqpart 备份分卷。")
+        return
+    folder = Path(tempfile.mkdtemp(prefix='dq_upload_'))
+    path = folder / name
+    try:
+        await message.bot.download(message.document, destination=path, timeout=120)
+    except Exception:
+        logger.exception("Could not download backup part %s", name)
+        await asyncio.to_thread(shutil.rmtree, folder, True)
+        await message.answer(f"⚠️ 分卷 {name} 下载失败，请重新发送这一份。")
+        return
+    data = await state.get_data()
+    parts = data.get('full_backup_parts', [])
+    if await state.get_state() != AdminStates.full_import.state or any(Path(part).name == name for part in parts):
+        await asyncio.to_thread(shutil.rmtree, folder, True)
+        await message.answer(f"分卷 {name} 已接收或上传会话已结束。")
+        return
+    await state.update_data(full_backup_parts=[*parts, str(path)])
+    await message.answer(f"✅ 已收下分卷 {len(parts) + 1}：{name}")
 
 @router.callback_query(F.data.startswith("admin:full_restore:"))
 async def full_restore(cq: CallbackQuery):

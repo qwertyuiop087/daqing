@@ -77,7 +77,7 @@ def inspect_backup(engine, path):
         manifest = json.loads(z.read('manifest.json'))
         if manifest.get('format') != FORMAT or manifest.get('schema') != schema(meta):
             raise ValueError('备份版本或数据库表结构不一致，请使用相同代码版本恢复')
-        if set(manifest['tables']) != set(meta.tables):
+        if set(manifest['tables']) != set(manifest['schema']):
             raise ValueError('备份缺少数据表')
         members = [v['member'] for v in manifest['tables'].values()]
         if len(set(members)) != len(members) or sorted(z.namelist()) != sorted(['manifest.json', *members]):
