@@ -13,6 +13,7 @@ from sqlalchemy import delete as sa_delete, BigInteger, DateTime, Integer, Strin
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from config import settings
+from services.phone_key import PhoneKey, configure_phone_storage, encode_phone, uses_bigint
 
 
 def normalize_db_url(url: str) -> str:
@@ -202,7 +203,7 @@ class PhoneProfile(Base):
 
     __tablename__ = "phone_profiles"
 
-    phone: Mapped[str] = mapped_column(String(20), primary_key=True)
+    phone: Mapped[str] = mapped_column(PhoneKey(), primary_key=True)
     kind: Mapped[str] = mapped_column(String(8), index=True)  # 苹果 / 安卓
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
@@ -442,12 +443,25 @@ def lookup_phone_profiles(session, phones, on_progress=None, chunk: int | None =
     for i in range(0, total, step):
         part = uniq[i : i + step]
         if is_pg:
-            from sqlalchemy import text as _text
+            from sqlalchemy import any_, bindparam
+            from sqlalchemy.dialects.postgresql import ARRAY
 
-            rows = session.execute(
-                _text("SELECT phone, kind FROM phone_profiles WHERE phone = ANY(:arr)"),
-                {"arr": part},
-            )
+            if uses_bigint(session.bind.dialect):
+                # A key the numeric store cannot represent is a lookup miss.
+                valid = []
+                for phone in part:
+                    try:
+                        key = encode_phone(phone)
+                    except ValueError:
+                        continue
+                    valid.append(key)
+                key_type = BigInteger()
+            else:
+                valid = part
+                key_type = String(20)
+            array = bindparam("phones", type_=ARRAY(key_type))
+            stmt = select(PhoneProfile.phone, PhoneProfile.kind).where(PhoneProfile.phone == any_(array))
+            rows = session.execute(stmt, {"phones": valid})
             for phone, kind in rows:
                 result[str(phone)] = str(kind)
         else:
@@ -626,6 +640,7 @@ def init_db(max_retries: int = 10, retry_interval: float = 3.0) -> None:
     last_err = None
     for i in range(max_retries):
         try:
+            configure_phone_storage(engine)
             Base.metadata.create_all(engine)
             # 自动迁移：给老表加新字段
             _auto_migrate()

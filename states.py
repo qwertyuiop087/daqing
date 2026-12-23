@@ -102,6 +102,7 @@ class AdminStates(StatesGroup):
     alt_login_step2 = State()   # 小号登录：输入验证码
     alt_login_step3 = State()   # 小号登录：输入两步验证密码
     imdb_import = State()       # 撞库：等待上传历史号码库
+    imdb_restore = State()      # 撞库：恢复按类别导出的分段文件
     full_import = State()       # 上传全量数据库备份分卷
     wash_backfill = State()     # 洗数据历史苹果/安卓结果补录
     bind_drop_chat = State()    # 等待绑定掉落通知群

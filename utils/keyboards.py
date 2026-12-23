@@ -304,6 +304,7 @@ def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
         (switch_text, "admin:im_prewash"),
         ("🗑 清空撞库库", "admin:imdb_clear"),
         ("📤 导出撞库数据", "admin:imdb_export"),
+        ("📥 恢复撞库数据", "admin:imdb_restore"),
         ("💾 导出全部数据", "admin:full_export"),
         ("📥 导入全部数据", "admin:full_import"),
         ("洗数据账单", "admin:wash_orders"),

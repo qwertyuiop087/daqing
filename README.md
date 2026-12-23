@@ -161,3 +161,21 @@ python main.py
 * **文件太大？** 可通过环境变量调整：`MAX_FILE_SIZE_MB`、`MAX_ZIP_SIZE_MB`、`MAX_ZIP_BATCH_TOTAL_MB`、`MAX_ZIP_BATCH_TXT_FILES`、`MAX_PHONES`、`MAX_DOUBLE_ROW_PHONES`、`MAX_SPLIT_FILES`、`MAX_UPLOAD_FILES` 等。ZIP 整批解压量限制为 38–512MB，TXT 数量限制为每包上限至 5000 个。
 
 * **中文乱码？** 上传文件解码优先 UTF-8，自动回退 GBK；输出文件统一为 UTF-8。
+# PostgreSQL 号码库切换到 BIGINT
+
+新建 PostgreSQL 号码库直接使用 BIGINT。已有的文本号码库可以继续运行，部署新版代码不会自动重写旧库。SQLite 测试库继续使用文本号码。
+
+在有机器人 `DATABASE_URL` 的项目根目录运行预检：
+
+```sh
+python -m tools.migrate_phone_bigint
+```
+
+已有号码库需要迁移时，先保存单独导出的苹果和安卓号码库备份，再暂停连接这个数据库的机器人实例。在维护窗口运行：
+
+```sh
+python -m tools.migrate_phone_bigint --apply
+```
+
+脚本会在锁定号码表后再次检查每条号码，发现前导零、非标准格式或整数范围问题时回滚。类型转换会重写号码表及相关索引，期间需要额外磁盘空间。成功后启动新版机器人，再核对苹果和安卓数量。已经迁移的库无需重复执行。
+

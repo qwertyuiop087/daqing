@@ -3083,11 +3083,84 @@ async def imdb_import_cmd(message: Message, state: FSMContext):
     )
 
 
+@router.callback_query(F.data == "admin:imdb_restore")
+@router.message(Command("恢复撞库数据"))
+async def imdb_restore_start(event, state: FSMContext):
+    from utils.roles import is_admin
+
+    if not is_admin(event.from_user.id):
+        if isinstance(event, CallbackQuery):
+            await event.answer("没有权限。", show_alert=True)
+        return
+    message = event
+    if isinstance(event, CallbackQuery):
+        await event.answer()
+        message = event.message
+    await cleanup_state(state)
+    await state.set_state(AdminStates.imdb_restore)
+    await message.answer(
+        "📥 请上传之前导出的撞库 TXT 分段，保留原文件名。\n"
+        "imdb-apple-… → 苹果，imdb-android-… → 安卓。\n"
+        "每段单独恢复，库内同号会按文件类型更新。全部收到恢复成功提示后，发 /完成导入。",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.message(AdminStates.imdb_restore, F.document)
+async def imdb_restore_file(message: Message, state: FSMContext, bot: Bot):
+    import tempfile
+
+    from services.phone_restore import export_kind, restore_phone_export
+    from utils.roles import is_admin
+
+    if not is_admin(message.from_user.id):
+        return
+    doc = message.document
+    name = doc.file_name or ""
+    kind = export_kind(name)
+    if kind is None:
+        await message.answer("请上传原名为 imdb-apple-编号.txt 或 imdb-android-编号.txt 的导出文件。")
+        return
+    if doc.file_size and doc.file_size > 19 * 1024 * 1024:
+        await message.answer("该文件超过 19 MB，请上传原来的导出分段。")
+        return
+
+    lock = _import_lock()
+    notice = await message.answer(f"⏳ {name}：{'排队等待恢复' if lock.locked() else '准备恢复'}")
+    async with lock:
+        if await state.get_state() != AdminStates.imdb_restore.state:
+            await notice.edit_text(f"恢复会话已结束，请重新选择「恢复撞库数据」并发送 {name}。")
+            return
+        try:
+            with tempfile.TemporaryDirectory(prefix="dq_phone_restore_") as folder:
+                path = os.path.join(folder, name)
+                await bot.download(doc, destination=path, timeout=120)
+                count = await asyncio.to_thread(restore_phone_export, path, kind)
+        except Exception as exc:
+            await notice.edit_text(f"⚠️ {name} 恢复失败：{str(exc)[:200]}", parse_mode=None)
+            return
+        im_prewash.invalidate_library_cache()
+        _invalidate_profile_total()
+    await notice.edit_text(f"✅ {name} 已恢复为{kind}，共处理 {count:,} 条。")
+
+
 @router.message(Command("完成导入"))
 async def imdb_import_done(message: Message, state: FSMContext):
     from utils.roles import is_admin
 
     if not is_admin(message.from_user.id):
+        return
+    if await state.get_state() == AdminStates.imdb_restore.state:
+        from database import count_phone_profiles
+
+        def read_counts():
+            with SessionLocal() as session:
+                return count_phone_profiles(session)
+
+        async with _import_lock():
+            counts = await asyncio.to_thread(read_counts)
+            await state.clear()
+        await message.answer(f"✅ 恢复已结束。库内共 {counts['total']:,} 条（苹果 {counts['apple']:,} / 安卓 {counts['android']:,}）。")
         return
     if await state.get_state() == AdminStates.imdb_import.state:
         await cleanup_state(state)
