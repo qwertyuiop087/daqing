@@ -35,6 +35,30 @@ def schema(meta):
     return {t.name: [c.name for c in t.columns] for t in meta.sorted_tables
             if t.name not in EXCLUDED_TABLES}
 
+
+def _check_restore_schema(meta, backup_schema):
+    target = {table.name: table for table in meta.sorted_tables if table.name not in EXCLUDED_TABLES}
+    source = set(backup_schema) - EXCLUDED_TABLES
+    missing = set(target) - source
+    extra = source - set(target)
+    if missing:
+        raise ValueError(f"备份缺少业务表：{'、'.join(sorted(missing))}")
+    if extra:
+        raise ValueError(f"当前数据库缺少备份中的业务表：{'、'.join(sorted(extra))}")
+
+    for name, table in target.items():
+        columns = set(backup_schema[name])
+        unknown = columns - set(table.columns.keys())
+        if unknown:
+            raise ValueError(f"当前表 {name} 缺少备份字段：{'、'.join(sorted(unknown))}")
+        required = [
+            col.name for col in table.columns
+            if col.name not in columns and (col.primary_key or (not col.nullable and col.server_default is None))
+        ]
+        if required:
+            raise ValueError(f"备份表 {name} 缺少必填字段：{'、'.join(required)}")
+
+
 def export_database(engine, path):
     with engine.connect() as conn:
         if engine.dialect.name == 'postgresql':
@@ -75,14 +99,17 @@ def inspect_backup(engine, path):
         if z.getinfo('manifest.json').file_size > 1024 * 1024:
             raise ValueError('备份清单过大')
         manifest = json.loads(z.read('manifest.json'))
-        if manifest.get('format') != FORMAT or manifest.get('schema') != schema(meta):
-            raise ValueError('备份版本或数据库表结构不一致，请使用相同代码版本恢复')
+        if manifest.get('format') != FORMAT:
+            raise ValueError('无法识别备份格式，请使用机器人导出的 .dqpart 分卷')
         if set(manifest['tables']) != set(manifest['schema']):
             raise ValueError('备份缺少数据表')
+        _check_restore_schema(meta, manifest['schema'])
         members = [v['member'] for v in manifest['tables'].values()]
         if len(set(members)) != len(members) or sorted(z.namelist()) != sorted(['manifest.json', *members]):
             raise ValueError('备份文件清单不完整或存在重复')
         for name, item in manifest['tables'].items():
+            if name in EXCLUDED_TABLES:
+                continue
             digest = hashlib.sha256()
             count = 0
             with z.open(item['member']) as src:
@@ -96,6 +123,10 @@ def inspect_backup(engine, path):
                     count += 1
             if count != item['rows'] or digest.hexdigest() != item['sha256']:
                 raise ValueError('备份校验失败，请重新上传全部分卷')
+    # Legacy backups may include the phone library. Keep it outside business restores.
+    for name in EXCLUDED_TABLES:
+        manifest['schema'].pop(name, None)
+        manifest['tables'].pop(name, None)
     return manifest
 
 def restore_database(engine, path):
@@ -107,6 +138,7 @@ def restore_database(engine, path):
             conn.exec_driver_sql("SET LOCAL statement_timeout = '7200000ms'")
         meta = MetaData()
         meta.reflect(bind=conn)
+        _check_restore_schema(meta, manifest['schema'])
         tables = [t for t in meta.sorted_tables if t.name not in EXCLUDED_TABLES]
         quote = conn.dialect.identifier_preparer.quote
         if engine.dialect.name == 'postgresql':
