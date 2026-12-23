@@ -11,6 +11,7 @@ PART_SIZE = 18 * 1024 * 1024
 FORMAT = 'daqing-database-v1'
 # The collision phone library has its own dedicated segmented export/import flow.
 EXCLUDED_TABLES = {'phone_profiles'}
+LEGACY_ARCHIVE_TABLE = 'wash_archive'
 
 def encode(value):
     if isinstance(value, (dt.datetime, dt.date, dt.time)):
@@ -103,7 +104,13 @@ def inspect_backup(engine, path):
             raise ValueError('无法识别备份格式，请使用机器人导出的 .dqpart 分卷')
         if set(manifest['tables']) != set(manifest['schema']):
             raise ValueError('备份缺少数据表')
-        _check_restore_schema(meta, manifest['schema'])
+        restore_schema = manifest['schema'].copy()
+        ignore_empty_archive = LEGACY_ARCHIVE_TABLE in restore_schema and LEGACY_ARCHIVE_TABLE not in meta.tables
+        if ignore_empty_archive:
+            if manifest['tables'][LEGACY_ARCHIVE_TABLE]['rows'] != 0:
+                raise ValueError('备份含有洗数据归档记录（wash_archive），当前数据库没有这张表，无法无损恢复')
+            del restore_schema[LEGACY_ARCHIVE_TABLE]
+        _check_restore_schema(meta, restore_schema)
         members = [v['member'] for v in manifest['tables'].values()]
         if len(set(members)) != len(members) or sorted(z.namelist()) != sorted(['manifest.json', *members]):
             raise ValueError('备份文件清单不完整或存在重复')
@@ -123,6 +130,10 @@ def inspect_backup(engine, path):
                     count += 1
             if count != item['rows'] or digest.hexdigest() != item['sha256']:
                 raise ValueError('备份校验失败，请重新上传全部分卷')
+    # Only omit the obsolete archive after validating that its payload is empty.
+    if ignore_empty_archive:
+        del manifest['schema'][LEGACY_ARCHIVE_TABLE]
+        del manifest['tables'][LEGACY_ARCHIVE_TABLE]
     # Legacy backups may include the phone library. Keep it outside business restores.
     for name in EXCLUDED_TABLES:
         manifest['schema'].pop(name, None)
