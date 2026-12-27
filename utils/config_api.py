@@ -343,7 +343,9 @@ def get_wash_orders(session, limit: int = 100, type_filter: str = "", q: str = "
     """
     from sqlalchemy import func, or_, select
 
-    query = select(database.WashOrder).where(database.WashOrder.type.not_in(("image_zip_use", "image_zip_adj"))).order_by(database.WashOrder.id.desc())
+    query = select(database.WashOrder).where(
+        database.WashOrder.type.not_in(("image_zip_use", "image_zip_adj", "image_zip_usdt"))
+    ).order_by(database.WashOrder.id.desc())
 
     tf = (type_filter or "").strip()
     if tf in ("recharge", "deduct", "refund", "lottery", "image_zip"):

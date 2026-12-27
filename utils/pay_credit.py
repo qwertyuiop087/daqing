@@ -15,6 +15,10 @@ def credit_order(session, order, amount_usdt: float, rate: float, txid: str = ""
     if order is None or order.status == "paid":
         return None
 
+    from services import image_zip_payment
+    if image_zip_payment.is_image_order(order.order_id):
+        return image_zip_payment.credit_payment(session, order, amount_usdt, txid)
+
     from database import User, WashOrder, add_user_days, add_wash_balance, get_wash_balance
 
     # 实付金额校验：会员权益不能只看"渠道说已支付"，

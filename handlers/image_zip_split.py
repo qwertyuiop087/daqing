@@ -10,16 +10,19 @@ from pathlib import Path
 from secrets import token_hex
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import settings
-from services import image_zip_billing as billing, image_zip_split
+from database import SessionLocal
+from services import image_zip_billing as billing, image_zip_payment, image_zip_split
 from services.file_ops import sanitize_filename
 from states import AdminStates, ImageZipSplitStates as States
 from utils.helpers import cleanup_state, get_workdir, release_image_cache
 from utils.keyboards import cancel_kb
+from utils.payment_wake import wake_payment_loop
 from utils.roles import is_admin
 
 
@@ -91,7 +94,8 @@ async def my_image_credits(cq: CallbackQuery):
     lines = ["🎟 我的次数", f"剩余 {result['credits']:,} 次", "", categories[kind]]
     for row in result["records"]:
         change = f"{row['delta']:+,} 次" if row["delta"] is not None else "次数未知"
-        detail = f"¥{row['amount']:.2f}" if row["amount"] is not None else row["detail"]
+        detail = (row["detail"].partition(" · ")[2] or f"¥{row['amount']:.2f}"
+                  if row["amount"] is not None else row["detail"])
         lines.append(f"{row['time']} · {row['type']} {change} · {detail}")
     if not result["records"]:
         lines.append("暂无记录。")
@@ -245,7 +249,7 @@ async def image_shop(cq: CallbackQuery, state: FSMContext):
         rows.append([InlineKeyboardButton(text="充值洗数据余额", callback_data="wash:recharge")])
     rows.append([InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")])
     await cq.answer()
-    detail = "请选择套餐，费用从洗数据余额扣除。" if packages else "暂未开放购买，请联系管理员。"
+    detail = "请选择套餐，再选择支付方式。" if packages else "暂未开放购买，请联系管理员。"
     await cq.message.answer(f"剩余次数：{credits:,} 次｜洗数据余额：¥{balance:.2f}\n{detail}",
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -261,11 +265,15 @@ async def quote_image_package(cq: CallbackQuery, state: FSMContext):
     token = token_hex(12)
     await state.update_data(image_quote=(token, count, cents, time.monotonic() + 300))
     await cq.answer()
-    await cq.message.answer(f"购买 {count} 次会扣除 ¥{cents / 100:.2f} 洗数据余额。",
-                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                                [InlineKeyboardButton(text="确认购买", callback_data=f"imgzip:buy:{token}")],
-                                [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")],
-                            ]))
+    available = image_zip_payment.channels()
+    rows = [[InlineKeyboardButton(text=f"{label}支付 · USDT", callback_data=f"imgzip:pay:{channel}:{token}")]
+            for channel, label in image_zip_payment.CHANNEL_NAMES.items() if channel in available]
+    rows.extend([
+        [InlineKeyboardButton(text="洗数据余额支付", callback_data=f"imgzip:buy:{token}")],
+        [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")],
+    ])
+    await cq.message.answer(f"购买 {count} 次 · ¥{cents / 100:.2f}\n请选择支付方式。",
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("imgzip:buy:"))
@@ -275,7 +283,6 @@ async def buy_image_package(cq: CallbackQuery, state: FSMContext):
             or quote[3] < time.monotonic() or await state.get_state() in BUSY):
         await cq.answer("确认已过期或文件正在处理，请重新选择。", show_alert=True)
         return
-    await state.update_data(image_quote=None)
     await cq.answer()
     try:
         credits, balance = await asyncio.to_thread(billing.buy_package, cq.from_user.id, quote[1], quote[2], quote[0])
@@ -284,6 +291,90 @@ async def buy_image_package(cq: CallbackQuery, state: FSMContext):
         return
     await cq.message.answer(f"✅ 已购买 {quote[1]} 次，现有 {credits:,} 次。洗数据余额 ¥{balance:.2f}。",
                             reply_markup=_category_keyboard())
+
+
+@router.callback_query(F.data.regexp(r"^imgzip:pay:(dali|okpay):[a-f0-9]{24}$"))
+async def pay_image_package(cq: CallbackQuery, state: FSMContext):
+    _, _, channel, token = cq.data.split(":")
+    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊里付款。", show_alert=True)
+        return
+    quote = (await state.get_data()).get("image_quote")
+    if not quote or quote[0] != token or quote[3] < time.monotonic() or await state.get_state() in BUSY:
+        await cq.answer("选择已过期或文件正在处理，请重新选择。", show_alert=True)
+        return
+    await cq.answer("正在获取汇率并创建订单…")
+    try:
+        order = await asyncio.to_thread(image_zip_payment.start_order, cq.from_user.id, quote[1], quote[2], token, channel)
+    except ValueError as exc:
+        await cq.message.answer(str(exc), reply_markup=_buy_keyboard())
+        return
+    except Exception:
+        logger.exception("Could not create image package payment link")
+        await cq.message.answer("收款渠道暂时无法创建订单。请重新选择套餐，或改用洗数据余额。", reply_markup=_buy_keyboard())
+        return
+    if order.status == "paid":
+        await cq.message.answer("该图片次数订单已到账。", reply_markup=_category_keyboard())
+        return
+    if order.status != "pending":
+        await cq.message.answer(f"订单 {order.order_id} 已结束或需要核对，请查看支付状态。", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="查询支付状态", callback_data=f"imgzip:check:{order.order_id}")],
+                             [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")]]))
+        return
+    if not order.pay_url:
+        await cq.message.answer("支付订单正在创建，请稍等片刻。")
+        return
+    wake_payment_loop()
+    with SessionLocal() as session:
+        count, cents, rate = image_zip_payment.order_package(session, order.order_id)
+    wallet = image_zip_payment.CHANNEL_NAMES["okpay" if order.coin == "okpay" else "dali"]
+    await cq.message.answer(
+        f"图片次数订单 · {wallet}\n"
+        f"套餐：{count:,} 次 · ¥{cents / 100:.2f}\n"
+        f"下单汇率：1 USDT ≈ ¥{rate}\n"
+        f"应付：{order.amount} USDT\n"
+        f"订单号：{order.order_id}\n\n付款后次数自动到账，也可手动查询。",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="去支付", url=order.pay_url)],
+            [InlineKeyboardButton(text="我已支付，查询状态", callback_data=f"imgzip:check:{order.order_id}")],
+            [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")],
+        ]),
+    )
+
+
+@router.callback_query(F.data.regexp(r"^imgzip:check:imgpay_[a-f0-9]{24}$"))
+async def check_image_payment(cq: CallbackQuery):
+    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊里查询订单。", show_alert=True)
+        return
+    order_id = cq.data.rsplit(":", 1)[-1]
+    order = await asyncio.to_thread(image_zip_payment.find_order, cq.from_user.id, order_id)
+    if order is None or order.status == "link_failed":
+        await cq.answer("订单不存在或没有生成支付链接。", show_alert=True)
+        return
+    if order.status == "paid":
+        await cq.answer("这笔订单的图片次数已到账。", show_alert=True)
+        return
+    await cq.answer("正在查询支付状态…")
+    try:
+        paid, amount, txid = await asyncio.to_thread(image_zip_payment.query_payment, order)
+        if paid:
+            with SessionLocal.begin() as session:
+                notice = image_zip_payment.credit_payment(session, order, amount, txid)
+            if notice is None:
+                current = await asyncio.to_thread(image_zip_payment.find_order, cq.from_user.id, order_id)
+                notice = {
+                    "paid": "这笔订单的图片次数已到账。",
+                    "underpaid": "这笔订单实付不足，请联系客服核对。",
+                    "review": "已确认收款，次数等待人工核对。",
+                }.get(current.status if current else "", "收款渠道尚未返回有效实付金额，请稍后再查。")
+        else:
+            notice = ("订单已超时。若已付款，可再次查单或联系管理员。"
+                      if order.status == "timeout" else "暂未查到付款，请完成支付后再查询。")
+    except Exception:
+        logger.exception("Could not check image package payment")
+        notice = "暂时无法核对支付状态，请稍后再试。"
+    await cq.message.answer(notice, parse_mode=None, reply_markup=_category_keyboard())
 
 
 @router.callback_query(F.data == "admin:image_zip_prices")

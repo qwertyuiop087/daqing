@@ -25,6 +25,7 @@ from database import (
     get_wash_balance,
 )
 from states import OkayPayStates, WashStates
+from services.image_zip_payment import is_image_order
 from utils import okaypay_client as okpay
 from utils.helpers import cleanup_state
 from utils.keyboards import cancel_kb, menu_kb
@@ -230,6 +231,9 @@ async def okpay_buy(cq: CallbackQuery):
 @router.callback_query(F.data.startswith("okpay:check:"))
 async def okpay_check(cq: CallbackQuery, bot: Bot, state: FSMContext):
     order_id = cq.data.split(":")[2]
+    if is_image_order(order_id):
+        await cq.answer("请使用图片次数订单里的查询按钮。", show_alert=True)
+        return
     shop_id, token, _cb = okpay.get_config_values()
     if not (shop_id and token):
         await cq.answer("OKPay 未配置。", show_alert=True)

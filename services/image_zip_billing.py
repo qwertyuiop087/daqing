@@ -14,6 +14,7 @@ PRICE_KEY = "image_zip_packages"
 USE_PREFIX = "image_zip_use:"
 RESERVATION_SECONDS = 2 * 60 * 60
 RECORD_TYPES = {"buy": "image_zip", "use": "image_zip_use", "adjust": "image_zip_adj"}
+DIRECT_PURCHASE = "image_zip_usdt"
 MAX_ADJUSTMENT = 100_000
 
 
@@ -157,19 +158,22 @@ def credit_history(user_id, kind="", before=None, limit=20, *, include_adjustmen
         if user is None:
             raise ValueError("没有找到该用户。")
         types = (available[kind],) if kind else tuple(available.values())
+        if not kind or kind == "buy":
+            types += (DIRECT_PURCHASE,)
         stmt = select(WashOrder).where(WashOrder.user_id == user_id, WashOrder.type.in_(types))
         if before is not None:
             stmt = stmt.where(WashOrder.id < before)
         rows = list(session.scalars(stmt.order_by(WashOrder.id.desc()).limit(limit + 1)))
         records = []
-        labels = {RECORD_TYPES["buy"]: "购买", RECORD_TYPES["use"]: "使用", RECORD_TYPES["adjust"]: "手动调整"}
+        labels = {RECORD_TYPES["buy"]: "购买", DIRECT_PURCHASE: "购买",
+                  RECORD_TYPES["use"]: "使用", RECORD_TYPES["adjust"]: "手动调整"}
         for row in rows[:limit]:
             delta = row.row_count
             if row.type == RECORD_TYPES["buy"] and not delta:
                 legacy = re.search(r"（([0-9]+) 次）", row.filename or "")
                 delta = int(legacy[1]) if legacy else None
             records.append({"id": str(row.id), "time": beijing_str(row.created_at), "type": labels[row.type],
-                            "delta": delta, "amount": row.cost if row.type == RECORD_TYPES["buy"] else None,
+                            "delta": delta, "amount": row.cost if row.type in (RECORD_TYPES["buy"], DIRECT_PURCHASE) else None,
                             "detail": row.filename})
         return {"user_id": str(user_id), "username": user.username, "name": user.first_name,
                 "credits": user.image_zip_credits, "records": records,

@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timedelta
 
 from aiohttp import web
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -36,6 +36,7 @@ from database import (
     utcnow,
 )
 from handlers import register_all_routers
+from services import image_zip_payment
 from utils.dali_client import get_client
 from utils.file_sessions import FileSessionCleanup
 from utils.pay_credit import credit_order
@@ -316,7 +317,18 @@ async def _sweep_payments(bot) -> int:
                 continue
             _last_checked[order.order_id] = now
 
-        paid, amount, txid = await _query_paid(order)
+        direct = image_zip_payment.is_image_order(order.order_id)
+        if direct:
+            try:
+                paid, amount, txid = await asyncio.to_thread(image_zip_payment.query_payment, order)
+            except Exception:
+                if not expired:
+                    continue
+                paid, amount, txid = False, None, ""
+            if paid and image_zip_payment.received_amount(amount) is None and expired:
+                paid = False
+        else:
+            paid, amount, txid = await _query_paid(order)
 
         # 1) 超时且未付款：标记失效并提醒用户
         if not paid:
@@ -327,16 +339,21 @@ async def _sweep_payments(bot) -> int:
                         .where(PaymentOrder.order_id == order.order_id)
                         .with_for_update()
                     )
-                    if fresh is not None and fresh.status == "pending":
-                        fresh.status = "timeout"
+                    if fresh is not None and session.execute(update(PaymentOrder).where(
+                        PaymentOrder.id == fresh.id, PaymentOrder.status == "pending",
+                    ).values(status="timeout")).rowcount == 1:
                         session.commit()
+                        detail = (f"{_fmt_duration(timeout_minutes)}内未确认付款。"
+                                  "如已付款，请在原订单中查询支付状态。"
+                                  if direct else
+                                  f"{_fmt_duration(timeout_minutes)}内未完成支付，订单已失效，请重新下单。\n"
+                                  "（已付款但刚确认的订单会自动补上，无需担心）")
                         try:
                             await bot.send_message(
                                 fresh.user_id,
                                 "⚠️ <b>订单已超时</b>\n\n"
                                 f"订单号：<code>{fresh.order_id}</code>\n"
-                                f"{_fmt_duration(timeout_minutes)}内未完成支付，订单已失效，请重新下单。\n"
-                                "（已付款但刚确认的订单会自动补上，无需担心）",
+                                f"{detail}",
                                 parse_mode="HTML",
                             )
                         except Exception:
@@ -348,8 +365,10 @@ async def _sweep_payments(bot) -> int:
         # 汇率是网络请求，必须在进入行锁事务之前取好：
         # 在事务里 await 外部 HTTP 会长时间持锁，SQLite 下 FOR UPDATE 又形同虚设，
         # 容易导致同一订单被并发入账两次。
-        with SessionLocal() as session:
-            rate = await get_usdt_rate_async(session)
+        rate = 0.0
+        if not direct:
+            with SessionLocal() as session:
+                rate = await get_usdt_rate_async(session)
         with SessionLocal() as session:
             fresh = session.scalar(
                 select(PaymentOrder)

@@ -17,6 +17,7 @@ from database import (
     get_plans,
     get_user_by_id,
 )
+from services.image_zip_payment import is_image_order
 from utils.dali_client import get_client
 from utils.helpers import cleanup_state
 from utils.keyboards import cancel_kb, menu_kb
@@ -155,6 +156,9 @@ async def create_order(cq: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("buy:check:"))
 async def check_order(cq: CallbackQuery, state: FSMContext):
     order_id = cq.data.split(":")[2]
+    if is_image_order(order_id):
+        await cq.answer("请使用图片次数订单里的查询按钮。", show_alert=True)
+        return
     client = get_client()
 
     if not client:

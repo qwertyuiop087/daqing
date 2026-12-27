@@ -2017,7 +2017,7 @@ async def admin_wash_orders(cq: CallbackQuery):
 
     with SessionLocal() as session:
         orders = session.execute(
-            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj")))
+            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj", "image_zip_usdt")))
             .order_by(desc(WashOrder.created_at)).limit(20)
         ).scalars().all()
 
@@ -2087,7 +2087,7 @@ async def wash_download_orders(cq: CallbackQuery):
 
     with SessionLocal() as session:
         orders = session.execute(
-            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj")))
+            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj", "image_zip_usdt")))
             .order_by(desc(WashOrder.created_at))
         ).scalars().all()
 

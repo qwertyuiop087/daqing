@@ -716,6 +716,7 @@ async def okpay_callback(request: web.Request):
     """
     from utils import okaypay_client as okpay
     from utils.pay_credit import credit_order
+    from services import image_zip_payment
 
     shop_id, token, _cb = okpay.get_config_values()
     if not (shop_id and token):
@@ -754,9 +755,14 @@ async def okpay_callback(request: web.Request):
         if order is None:
             # 不是本系统的订单：返回 200，避免平台反复重试
             return web.json_response({"ok": True, "unknown_order": order_id})
-        rate = await get_usdt_rate_async(session)
+        direct = image_zip_payment.is_image_order(order_id)
+        if direct and (order.coin != "okpay" or str(data.get("coin", "")).upper() != "USDT"):
+            return web.json_response({"ok": True, "ignored": True})
+        if direct and order.status != "paid" and image_zip_payment.received_amount(data.get("amount")) is None:
+            return web.json_response({"ok": False, "error": "missing paid amount"}, status=503)
+        rate = 0.0 if direct else await get_usdt_rate_async(session)
         notify_text = credit_order(
-            session, order, amount or float(order.amount or 0), rate,
+            session, order, data.get("amount") if direct else amount or float(order.amount or 0), rate,
             str(data.get("order_id") or ""),
         )
         if notify_text is None:

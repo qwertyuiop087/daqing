@@ -1445,6 +1445,11 @@ async def wash_create_order(cq: CallbackQuery):
 @router.callback_query(F.data.startswith("wash:check:"))
 async def wash_check_order(cq: CallbackQuery, state: FSMContext):
     order_id = cq.data.split(":")[2]
+    from services.image_zip_payment import is_image_order
+
+    if is_image_order(order_id):
+        await cq.answer("请使用图片次数订单里的查询按钮。", show_alert=True)
+        return
 
     client = get_client()
     if not client:
