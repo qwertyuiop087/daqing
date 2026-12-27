@@ -3,7 +3,6 @@ import re
 import shutil
 import stat
 import zipfile
-from collections import Counter
 from pathlib import PurePosixPath
 
 from services.phone_subtract import detect_text_encoding
@@ -60,7 +59,7 @@ def contacts_text(names, phone_first):
 
 
 def write_paired_txt(source, output_plans, names):
-    """Write the original TXT rows in the same order and ranges as the ZIP images."""
+    """Write TXT rows in image order, omitting any leading serial."""
     image_phones = []
     seen = set()
     for index, name in enumerate(names, 1):
@@ -80,6 +79,7 @@ def write_paired_txt(source, output_plans, names):
         for index, line in enumerate(src, 1):
             if not line.strip():
                 continue
+            line = _IMAGE_SERIAL.sub("", line, count=1)
             phones = set(phone_numbers(line))
             if len(phones) != 1:
                 raise ValueError(f"TXT 第 {index:,} 行需要有一个可识别的手机号。")
@@ -173,16 +173,9 @@ def write_segments(source, plans, max_expanded, max_output=MAX_OUTPUT_BYTES):
         for output, start, stop in plans:
             if not 0 <= start < stop <= len(images):
                 raise ValueError("切点无效，请重新选择图片。")
-            segment = images[start:stop]
-            clean_names = [image_display_name(name) for name, _ in segment]
-            counts = Counter(name.casefold() for name in clean_names)
-            originals = {name.casefold() for name, _ in segment}
             with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as packed:
-                for (name, info), clean in zip(segment, clean_names):
-                    # Preserve the original name if stripping would make two entries collide.
-                    key = clean.casefold()
-                    target = clean if counts[key] == 1 and key not in originals else name
-                    with archive.open(info) as src, packed.open(target, "w") as dst:
+                for name, info in images[start:stop]:
+                    with archive.open(info) as src, packed.open(name, "w") as dst:
                         shutil.copyfileobj(src, dst, length=256 * 1024)
             if output.stat().st_size > max_output:
                 raise ValueError("生成的 ZIP 超过发送大小限制。")

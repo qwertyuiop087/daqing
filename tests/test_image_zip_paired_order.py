@@ -18,7 +18,7 @@ class PairedOrderTests(unittest.TestCase):
                 for entry in ("003_M_13700000003.png", "001_Z_13800000001.png", "002_A_13900000002.png"):
                     archive.writestr(entry, b"image")
             text.write_bytes(
-                "第三 13700000003\r\n\r\n第二 13900000002\r\n第一 +8613800000001".encode("gb18030")
+                "003_第三 13700000003\r\n\r\n13900000002\t第二\r\n001、第一 +8613800000001".encode("gb18030")
             )
             plans = [(root / "front.zip", 0, 2), (root / "back.zip", 2, 3)]
             txt_plans = [(path.with_suffix(".txt"), start, stop) for path, start, stop in plans]
@@ -32,13 +32,15 @@ class PairedOrderTests(unittest.TestCase):
 
             for (archive_path, _, _), (txt_path, start, stop) in zip(plans, txt_plans):
                 with ZipFile(archive_path) as archive:
-                    expected = [split.image_display_name(name) for name in names[start:stop]]
+                    expected = names[start:stop]
                     self.assertEqual(archive.namelist(), expected)
                     phones = [next(split.phone_numbers(name)) for name in archive.namelist()]
                 rows = txt_path.read_text(encoding="utf-8").splitlines()
                 self.assertEqual([next(split.phone_numbers(row)) for row in rows], phones)
             self.assertEqual(txt_plans[0][0].read_text(encoding="utf-8").splitlines(),
                              ["第三 13700000003", "第一 +8613800000001"])
+            self.assertEqual(txt_plans[1][0].read_text(encoding="utf-8").splitlines(),
+                             ["13900000002\t第二"])
 
     def test_incomplete_or_duplicate_serials_keep_archive_order(self):
         with TemporaryDirectory() as directory:
