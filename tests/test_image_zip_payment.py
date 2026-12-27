@@ -81,7 +81,7 @@ class ImagePaymentTests(unittest.TestCase):
         records = billing.credit_history(self.owner, "buy")["records"]
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["amount"], 10)
-        self.assertIn("大力钱包 · 1.43 USDT", records[0]["detail"])
+        self.assertIn("dali · 1.43 USDT", records[0]["detail"])
         with SessionLocal() as session:
             rows = session.scalars(select(WashOrder).where(WashOrder.user_id == self.owner)).all()
             self.assertEqual([row.type for row in rows], [billing.DIRECT_PURCHASE])
@@ -139,7 +139,7 @@ class ImagePaymentTests(unittest.TestCase):
                 state.get_data = AsyncMock(return_value={"image_quote": quote})
                 keyboard = cq.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
                 self.assertEqual([row[0].text for row in keyboard][:3],
-                                 ["大力钱包支付 · USDT", "OK 钱包支付 · USDT", "洗数据余额支付"])
+                                 ["dali支付 · USDT", "OK 钱包支付 · USDT", "洗数据余额支付"])
                 cq.data = keyboard[1][0].callback_data
                 await handler.pay_image_package(cq, state)
                 self.assertIn("应付：1.43 USDT", cq.message.answer.call_args.args[0])

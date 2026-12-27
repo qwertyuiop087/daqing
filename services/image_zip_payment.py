@@ -13,7 +13,7 @@ from utils.dali_client import get_client
 
 
 ORDER_PREFIX = "imgpay_"
-CHANNEL_NAMES = {"dali": "大力钱包", "okpay": "OK 钱包"}
+CHANNEL_NAMES = {"dali": "dali", "okpay": "OK 钱包"}
 
 
 def is_image_order(order_id):
@@ -102,7 +102,7 @@ def query_payment(order):
 
     client = get_client()
     if client is None:
-        raise RuntimeError("大力钱包未配置")
+        raise RuntimeError("dali 未配置")
     response = client.call("/merchant/checkDeposit", {"userOrder": order.order_id})
     if not response.get("ok"):
         raise RuntimeError("支付渠道查单失败")
