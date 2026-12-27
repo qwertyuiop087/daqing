@@ -25,7 +25,7 @@ def _phones(line):
             yield number
 
 
-def _encoding(path):
+def detect_text_encoding(path):
     with open(path, "rb") as source:
         head = source.read(4)
         if head.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
@@ -72,7 +72,7 @@ class Progress:
 
 def subtract_file(source, exclusions, output, on_progress=None):
     """Use a temporary disk index and preserve the surviving line contents."""
-    source_encoding = _encoding(source)
+    source_encoding = detect_text_encoding(source)
     if isinstance(exclusions, (str, Path)):
         exclusions = [exclusions]
     files = len(exclusions)
@@ -89,7 +89,7 @@ def subtract_file(source, exclusions, output, on_progress=None):
             for index, path in enumerate(exclusions, start=1):
                 report("index", current_file=index)
                 file_rows = 0
-                with open(path, encoding=_encoding(path), newline="") as sub:
+                with open(path, encoding=detect_text_encoding(path), newline="") as sub:
                     while lines := list(islice(sub, 4096)):
                         db.executemany("INSERT OR IGNORE INTO phones VALUES (?)", ((p,) for line in lines for p in _phones(line)))
                         file_rows += len(lines)

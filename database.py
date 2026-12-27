@@ -84,6 +84,7 @@ class User(Base):
     registered_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     membership_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     wash_balance: Mapped[float] = mapped_column(default=0.0)  # 洗数据余额（人民币 元）
+    image_zip_credits: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     lottery_tickets: Mapped[int] = mapped_column(Integer, default=0)  # 高级抽奖次数
     cash_balance: Mapped[float] = mapped_column(default=0.0)  # 用户余额（元，可提现）
     inviter_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # 邀请人 tg id
@@ -684,6 +685,12 @@ def _auto_migrate() -> None:
     # 检查 users 表有没有 wash_balance / lottery_tickets 字段
     if "users" in inspector.get_table_names():
         cols = [c["name"] for c in inspector.get_columns("users")]
+        if "image_zip_credits" not in cols:
+            with engine.begin() as conn:
+                if engine.dialect.name == "postgresql":
+                    conn.exec_driver_sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS image_zip_credits INTEGER NOT NULL DEFAULT 0")
+                else:
+                    conn.exec_driver_sql("ALTER TABLE users ADD COLUMN image_zip_credits INTEGER NOT NULL DEFAULT 0")
         if "wash_balance" not in cols:
             with engine.connect() as conn:
                 conn.execute(text("ALTER TABLE users ADD COLUMN wash_balance FLOAT DEFAULT 0.0"))

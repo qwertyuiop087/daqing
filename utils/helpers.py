@@ -1,8 +1,11 @@
 """共享辅助函数：临时目录、清理、会员门槛、批量发文件。"""
 import asyncio
+import json
 import os
+import re
 import shutil
 import tempfile
+from pathlib import Path
 
 from aiogram import exceptions
 from aiogram.fsm.context import FSMContext
@@ -12,10 +15,44 @@ from config import settings
 from database import SessionLocal, User, get_or_create_user, is_member
 from utils.keyboards import buy_prompt_kb, menu_kb
 
+_RAILWAY_BOT_CACHE = Path("/data/telegram-bot-api/work")
+
 
 def get_workdir(tg_id: int) -> str:
     """为单个用户操作创建独立临时目录。"""
     return tempfile.mkdtemp(prefix=f"bot_{tg_id}_")
+
+
+def release_image_cache(workdir: str, filename: str | None = None) -> None:
+    """Remove a shared-cache path only when it still points to our own hard link."""
+    root = Path(workdir)
+    reference = root / "image-cache-refs.json"
+    if settings.TELEGRAM_LOCAL_API_URL and reference.is_file():
+        cache = _RAILWAY_BOT_CACHE.resolve()
+        try:
+            files = json.loads(reference.read_text(encoding="utf-8"))
+            if not isinstance(files, dict):
+                files = {}
+            for local_name, cached_path in files.items():
+                if filename is not None and local_name != filename:
+                    continue
+                if local_name != "source.zip" and re.fullmatch(r"paired-[0-9a-f]{12}\.txt", local_name) is None:
+                    continue
+                cached = Path(cached_path).resolve()
+                if cached.is_relative_to(cache):
+                    try:
+                        if cached.samefile(root / local_name):
+                            cached.unlink()
+                    except OSError:
+                        pass
+        except (ValueError, TypeError, OSError):
+            pass
+
+
+def remove_workdir(workdir: str) -> None:
+    """Release a task's private files and its exact image cache entries."""
+    release_image_cache(workdir)
+    shutil.rmtree(workdir, ignore_errors=True)
 
 
 def is_benign_update_error(exc: BaseException) -> bool:
@@ -71,7 +108,7 @@ async def cleanup_state(state: FSMContext) -> None:
     data = await state.get_data()
     workdir = data.get("workdir")
     if workdir and os.path.isdir(workdir):
-        shutil.rmtree(workdir, ignore_errors=True)
+        remove_workdir(workdir)
     client = data.get("alt_client")
     if client is not None:
         try:

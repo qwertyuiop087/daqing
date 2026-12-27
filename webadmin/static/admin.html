@@ -378,6 +378,7 @@ table{min-width:100%}
       <a data-p="member" onclick="go('member')"><svg class="ic"><use href="#i-card"/></svg><span>会员设置</span></a>
       <a data-p="wash" onclick="go('wash')"><svg class="ic"><use href="#i-drop"/></svg><span>洗数据设置</span></a>
       <a data-p="washorders" onclick="go('washorders')"><svg class="ic"><use href="#i-receipt"/></svg><span>洗数据账单</span></a>
+      <a data-p="imagecredits" onclick="go('imagecredits')"><svg class="ic"><use href="#i-ticket"/></svg><span>用户图片次数</span></a>
       <a data-p="site" onclick="go('site')"><svg class="ic"><use href="#i-globe"/></svg><span>网站设置</span></a>
       <a data-p="botprofile" onclick="go('botprofile')"><svg class="ic"><use href="#i-sliders"/></svg><span>机器人资料</span></a>
       <a data-p="admins" onclick="go('admins')"><svg class="ic"><use href="#i-users"/></svg><span>管理员</span></a>
@@ -693,6 +694,7 @@ table{min-width:100%}
         <button data-wt="" onclick="setWashType('')">全部</button>
         <button class="ghost" data-wt="recharge" onclick="setWashType('recharge')">充值</button>
         <button class="ghost" data-wt="deduct" onclick="setWashType('deduct')">扣费</button>
+        <button class="ghost" data-wt="image_zip" onclick="setWashType('image_zip')">图片次数购买</button>
         <button class="ghost" data-wt="refund" onclick="setWashType('refund')">退款</button>
         <button class="ghost" data-wt="lottery" onclick="setWashType('lottery')">抽奖发放</button>
         <button class="ghost" onclick="document.getElementById('wash-q').value='';setWashType('')">重置</button>
@@ -703,6 +705,36 @@ table{min-width:100%}
             <thead><tr><th>时间</th><th>用户</th><th>类型</th><th>行数</th><th>金额（元）</th><th>当前余额（元）</th><th>说明</th></tr></thead>
             <tbody id="wash-rows"><tr><td colspan="7" style="color:var(--ink-2)">加载中</td></tr></tbody>
           </table>
+        </div>
+      </div>
+    </section>
+    <section id="p-imagecredits" class="page" style="display:none">
+      <div class="page-head"><h1>用户图片次数</h1><p>查询余额、购买记录和使用记录，或为指定用户调整次数。</p></div>
+      <form class="row" onsubmit="event.preventDefault();loadImageCredits()">
+        <input id="image-credit-user" inputmode="numeric" pattern="[0-9]+" maxlength="19" required placeholder="Telegram 用户 ID" aria-label="Telegram 用户 ID">
+        <button type="submit">查询</button>
+      </form>
+      <p id="image-credit-status" role="status"></p>
+      <div id="image-credit-details" style="display:none">
+        <div class="card">
+          <form class="row" onsubmit="event.preventDefault();adjustImageCredits()">
+            <label for="image-credit-delta">调整次数</label>
+            <input id="image-credit-delta" type="number" min="-100000" max="100000" step="1" required placeholder="正数加、负数扣">
+            <input id="image-credit-note" type="text" maxlength="100" placeholder="可选备注" aria-label="调整备注">
+            <button id="image-credit-apply" type="submit">确认调整</button>
+          </form>
+        </div>
+        <div class="row">
+          <label for="image-credit-kind">记录类型</label>
+          <select id="image-credit-kind" onchange="loadImageCredits('',true)">
+            <option value="">全部</option><option value="buy">购买</option><option value="use">使用</option><option value="adjust">手动调整</option>
+          </select>
+          <button type="button" class="ghost" onclick="loadImageCredits('',true)">最新记录</button>
+          <button type="button" class="ghost" id="image-credit-next" onclick="loadImageCredits(imageCreditNext,true)" disabled>更早记录</button>
+        </div>
+        <div class="card table-wrap">
+          <table><thead><tr><th>时间</th><th>类型</th><th>次数变化</th><th>购买金额</th><th>说明</th></tr></thead>
+          <tbody id="image-credit-rows"></tbody></table>
         </div>
       </div>
     </section>
@@ -734,7 +766,7 @@ let CONFIG={};
 
 const PAGE_META={
   overview:'概览', members:'成员管理', lottery:'抽奖设置', template:'通知模板',
-  member:'会员设置', wash:'洗数据设置', washorders:'洗数据账单',
+  member:'会员设置', wash:'洗数据设置', washorders:'洗数据账单', imagecredits:'用户图片次数',
   site:'网站设置', botprofile:'机器人资料', audit:'操作记录',
 };
 
@@ -757,6 +789,55 @@ function toast(msg,ok=true){
 }
 function showLogin(){$('login').style.display='grid';$('app').style.display='none';$('err').textContent='';}
 function showApp(){$('login').style.display='none';$('app').style.display='block';loadAll();}
+
+let imageCreditTarget='', imageCreditNext='', imageCreditQuery=0;
+
+async function loadImageCredits(before='', useSelected=false){
+  const id=useSelected ? imageCreditTarget : $('image-credit-user').value.trim();
+  if(!/^[1-9]\d{0,18}$/.test(id)){toast('请输入正确的 Telegram 用户 ID',false);return;}
+  const request=++imageCreditQuery;
+  if(!useSelected){
+    $('image-credit-kind').value='';
+    $('image-credit-note').value='';$('image-credit-delta').value='';
+  }
+  imageCreditTarget='';imageCreditNext='';
+  $('image-credit-details').style.display='none';
+  $('image-credit-status').textContent='查询中…';
+  try {
+    const params=new URLSearchParams({user_id:id,kind:$('image-credit-kind').value,before});
+    const data=await api('/api/image/credits?'+params);
+    if(request!==imageCreditQuery)return;
+    imageCreditTarget=data.user_id;
+    imageCreditNext=data.next_before || '';
+    const user=data.username ? '@'+data.username : (data.name || '用户');
+    $('image-credit-status').textContent=user+'（'+data.user_id+'） · 剩余 '+data.credits.toLocaleString()+' 次';
+    const tbody=$('image-credit-rows');tbody.replaceChildren();
+    for(const item of data.records){
+      const row=tbody.insertRow();
+      const delta=item.delta==null ? '未知' : (item.delta>0?'+':'')+item.delta.toLocaleString();
+      const amount=item.amount==null?'—':'¥'+Number(item.amount).toFixed(2);
+      for(const value of [item.time,item.type,delta,amount,item.detail])row.insertCell().textContent=value;
+    }
+    if(!data.records.length){const cell=tbody.insertRow().insertCell();cell.colSpan=5;cell.textContent='暂无记录';}
+    $('image-credit-next').disabled=!imageCreditNext;
+    $('image-credit-details').style.display='';
+  } catch(e){if(request===imageCreditQuery)$('image-credit-status').textContent=e.message;}
+}
+
+async function adjustImageCredits(){
+  const user=imageCreditTarget, delta=Number($('image-credit-delta').value);
+  if(!user || !Number.isInteger(delta) || delta===0 || Math.abs(delta)>100000){toast('请输入非零整数，单次最多调整 100,000 次',false);return;}
+  if(!confirm('调整用户 '+user+' 的图片次数 '+(delta>0?'+':'')+delta+' 次？'))return;
+  const button=$('image-credit-apply');if(button.disabled)return;
+  button.disabled=true;
+  const request_id=Array.from(crypto.getRandomValues(new Uint8Array(16)), value=>value.toString(16).padStart(2,'0')).join('');
+  try {
+    const data=await api('/api/image/credits/adjust',{method:'POST',body:JSON.stringify({user_id:user,delta,note:$('image-credit-note').value,request_id})});
+    toast('已调整，剩余 '+data.credits+' 次');
+    if(imageCreditTarget===user){$('image-credit-delta').value='';$('image-credit-note').value='';$('image-credit-kind').value='';await loadImageCredits('',true);}
+  } catch(e){toast(e.message,false);}
+  finally {button.disabled=false;}
+}
 
 async function doLogin(){
   $('err').textContent='';
@@ -985,6 +1066,7 @@ async function loadAudit(){
 const WASH_TYPES={
   recharge:['充值','tag recharge-t'],
   deduct:['扣费','tag deduct-t'],
+  image_zip:['图片次数购买','tag deduct-t'],
   refund:['退款','tag refund-t'],
   lottery:['抽奖发放','tag lottery-t'],
 };

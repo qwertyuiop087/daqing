@@ -96,7 +96,7 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     buttons = [
         ("文件切割", "menu:split"),
         ("号码拆包与剔除", "menu:cut"),
-        ("图片拆包", "menu:image_zip_split"),
+        ("图片工具", "menu:image_zip_split"),
         ("解压Zip提取TXT", "menu:zip"),
         ("批量重命名", "menu:rename"),
         ("号码转VCF", "menu:vcf"),
@@ -301,6 +301,8 @@ def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
         ("按钮图标设置", "admin:btn_icons"),
         ("绑定洗数据群", "admin:bind_wash"),
         ("洗数据定价", "admin:edit_wash_prices"),
+        ("图片次数套餐", "admin:image_zip_prices"),
+        ("用户图片次数", "admin:image_credits"),
         ("洗数据用量统计", "admin:wash_usage"),
         (switch_text, "admin:im_prewash"),
         ("🗑 清空撞库库", "admin:imdb_clear"),

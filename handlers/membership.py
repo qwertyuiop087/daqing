@@ -1776,7 +1776,7 @@ async def admin_edit_drop_template_input(message: Message, state: FSMContext):
 BTN_ICONS_LIST = [
     ("文件切割", "menu:split"),
     ("号码拆包与剔除", "menu:cut"),
-    ("图片拆包", "menu:image_zip_split"),
+    ("图片工具", "menu:image_zip_split"),
     ("解压Zip提取TXT", "menu:zip"),
     ("批量重命名", "menu:rename"),
     ("号码转VCF", "menu:vcf"),
@@ -2017,7 +2017,8 @@ async def admin_wash_orders(cq: CallbackQuery):
 
     with SessionLocal() as session:
         orders = session.execute(
-            select(WashOrder).order_by(desc(WashOrder.created_at)).limit(20)
+            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj")))
+            .order_by(desc(WashOrder.created_at)).limit(20)
         ).scalars().all()
 
         # 统计：历史数据里扣费有正有负，统一按绝对值汇总，口径与网页后台一致
@@ -2027,7 +2028,7 @@ async def admin_wash_orders(cq: CallbackQuery):
             ).scalar() or 0
 
         total_recharge = _sum_abs("recharge")
-        total_deduct = _sum_abs("deduct")
+        total_deduct = _sum_abs("deduct", "image_zip")
         total_refund = _sum_abs("refund")
 
     if not orders:
@@ -2040,7 +2041,7 @@ async def admin_wash_orders(cq: CallbackQuery):
         users = session.execute(select(User).where(User.id.in_(user_ids))).scalars().all()
         user_map = {u.id: (u.username or u.first_name or str(u.id)) for u in users}
 
-    type_names = {"recharge": "充值", "deduct": "扣费", "refund": "退款", "lottery": "抽奖发放"}
+    type_names = {"recharge": "充值", "deduct": "扣费", "refund": "退款", "lottery": "抽奖发放", "image_zip": "图片次数购买"}
     lines = [
         "📊 <b>最近20条洗数据账单</b>\n",
         f"💰 总充值：¥{total_recharge:.2f} | 总扣费：¥{total_deduct:.2f} | 总退款：¥{total_refund:.2f}\n",
@@ -2049,7 +2050,7 @@ async def admin_wash_orders(cq: CallbackQuery):
     for o in orders:
         type_name = type_names.get(o.type, o.type)
         # 扣费一律显示为负，其余为正（历史数据符号不一致，统一展示口径）
-        sign = "-" if o.type == "deduct" else "+"
+        sign = "-" if o.type in {"deduct", "image_zip"} else "+"
         uname = user_map.get(o.user_id, str(o.user_id))
         lines.append(
             f"[{type_name}] @{uname}({o.user_id}) | ¥{sign}{abs(float(o.cost or 0)):.4f}\n"
@@ -2086,7 +2087,8 @@ async def wash_download_orders(cq: CallbackQuery):
 
     with SessionLocal() as session:
         orders = session.execute(
-            select(WashOrder).order_by(desc(WashOrder.created_at))
+            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj")))
+            .order_by(desc(WashOrder.created_at))
         ).scalars().all()
 
         user_ids = set(o.user_id for o in orders)
@@ -2098,11 +2100,11 @@ async def wash_download_orders(cq: CallbackQuery):
         return
 
     lines = ["洗数据账单导出", f"共 {len(orders)} 条记录", "=" * 50, ""]
-    type_names = {"recharge": "充值", "deduct": "扣费", "refund": "退款", "lottery": "抽奖发放"}
+    type_names = {"recharge": "充值", "deduct": "扣费", "refund": "退款", "lottery": "抽奖发放", "image_zip": "图片次数购买"}
     for o in orders:
         type_name = type_names.get(o.type, o.type)
         # 统一符号：扣费显示为负，其余为正
-        sign = "-" if o.type == "deduct" else "+"
+        sign = "-" if o.type in {"deduct", "image_zip"} else "+"
         uname = user_map.get(o.user_id, str(o.user_id))
         lines.append(f"[{type_name}] @{uname}({o.user_id})")
         lines.append(f"  金额: ¥{sign}{abs(float(o.cost or 0)):.4f}")

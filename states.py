@@ -17,9 +17,11 @@ class ZipStates(StatesGroup):
 
 
 class ImageZipSplitStates(StatesGroup):
+    paywall = State()
     waiting_zip = State()
     receiving = State()
     choosing = State()
+    choosing_extract = State()
     sending = State()
 
 
@@ -103,6 +105,10 @@ class AdminStates(StatesGroup):
     broadcast = State()         # 等待输入广播内容
     edit_welcome = State()      # 等待输入新的欢迎语
     edit_plans = State()        # 等待输入新的套餐配置
+    image_zip_prices = State()  # 图片处理次数套餐
+    image_credit_lookup = State()
+    image_credit_amount = State()
+    image_credit_confirm = State()
     btn_icon_pick = State()     # 选择要设置图标的按钮
     btn_icon_input = State()    # 等待发会员表情
     bind_wash_chat = State()    # 等待绑定洗数据群

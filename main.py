@@ -430,8 +430,8 @@ def _cleanup_stale_config_keys() -> None:
 
 def _cleanup_stale_tempdirs(managed_workdirs: set[str] | None = None) -> None:
     """删除超过保留时间的孤立工作目录。"""
-    import shutil
     import tempfile
+    from utils.helpers import remove_workdir
 
     root = tempfile.gettempdir()
     cutoff = time.time() - TEMP_KEEP_SECONDS
@@ -445,7 +445,7 @@ def _cleanup_stale_tempdirs(managed_workdirs: set[str] | None = None) -> None:
                 continue
             try:
                 if os.path.getmtime(p) < cutoff:
-                    shutil.rmtree(p, ignore_errors=True)
+                    remove_workdir(p)
                     removed += 1
             except Exception:
                 pass
@@ -457,6 +457,8 @@ def _cleanup_stale_tempdirs(managed_workdirs: set[str] | None = None) -> None:
 
 async def start_temp_cleanup(file_sessions: FileSessionCleanup) -> None:
     """定期清理孤立临时目录和过期的空号检测映射。"""
+    from services.image_zip_billing import refund_abandoned_uses
+
     while True:
         # 先清一次再睡：重启那一刻就把上次留下的垃圾收掉，避免磁盘被历史文件占满
         try:
@@ -467,6 +469,10 @@ async def start_temp_cleanup(file_sessions: FileSessionCleanup) -> None:
             await asyncio.to_thread(_cleanup_stale_config_keys)
         except Exception as e:
             logging.warning("⚠️ 配置键清理异常：%s", e)
+        try:
+            await asyncio.to_thread(refund_abandoned_uses)
+        except Exception:
+            logging.exception("图片处理次数预留清理失败")
         await asyncio.sleep(TEMP_CLEANUP_INTERVAL)
 
 
@@ -1478,7 +1484,7 @@ async def main() -> None:
 
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
-    file_sessions = FileSessionCleanup(storage, idle_seconds=TEMP_KEEP_SECONDS)
+    file_sessions = FileSessionCleanup(storage, idle_seconds=TEMP_KEEP_SECONDS, bot=bot)
     dp.update.outer_middleware(file_sessions)
     register_all_routers(dp)
 

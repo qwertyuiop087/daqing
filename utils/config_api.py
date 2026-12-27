@@ -338,15 +338,15 @@ def get_wash_orders(session, limit: int = 100, type_filter: str = "", q: str = "
     退款（钱退回）、剩余余额（还在用户账上）。
     行金额按类型带符号：充值/退款/抽奖发放为正，扣费为负。
 
-    type_filter：只看某一类流水（recharge/deduct/refund/lottery，空为全部）
+    type_filter：只看某一类流水（recharge/deduct/refund/lottery/image_zip，空为全部）
     q：按用户 ID / 用户名 / 昵称 / 文件名 搜索
     """
     from sqlalchemy import func, or_, select
 
-    query = select(database.WashOrder).order_by(database.WashOrder.id.desc())
+    query = select(database.WashOrder).where(database.WashOrder.type.not_in(("image_zip_use", "image_zip_adj"))).order_by(database.WashOrder.id.desc())
 
     tf = (type_filter or "").strip()
-    if tf in ("recharge", "deduct", "refund", "lottery"):
+    if tf in ("recharge", "deduct", "refund", "lottery", "image_zip"):
         query = query.where(database.WashOrder.type == tf)
 
     qs = (q or "").strip()
@@ -386,7 +386,7 @@ def get_wash_orders(session, limit: int = 100, type_filter: str = "", q: str = "
         raw_cost = round(float(o.cost or 0), 4)
         otype = o.type or ""
         # 展示符号：扣费一律显示为负，其余为正
-        signed = -abs(raw_cost) if otype == "deduct" else abs(raw_cost)
+        signed = -abs(raw_cost) if otype in {"deduct", "image_zip"} else abs(raw_cost)
         items.append(
             {
                 "id": o.id,
@@ -410,7 +410,7 @@ def get_wash_orders(session, limit: int = 100, type_filter: str = "", q: str = "
         return round(float(total), 4)
 
     total_recharge = _sum_abs("recharge")
-    total_deduct = _sum_abs("deduct")
+    total_deduct = _sum_abs("deduct", "image_zip")
     total_refund = _sum_abs("refund")
     total_lottery = _sum_abs("lottery")
     total_balance = session.scalar(

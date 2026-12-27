@@ -20,6 +20,7 @@ from aiohttp import web
 
 import database
 from config import settings
+from services import image_zip_billing
 from utils import config_api
 
 ROOT = Path(__file__).resolve().parent
@@ -854,6 +855,37 @@ async def wash_orders_api(request: web.Request):
     return web.json_response({"ok": True, **data})
 
 
+async def image_credits_api(request: web.Request):
+    _auth(request)
+    try:
+        user_id = image_zip_billing.parse_user_id(request.query.get("user_id"))
+        before = request.query.get("before")
+        cursor = image_zip_billing.parse_user_id(before) if before else None
+        result = await asyncio.to_thread(image_zip_billing.credit_history, user_id,
+                                         request.query.get("kind", ""), cursor, 25)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({"ok": True, **result})
+
+
+async def image_credits_adjust_api(request: web.Request):
+    admin = _auth(request)
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求格式错误。")
+        user_id = image_zip_billing.parse_user_id(data.get("user_id"))
+        delta = image_zip_billing.parse_adjustment(data.get("delta"))
+        note = data.get("note", "")
+        request_id = data.get("request_id", "")
+        if not isinstance(note, str) or not isinstance(request_id, str):
+            raise ValueError("调整参数格式错误。")
+        credits = await asyncio.to_thread(image_zip_billing.adjust_credits, user_id, delta, f"网页:{admin}", note, request_id)
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({"ok": True, "user_id": str(user_id), "credits": credits})
+
+
 def build_app(bot=None) -> web.Application:
     global _bot
     if bot is not None:
@@ -888,4 +920,6 @@ def build_app(bot=None) -> web.Application:
     app.router.add_post("/api/admins/add", admins_add_api)
     app.router.add_post("/api/admins/remove", admins_remove_api)
     app.router.add_get("/api/wash/orders", wash_orders_api)
+    app.router.add_get("/api/image/credits", image_credits_api)
+    app.router.add_post("/api/image/credits/adjust", image_credits_adjust_api)
     return app

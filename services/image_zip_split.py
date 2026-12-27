@@ -5,11 +5,72 @@ import stat
 import zipfile
 from pathlib import PurePosixPath
 
+from services.phone_subtract import detect_text_encoding
+
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
                   ".heic", ".heif", ".avif", ".jfif"}
 MAX_ENTRIES = 10_000
 MAX_OUTPUT_BYTES = 48 * 1024 * 1024
+_PHONE = re.compile(r"(?<![0-9])(?:(?:\+|00)?86)?(?P<cn>1[3-9][0-9]{9})(?![0-9])"
+                    r"|(?<![0-9])(?:\+|00)(?P<intl>[1-9][0-9]{6,14})(?![0-9])")
+_NAME_DELIMITERS = " \t_+-—·,，;；:：|/()（）[]【】"
+
+
+def phone_numbers(text):
+    for match in _PHONE.finditer(text):
+        yield match["cn"] or match["intl"]
+
+
+def image_contact(filename):
+    stem = PurePosixPath(filename).stem
+    matches = list(_PHONE.finditer(stem))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    name = " ".join(part.strip(_NAME_DELIMITERS) for part in (stem[:match.start()], stem[match.end():])
+                    if part.strip(_NAME_DELIMITERS))
+    if not name:
+        return None
+    return name, match["cn"] or match["intl"]
+
+
+def contacts_text(names, phone_first):
+    rows = []
+    skipped = 0
+    for filename in names:
+        contact = image_contact(filename)
+        if contact is None:
+            skipped += 1
+            continue
+        name, phone = contact
+        rows.append(f"{phone}\t{name}\n" if phone_first else f"{name}\t{phone}\n")
+    return "".join(rows).encode("utf-8"), len(rows), skipped
+
+
+def write_paired_txt(source, output_plans, names, position):
+    """Cut a paired text file at the first line with the selected image's phone."""
+    encoding = detect_text_encoding(source)
+    counts = []
+    image_phones = list(phone_numbers(PurePosixPath(names[position - 1]).stem))
+    if len(image_phones) != 1:
+        raise ValueError("切点图片的文件名没有唯一手机号，无法同步切 TXT。")
+    cut_phone = image_phones[0]
+    with open(source, encoding=encoding, newline="") as src:
+        cut_row = next((i for i, line in enumerate(src, 1) if cut_phone in phone_numbers(line)), None)
+    if cut_row is None:
+        raise ValueError("对应 TXT 中找不到切点手机号。请更换 TXT 或切点。")
+
+    for output, start, _ in output_plans:
+        count = 0
+        with open(source, encoding=encoding, newline="") as src, open(output, "w", encoding="utf-8", newline="") as dst:
+            for index, line in enumerate(src, 1):
+                keep = index <= cut_row if start == 0 else index > cut_row
+                if keep:
+                    dst.write(line)
+                    count += 1
+        counts.append(count)
+    return counts
 
 
 def _images(archive, max_expanded):
