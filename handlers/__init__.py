@@ -10,6 +10,7 @@ from handlers import (
     dedup,
     double_row,
     extract,
+    image_zip_split,
     lottery,
     membership,
     merge,
@@ -39,6 +40,7 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(extract.router)
     dp.include_router(add_area_code.router)
     dp.include_router(cut_by_phone.router)
+    dp.include_router(image_zip_split.router)
     dp.include_router(split.router)
     dp.include_router(zip_extract.router)
     dp.include_router(rename.router)

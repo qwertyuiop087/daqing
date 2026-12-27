@@ -96,6 +96,7 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     buttons = [
         ("文件切割", "menu:split"),
         ("号码拆包与剔除", "menu:cut"),
+        ("图片拆包", "menu:image_zip_split"),
         ("解压Zip提取TXT", "menu:zip"),
         ("批量重命名", "menu:rename"),
         ("号码转VCF", "menu:vcf"),

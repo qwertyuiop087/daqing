@@ -16,6 +16,13 @@ class ZipStates(StatesGroup):
     waiting_file = State()      # 等待上传 ZIP
 
 
+class ImageZipSplitStates(StatesGroup):
+    waiting_zip = State()
+    receiving = State()
+    choosing = State()
+    sending = State()
+
+
 class CutByPhoneStates(StatesGroup):
     """号码拆包：按手机号在文件里的位置切成前段/后段。"""
     waiting_file = State()      # 等待上传名单

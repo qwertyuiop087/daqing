@@ -31,6 +31,8 @@ def _clean_env(s: str) -> str:
 
 
 class Settings:
+    # Optional trusted Bot API server running with --local and a shared file mount.
+    TELEGRAM_LOCAL_API_URL: str = _clean_env(os.getenv("TELEGRAM_LOCAL_API_URL", "")).rstrip("/")
     # Telegram Bot Token（必填，从 @BotFather 获取）
     BOT_TOKEN: str = _clean_env(os.getenv("BOT_TOKEN", ""))
 

@@ -17,6 +17,7 @@ from states import (
     DedupStates,
     DoubleRowStates,
     ExtractStates,
+    ImageZipSplitStates,
     MergeStates,
     PhoneCheckStates,
     PhoneSubtractStates,
@@ -33,7 +34,7 @@ FILE_STATES = frozenset(
     state
     for group in (
         AddAreaCodeStates, ClassifyStates, CutByPhoneStates, DedupStates,
-        DoubleRowStates, ExtractStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
+        DoubleRowStates, ExtractStates, ImageZipSplitStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
         RenameStates, SortStates, SplitStates, VcfStates, XlsxStates, ZipStates,
     )
     for state in group.__all_states_names__

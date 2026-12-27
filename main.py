@@ -1453,7 +1453,12 @@ async def main() -> None:
     # 超时后 aiogram 会抛 TelegramNetworkError，轮询/webhook 会自动重试。
     # 超时从 30 秒下调到 15 秒：挂死的请求尽快失败，用户等待时间减半。
     http_timeout = float(getattr(settings, "HTTP_TIMEOUT", 15) or 15)
-    session = TgSession(timeout=http_timeout)
+    session_options = {"timeout": http_timeout}
+    if settings.TELEGRAM_LOCAL_API_URL:
+        from aiogram.client.telegram import TelegramAPIServer
+
+        session_options["api"] = TelegramAPIServer.from_base(settings.TELEGRAM_LOCAL_API_URL, is_local=True)
+    session = TgSession(**session_options)
     bot = TgBot(
         token=settings.BOT_TOKEN,
         session=session,
