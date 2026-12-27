@@ -223,7 +223,7 @@ async def select_image_mode(cq: CallbackQuery, state: FSMContext):
     await cq.message.answer(
         f"🖼 <b>图片拆包</b>\n\n先上传一个图片 ZIP（最多 {limit // 1024**2} MB）。\n"
         "再发手机号、图片文件名或序号定位。前段包含切点图片，后段从下一张开始。\n"
-        "每次可再上传一份对应 TXT，随图片一起拆。\n"
+        "每次可再上传一份对应 TXT，按手机号匹配后随图片一起拆。\n"
         "拆包发完会清理文件，上传后闲置 8 分钟也会自动清理。",
         reply_markup=cancel_kb(),
     )
@@ -636,8 +636,8 @@ async def send_segments(cq: CallbackQuery, state: FSMContext, bot: Bot):
         if not await _active(state, workdir, States.sending):
             return
         await cq.message.answer("⏳ 正在按切点打包图片。")
-        paired_counts = []
-        if data.get("paired_txt"):
+        paired = data.get("paired_txt")
+        if paired:
             if data["local"]:
                 remote = await asyncio.wait_for(bot.get_file(data["paired_txt"], request_timeout=120), 125)
                 cached = Path(remote.file_path or "")
@@ -648,9 +648,7 @@ async def send_segments(cq: CallbackQuery, state: FSMContext, bot: Bot):
                 await bot.download(data["paired_txt"], destination=paired_source, timeout=120)
             if not 0 < paired_source.stat().st_size <= settings.MAX_FILE_SIZE:
                 raise ValueError("对应 TXT 为空或超过文件大小限制。请重新上传。")
-            paired_counts = await asyncio.to_thread(
-                image_zip_split.write_paired_txt, paired_source, txt_plans, data["names"], position,
-            )
+            await asyncio.to_thread(image_zip_split.write_paired_txt, paired_source, txt_plans, data["names"])
         max_output = LOCAL_MAX_OUTPUT if data["local"] else image_zip_split.MAX_OUTPUT_BYTES
         await asyncio.to_thread(image_zip_split.write_segments, data["source"], [p[:3] for p in plans], data["expanded"], max_output)
         if not await _active(state, workdir, States.sending):
@@ -664,14 +662,14 @@ async def send_segments(cq: CallbackQuery, state: FSMContext, bot: Bot):
                                                      caption=f"第 {start + 1:,}–{stop:,} 张，共 {stop - start:,} 张。",
                                                      request_timeout=timeout), timeout + 30)
             sent += 1
-            if paired_counts and await _active(state, workdir, States.sending):
+            if paired and await _active(state, workdir, States.sending):
                 label = "前段" if start == 0 else "后段"
-                if paired_counts[index]:
-                    txt_name = f"{stem}-{label}-{paired_counts[index]}行.txt"
-                    await asyncio.wait_for(bot.send_document(cq.message.chat.id, FSInputFile(txt_plans[index][0], filename=txt_name),
-                                            caption=f"对应{label} TXT，共 {paired_counts[index]:,} 行。", request_timeout=120), 150)
-                else:
-                    await cq.message.answer(f"对应{label} TXT 没有剩余行。")
+                count = stop - start
+                txt_name = f"{stem}-{label}-{count}行.txt"
+                await asyncio.wait_for(bot.send_document(
+                    cq.message.chat.id, FSInputFile(txt_plans[index][0], filename=txt_name),
+                    caption=f"对应{label} TXT，共 {count:,} 行，按拆包图片顺序排列。", request_timeout=120,
+                ), 150)
         delivered = await _active(state, workdir, States.sending)
     except Exception as exc:
         if await _active(state, workdir, States.sending):

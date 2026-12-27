@@ -59,29 +59,50 @@ def contacts_text(names, phone_first):
     return "".join(rows).encode("utf-8"), len(rows), skipped
 
 
-def write_paired_txt(source, output_plans, names, position):
-    """Cut a paired text file at the first line with the selected image's phone."""
-    encoding = detect_text_encoding(source)
-    counts = []
-    image_phones = list(phone_numbers(PurePosixPath(names[position - 1]).stem))
-    if len(image_phones) != 1:
-        raise ValueError("切点图片的文件名没有唯一手机号，无法同步切 TXT。")
-    cut_phone = image_phones[0]
-    with open(source, encoding=encoding, newline="") as src:
-        cut_row = next((i for i, line in enumerate(src, 1) if cut_phone in phone_numbers(line)), None)
-    if cut_row is None:
-        raise ValueError("对应 TXT 中找不到切点手机号。请更换 TXT 或切点。")
+def write_paired_txt(source, output_plans, names):
+    """Write the original TXT rows in the same order and ranges as the ZIP images."""
+    image_phones = []
+    seen = set()
+    for index, name in enumerate(names, 1):
+        phones = set(phone_numbers(PurePosixPath(image_display_name(name)).stem))
+        if len(phones) != 1:
+            raise ValueError(f"ZIP 第 {index:,} 张图片的文件名需要有一个可识别的手机号。")
+        phone = phones.pop()
+        if phone in seen:
+            raise ValueError(f"ZIP 第 {index:,} 张图片的手机号与前面的图片重复，无法一一对应 TXT。")
+        seen.add(phone)
+        image_phones.append(phone)
 
-    for output, start, _ in output_plans:
-        count = 0
-        with open(source, encoding=encoding, newline="") as src, open(output, "w", encoding="utf-8", newline="") as dst:
-            for index, line in enumerate(src, 1):
-                keep = index <= cut_row if start == 0 else index > cut_row
-                if keep:
-                    dst.write(line)
-                    count += 1
-        counts.append(count)
-    return counts
+    encoding = detect_text_encoding(source)
+    lines_by_phone = {}
+    unmatched = 0
+    with open(source, encoding=encoding, newline="") as src:
+        for index, line in enumerate(src, 1):
+            if not line.strip():
+                continue
+            phones = set(phone_numbers(line))
+            if len(phones) != 1:
+                raise ValueError(f"TXT 第 {index:,} 行需要有一个可识别的手机号。")
+            phone = phones.pop()
+            if phone not in seen:
+                unmatched += 1
+                continue
+            if phone in lines_by_phone:
+                raise ValueError(f"TXT 第 {index:,} 行的手机号与前面重复，无法一一对应图片。")
+            lines_by_phone[phone] = line
+
+    missing = len(image_phones) - len(lines_by_phone)
+    if missing or unmatched:
+        raise ValueError(f"ZIP 和 TXT 的手机号无法一一对应。{missing:,} 张图片缺少对应行，"
+                         f"{unmatched:,} 行 TXT 找不到对应图片。请检查后更换对应 TXT。")
+
+    for output, start, stop in output_plans:
+        with open(output, "w", encoding="utf-8", newline="") as dst:
+            for index in range(start, stop):
+                line = lines_by_phone[image_phones[index]]
+                dst.write(line)
+                if index + 1 < stop and not line.endswith(("\r", "\n")):
+                    dst.write("\n")
 
 
 def _images(archive, max_expanded):
