@@ -482,7 +482,8 @@ async def send_index(cq: CallbackQuery, state: FSMContext):
     if start + 20 < len(names):
         buttons.append(InlineKeyboardButton(text="下一页", callback_data=f"imgzip:list:{page + 1}"))
     await cq.answer()
-    content = "\n".join(f"{index} · {name[:110]}" for index, name in enumerate(names[start:start + 20], start + 1))
+    content = "\n".join(f"{index} · {image_zip_split.image_display_name(name)[:110]}"
+                        for index, name in enumerate(names[start:start + 20], start + 1))
     await cq.message.answer(content, parse_mode=None,
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None)
 
@@ -499,7 +500,7 @@ async def pick_image(message: Message, state: FSMContext):
         await message.answer("没找到对应图片。请换个手机号或查看图片序号。", reply_markup=_job_keyboard(data))
         return
     if len(matches) > 1:
-        options = "\n".join(f"{i} · {names[i - 1][:120]}" for i in matches[:8])
+        options = "\n".join(f"{i} · {image_zip_split.image_display_name(names[i - 1])[:120]}" for i in matches[:8])
         extra = "\n其余匹配请看图片序号。" if len(matches) > 8 else ""
         await message.answer(f"找到了 {len(matches)} 张，请发送要切的图片序号。\n{options}{extra}",
                              parse_mode=None, reply_markup=_job_keyboard(data))
@@ -508,7 +509,8 @@ async def pick_image(message: Message, state: FSMContext):
     token = token_hex(6)
     await state.update_data(position=position, selection=token)
     data.update(position=position, selection=token)
-    await message.answer(f"切点是第 {position:,} 张：{names[position - 1][:250]}\n请选择要哪一段。",
+    display = image_zip_split.image_display_name(names[position - 1])
+    await message.answer(f"切点是第 {position:,} 张：{display[:250]}\n请选择要哪一段。",
                          parse_mode=None, reply_markup=_job_keyboard(data))
 
 

@@ -3,6 +3,7 @@ import re
 import shutil
 import stat
 import zipfile
+from collections import Counter
 from pathlib import PurePosixPath
 
 from services.phone_subtract import detect_text_encoding
@@ -15,6 +16,16 @@ MAX_OUTPUT_BYTES = 48 * 1024 * 1024
 _PHONE = re.compile(r"(?<![0-9])(?:(?:\+|00)?86)?(?P<cn>1[3-9][0-9]{9})(?![0-9])"
                     r"|(?<![0-9])(?:\+|00)(?P<intl>[1-9][0-9]{6,14})(?![0-9])")
 _NAME_DELIMITERS = " \t_+-—·,，;；:：|/()（）[]【】"
+_IMAGE_SERIAL = re.compile(r"^\s*[0-9]{1,6}(?:[ \t_+\-—·]+|[.、][ \t]*)")
+
+
+def image_display_name(filename):
+    """Remove a short serial prefix from the basename, keeping its directory."""
+    path = PurePosixPath(filename)
+    clean_stem = _IMAGE_SERIAL.sub("", path.stem, count=1)
+    if not clean_stem.strip(_NAME_DELIMITERS + ".") or clean_stem == path.stem:
+        return filename
+    return str(path.with_name(clean_stem + path.suffix))
 
 
 def phone_numbers(text):
@@ -23,7 +34,7 @@ def phone_numbers(text):
 
 
 def image_contact(filename):
-    stem = PurePosixPath(filename).stem
+    stem = PurePosixPath(image_display_name(filename)).stem
     matches = list(_PHONE.finditer(stem))
     if len(matches) != 1:
         return None
@@ -116,8 +127,14 @@ def find_images(names: list[str], query: str) -> list[int]:
         index = int(query)
         return [index] if 1 <= index <= len(names) else []
     folded = query.casefold()
-    exact = [index for index, name in enumerate(names, 1)
-             if folded in (name.casefold(), PurePosixPath(name).name.casefold(), PurePosixPath(name).stem.casefold())]
+    def exact_match(name):
+        for spelling in (name, image_display_name(name)):
+            path = PurePosixPath(spelling)
+            if folded in (spelling.casefold(), path.name.casefold(), path.stem.casefold()):
+                return True
+        return False
+
+    exact = [index for index, name in enumerate(names, 1) if exact_match(name)]
     if exact:
         return exact
     if re.fullmatch(r"[0-9+]{7,18}", query):
@@ -135,9 +152,16 @@ def write_segments(source, plans, max_expanded, max_output=MAX_OUTPUT_BYTES):
         for output, start, stop in plans:
             if not 0 <= start < stop <= len(images):
                 raise ValueError("切点无效，请重新选择图片。")
+            segment = images[start:stop]
+            clean_names = [image_display_name(name) for name, _ in segment]
+            counts = Counter(name.casefold() for name in clean_names)
+            originals = {name.casefold() for name, _ in segment}
             with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as packed:
-                for name, info in images[start:stop]:
-                    with archive.open(info) as src, packed.open(name, "w") as dst:
+                for (name, info), clean in zip(segment, clean_names):
+                    # Preserve the original name if stripping would make two entries collide.
+                    key = clean.casefold()
+                    target = clean if counts[key] == 1 and key not in originals else name
+                    with archive.open(info) as src, packed.open(target, "w") as dst:
                         shutil.copyfileobj(src, dst, length=256 * 1024)
             if output.stat().st_size > max_output:
                 raise ValueError("生成的 ZIP 超过发送大小限制。")
