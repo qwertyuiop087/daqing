@@ -147,15 +147,16 @@ def adjust_credits(user_id, delta, operator, note, request_id):
         raise ValueError("这次调整已经处理，请刷新记录。") from exc
 
 
-def credit_history(user_id, kind="", before=None, limit=20):
+def credit_history(user_id, kind="", before=None, limit=20, *, include_adjustments=True):
     user_id = parse_user_id(user_id)
-    if kind and kind not in RECORD_TYPES:
+    available = RECORD_TYPES if include_adjustments else {key: RECORD_TYPES[key] for key in ("buy", "use")}
+    if kind and kind not in available:
         raise ValueError("记录类型不正确。")
     with SessionLocal() as session:
         user = session.get(User, user_id)
         if user is None:
             raise ValueError("没有找到该用户。")
-        types = (RECORD_TYPES[kind],) if kind else tuple(RECORD_TYPES.values())
+        types = (available[kind],) if kind else tuple(available.values())
         stmt = select(WashOrder).where(WashOrder.user_id == user_id, WashOrder.type.in_(types))
         if before is not None:
             stmt = stmt.where(WashOrder.id < before)

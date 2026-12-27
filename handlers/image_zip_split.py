@@ -57,16 +57,65 @@ def _category_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="图片拆包 · 1 次", callback_data="imgzip:mode:split")],
         [InlineKeyboardButton(text="提取姓名手机号 · 1 次", callback_data="imgzip:mode:extract")],
-        [InlineKeyboardButton(text="购买次数", callback_data="imgzip:shop")],
+        [InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine"),
+         InlineKeyboardButton(text="购买次数", callback_data="imgzip:shop")],
         [InlineKeyboardButton(text="返回主菜单", callback_data="menu:home")],
     ])
 
 
 def _buy_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="购买次数", callback_data="imgzip:shop")],
+        [InlineKeyboardButton(text="购买次数", callback_data="imgzip:shop"),
+         InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine")],
         [InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")],
     ])
+
+
+@router.callback_query(F.data.regexp(r"^imgzip:mine(?::(all|buy|use):[0-9]{1,19})?$"))
+async def my_image_credits(cq: CallbackQuery):
+    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊里查看个人次数。", show_alert=True)
+        return
+    parts = cq.data.split(":")
+    kind, cursor = (parts[2], parts[3]) if len(parts) == 4 else ("all", "0")
+    await cq.answer()
+    try:
+        before = billing.parse_user_id(cursor) if cursor != "0" else None
+        result = await asyncio.to_thread(billing.credit_history, cq.from_user.id,
+                                         "" if kind == "all" else kind, before, 10, include_adjustments=False)
+    except ValueError:
+        await cq.message.answer("请重新打开「图片工具」，再查看我的次数。", reply_markup=_category_keyboard())
+        return
+
+    categories = {"all": "全部记录", "buy": "购买记录", "use": "使用记录"}
+    lines = ["🎟 我的次数", f"剩余 {result['credits']:,} 次", "", categories[kind]]
+    for row in result["records"]:
+        change = f"{row['delta']:+,} 次" if row["delta"] is not None else "次数未知"
+        detail = f"¥{row['amount']:.2f}" if row["amount"] is not None else row["detail"]
+        lines.append(f"{row['time']} · {row['type']} {change} · {detail}")
+    if not result["records"]:
+        lines.append("暂无记录。")
+
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"imgzip:mine:{tab}:0")
+             for tab, label in categories.items() if tab != kind]]
+    navigation = []
+    if before:
+        navigation.append(InlineKeyboardButton(text="最新记录", callback_data=f"imgzip:mine:{kind}:0"))
+    if result["next_before"]:
+        navigation.append(InlineKeyboardButton(text="更早记录", callback_data=f"imgzip:mine:{kind}:{result['next_before']}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    text = "\n".join(lines)
+    if len(parts) == 2:
+        await cq.message.answer(text, parse_mode=None, reply_markup=keyboard)
+    else:
+        try:
+            await cq.message.edit_text(text, parse_mode=None, reply_markup=keyboard)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                await cq.message.answer(text, parse_mode=None, reply_markup=keyboard)
 
 
 def _extract_keyboard(workdir):
