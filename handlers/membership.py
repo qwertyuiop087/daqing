@@ -1,7 +1,6 @@
 """会员中心 + 管理面板（卡密生成/删除/查询/统计、成员列表、加减天数、全站广播）。"""
 import asyncio
 import html
-import math
 import os
 import time
 
@@ -15,7 +14,9 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+
 from sqlalchemy import func, select
+from telethon import TelegramClient
 
 from config import settings
 from database import (
@@ -28,19 +29,11 @@ from database import (
     delete_card,
     find_user,
     get_config,
-    get_drop_notify_chat,
-    get_drop_notify_template,
-    get_drop_records,
-    get_drop_stats,
     get_or_create_user,
-    get_plans,
     is_member,
     redeem_card,
     remaining_days,
     set_config,
-    set_drop_notify_chat,
-    set_drop_notify_template,
-    set_plans,
 )
 from states import AdminStates, CashStates, RedeemStates
 from utils.helpers import cleanup_state
@@ -77,143 +70,33 @@ async def cb_membership(cq: CallbackQuery):
             cq.from_user.username or "",
             cq.from_user.first_name or "",
         )
-        from database import beijing_str, get_cash_balance, get_wash_balance
-
-        wash_balance = get_wash_balance(session, cq.from_user.id)
-        cash_balance = get_cash_balance(session, cq.from_user.id)
-        balances = (
-            f"💰 用户余额：¥{cash_balance:.4f} 元\n"
-            f"🧼 洗数据余额：¥{wash_balance:.4f} 元"
-        )
         if is_member(user):
             status = (
                 f"✅ <b>会员有效</b>\n\n"
                 f"到期时间：{beijing_str(user.membership_expires_at)}（北京时间）\n"
-                f"剩余天数：约 <b>{remaining_days(user)}</b> 天\n\n"
-                f"{balances}"
+                f"剩余天数：约 <b>{remaining_days(user)}</b> 天"
             )
         else:
             status = (
-                "❌ <b>未开通 / 已到期</b>\n\n兑换卡密后即可使用全部功能。\n\n"
-                f"{balances}"
+                "❌ <b>未开通 / 已到期</b>\n\n请兑换卡密，或联系管理员添加会员时长。"
             )
     await cq.answer()
     await cq.message.edit_text(
-        f"🎫 <b>会员中心</b>\n\n{status}\n\n"
-        "💰 用户余额：可提现，也可自己转进洗数据余额",
-        reply_markup=membership_kb(),
-    )
-
-
-@router.callback_query(F.data == "membership:referral")
-async def cb_referral(cq: CallbackQuery):
-    """邀请返佣：显示邀请链接、已邀请人数、累计返佣。"""
-    from database import (
-        ensure_invite_code,
-        get_cash_balance,
-        get_invitees,
-        get_referral_enabled,
-        get_referral_rates,
-        get_referral_stats,
-        get_referrer,
-        get_wash_balance,
-    )
-
-    await cq.answer()
-    with SessionLocal() as session:
-        user = get_or_create_user(
-            session,
-            cq.from_user.id,
-            cq.from_user.username or "",
-            cq.from_user.first_name or "",
-        )
-        enabled = get_referral_enabled(session)
-        wash_rate, member_rate = get_referral_rates(session)
-        code = ensure_invite_code(session, user)
-        stats = get_referral_stats(session, user.id)
-        balance = get_wash_balance(session, user.id)
-        cash_balance = get_cash_balance(session, user.id)
-        inviter = get_referrer(session, user.id)
-        invitees = get_invitees(session, user.id, limit=10)
-        inviter_text = ""
-        if inviter:
-            name = inviter.first_name or inviter.username or str(inviter.id)
-            inviter_text = f"\n我的邀请人：<b>{html.escape(name)}</b>（<code>{inviter.id}</code>）"
-        listed = []
-        for u in invitees:
-            name = u.first_name or u.username or str(u.id)
-            listed.append(f"· {html.escape(name)}（<code>{u.id}</code>）已注册")
-        invitees_text = ""
-        if listed:
-            invitees_text = "\n\n<b>我邀请的人</b>\n" + "\n".join(listed)
-        bot_username = (getattr(settings, "BOT_USERNAME", "") or "").lstrip("@")
-        if not bot_username:
-            from database import get_config as _get_config
-
-            bot_username = _get_config(session, "bot_username", "")
-
-    if not enabled:
-        await cq.message.edit_text(
-            "🎁 <b>邀请返佣</b>\n\n当前未开启，敬请期待。",
-            reply_markup=membership_kb(),
-        )
-        return
-
-    # 邀请链接直接用「机器人链接 + 我的 ID」，一眼能看出是谁邀请的
-    link = (
-        f"https://t.me/{bot_username}?start=ref_{user.id}"
-        if bot_username
-        else f"邀请码：<code>{code}</code>"
-    )
-    recent_lines = ""
-    if stats["recent"]:
-        rows = []
-        for r in stats["recent"]:
-            kind = "充值洗数据" if r.kind == "wash_recharge" else "开通会员"
-            rows.append(f"· {kind} ¥{r.base_amount:.2f} → 返 ¥{r.reward:.2f}")
-        recent_lines = "\n\n<b>最近返佣</b>\n" + "\n".join(rows)
-
-    await cq.message.edit_text(
-        "🎁 <b>邀请返佣</b>\n\n"
-        f"你的邀请链接：\n<code>{html.escape(link)}</code>\n\n"
-        f"· 好友通过链接进入并充值洗数据：你拿 <b>{wash_rate:g}%</b>\n"
-        f"· 好友开通会员：你拿 <b>{member_rate:g}%</b>\n"
-        "· 返佣进你的 <b>用户余额</b>：可提现，也可自己转进洗数据余额\n\n"
-        f"已邀请：<b>{stats['count']}</b> 人\n"
-        f"累计返佣：<b>¥{stats['total']:.4f}</b> 元\n"
-        f"当前用户余额：¥{cash_balance:.4f} 元\n"
-        f"当前洗数据余额：¥{balance:.4f} 元"
-        f"{inviter_text}"
-        f"{invitees_text}"
-        f"{recent_lines}",
+        f"🎫 <b>会员中心</b>\n\n{status}",
         reply_markup=membership_kb(),
     )
 
 
 @router.callback_query(F.data == "membership:cash")
 async def cb_cash(cq: CallbackQuery):
-    """用户余额页：可提现，可转洗数据，洗数据不能转回来。"""
-    from database import get_cash_balance, get_wash_balance
+    """提供现有用户余额及提现入口。"""
+    from database import get_cash_balance
 
     await cq.answer()
     with SessionLocal() as session:
-        user = get_or_create_user(
-            session,
-            cq.from_user.id,
-            cq.from_user.username or "",
-            cq.from_user.first_name or "",
-        )
-        cash = get_cash_balance(session, user.id)
-        wash = get_wash_balance(session, user.id)
-
+        cash = get_cash_balance(session, cq.from_user.id)
     await cq.message.edit_text(
-        "💰 <b>我的余额</b>\n\n"
-        f"用户余额：<b>¥{cash:.4f}</b> 元\n"
-        f"洗数据余额：<b>¥{wash:.4f}</b> 元\n\n"
-        "用户余额可以：\n"
-        "· 自己转进洗数据余额（立即可用）\n"
-        "· 申请提现（管理员人工打款）\n\n"
-        "洗数据余额只能用于洗数据，不能转回用户余额。",
+        f"💰 <b>我的余额</b>\n\n用户余额：<b>¥{cash:.4f}</b> 元",
         reply_markup=cash_kb(),
     )
 
@@ -229,7 +112,7 @@ async def cb_cash_history(cq: CallbackQuery):
 
     kind_names = {
         "referral": "邀请返佣",
-        "transfer_out": "转入洗数据",
+        "transfer_out": "历史余额转出",
         "withdraw": "提现申请",
         "withdraw_refund": "提现退回",
         "manual": "管理员调整",
@@ -244,48 +127,6 @@ async def cb_cash_history(cq: CallbackQuery):
     body = "\n".join(lines) if lines else "暂无记录"
     await cq.message.edit_text(
         f"📜 <b>用户余额明细</b>\n\n当前余额：<b>¥{cash:.4f}</b> 元\n\n{body}",
-        reply_markup=cash_kb(),
-    )
-
-
-@router.callback_query(F.data == "cash:to_wash")
-async def cb_cash_to_wash(cq: CallbackQuery, state: FSMContext):
-    from database import get_cash_balance
-
-    await cq.answer()
-    with SessionLocal() as session:
-        cash = get_cash_balance(session, cq.from_user.id)
-    await cq.message.edit_text(
-        "🔄 <b>转入洗数据余额</b>\n\n"
-        f"当前用户余额：<b>¥{cash:.4f}</b> 元\n\n"
-        "请输入要转入的金额（最多转全部，最少 1 元）：",
-        reply_markup=cancel_kb(),
-    )
-    await state.set_state(CashStates.waiting_transfer_amount)
-
-
-@router.message(CashStates.waiting_transfer_amount, F.text)
-async def cash_transfer_amount(message: Message, state: FSMContext):
-    from database import get_cash_balance, get_wash_balance, transfer_cash_to_wash
-
-    raw = (message.text or "").strip().replace("元", "")
-    try:
-        amount = round(float(raw), 4)
-    except ValueError:
-        await message.answer("请输入数字金额，例如 <code>10</code>。")
-        return
-    with SessionLocal() as session:
-        ok, note = transfer_cash_to_wash(session, message.from_user.id, amount)
-        cash = get_cash_balance(session, message.from_user.id)
-        wash = get_wash_balance(session, message.from_user.id)
-    await cleanup_state(state)
-    if not ok:
-        await message.answer(f"⚠️ {note}", reply_markup=cash_kb())
-        return
-    await message.answer(
-        f"✅ {note}\n\n"
-        f"用户余额：¥{cash:.4f} 元\n"
-        f"洗数据余额：¥{wash:.4f} 元",
         reply_markup=cash_kb(),
     )
 
@@ -482,26 +323,9 @@ async def admin_panel(event):
             await event.answer("⛔ 无权限")
         return
 
-    from database import get_wash_price_floor, get_wash_quota, get_washed_total
-    with SessionLocal() as session:
-        floor = get_wash_price_floor(session)
-        quota = get_wash_quota(session)
-        washed = get_washed_total(session)
-    quota_text = f"{quota:,} 行" if quota > 0 else "不限"
     is_super = is_super_admin(event.from_user.id)
     role = "👑 总管理员" if is_super else "🔧 管理员"
-    text = (
-        f"🔧 <b>管理面板（{role}）</b>\n\n"
-        f"💲 洗数据价格下限：¥{floor:.4f} 元/行\n"
-        f"📊 累计洗数据配额：{quota_text}（已洗 {washed:,} 行）\n"
-    )
-    if is_super:
-        text += "\n你可以控制配额、价格下限，并增删管理员。\n请选择操作："
-    else:
-        text += (
-            "\n⚠️ 「累计洗数据配额」「价格下限」「管理员管理」仅总管理员可操作，"
-            "其余功能你都可以用。\n请选择操作："
-        )
+    text = f"🔧 <b>管理面板（{role}）</b>\n\n请选择操作："
     kb = admin_kb(is_super=is_super)
     if isinstance(event, CallbackQuery):
         await event.answer()
@@ -597,7 +421,6 @@ async def admin_stats(cq: CallbackQuery):
     if not is_admin(cq.from_user.id):
         await cq.answer("⛔ 无权限", show_alert=True)
         return
-    from sqlalchemy import func, select
 
     from database import CardKey
 
@@ -696,8 +519,7 @@ async def admin_members(cq: CallbackQuery):
             if is_member(u)
             else "无会员"
         )
-        wash_balance = u.wash_balance or 0
-        lines.append(f"{u.id} | @{name} | {status} | 洗数据余额:¥{wash_balance:.2f}")
+        lines.append(f"{u.id} | @{name} | {status}")
 
     header = f"👥 <b>成员列表：共 {len(users)} 人</b>\n\n"
     if len(lines) <= 30:
@@ -1066,341 +888,10 @@ async def admin_edit_welcome_input(message: Message, state: FSMContext):
     await cleanup_state(state)
 
 
-# ---------------- 套餐设置 ----------------
 
 
-@router.callback_query(F.data == "admin:edit_plans")
-async def admin_edit_plans_start(cq: CallbackQuery, state: FSMContext):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-    with SessionLocal() as session:
-        plans = get_plans(session)
-
-    plan_lines = "\n".join([f"  • {p['days']}天 → {p['price']} USDT" for p in plans])
-    await cq.message.edit_text(
-        "💎 <b>套餐设置</b>\n\n"
-        f"当前套餐：\n{plan_lines}\n\n"
-        "────────────\n"
-        "请发送新的套餐列表，格式：<code>天数:价格,天数:价格</code>\n"
-        "例如：<code>7:1,30:3,90:8,365:25</code>\n\n"
-        "发「重置」恢复默认套餐。",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.edit_plans)
 
 
-@router.message(AdminStates.edit_plans, F.text)
-async def admin_edit_plans_input(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ 无权限")
-        await cleanup_state(state)
-        return
-
-    raw = (message.text or "").strip()
-
-    if raw == "重置":
-        with SessionLocal() as session:
-            set_config(session, "plans", "")
-        await message.answer("✅ 已恢复默认套餐。", reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)))
-        await cleanup_state(state)
-        return
-
-    # 解析格式：7:5,30:15,90:40
-    try:
-        plans = []
-        for item in raw.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            days_s, price_s = item.split(":")
-            days = int(days_s.strip())
-            price = float(price_s.strip())
-            if days < 1 or price < 0.01 or not math.isfinite(price):
-                raise ValueError("参数不合法")
-            plans.append({"days": days, "price": price})
-        if not plans:
-            raise ValueError("至少一个套餐")
-    except Exception:
-        await message.answer("格式错误，请按「天数:价格,天数:价格」发送，例如：<code>7:5,30:15,90:40</code>")
-        return
-
-    with SessionLocal() as session:
-        set_plans(session, plans)
-
-    plan_lines = "\n".join([f"  • {p['days']}天 → ¥{p['price']}" for p in plans])
-    await message.answer(
-        f"✅ 套餐已保存！当前套餐：\n{plan_lines}",
-        reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-    )
-    await cleanup_state(state)
-
-
-# ---------------- 洗数据定价设置 ----------------
-
-@router.callback_query(F.data == "admin:edit_wash_prices")
-async def admin_edit_wash_prices_start(cq: CallbackQuery, state: FSMContext):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    from database import get_wash_price_floor, get_wash_prices
-    with SessionLocal() as session:
-        prices = get_wash_prices(session)
-        floor = get_wash_price_floor(session)
-
-    price_lines = "\n".join(
-        [f"  • {p['min_rows']:,} 行以上 → ¥{p['price_per_row']:.4f} 元/行" for p in prices]
-    )
-
-    await cq.message.edit_text(
-        "💲 <b>洗数据阶梯定价</b>\n\n"
-        f"当前定价：\n{price_lines}\n\n"
-        f"价格下限：<b>¥{floor:.4f} 元/行</b>（档位单价不得低于该值）\n\n"
-        "────────────\n"
-        "发送新的定价，格式：<code>行数:单价,行数:单价</code>\n"
-        "例如：<code>0:0.0013,100000:0.0010</code>\n\n"
-        "发「重置」恢复默认。",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.edit_wash_prices)
-
-
-@router.message(AdminStates.edit_wash_prices, F.text)
-async def admin_edit_wash_prices_input(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ 无权限")
-        await cleanup_state(state)
-        return
-
-    raw = (message.text or "").strip()
-
-    if raw == "重置":
-        from database import set_wash_prices, DEFAULT_WASH_PRICES
-        with SessionLocal() as session:
-            set_wash_prices(session, DEFAULT_WASH_PRICES)
-        await message.answer("✅ 已恢复默认定价。", reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)))
-        await cleanup_state(state)
-        return
-
-    try:
-        prices = []
-        for item in raw.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            rows_s, price_s = item.split(":")
-            min_rows = int(rows_s.strip())
-            price_per_row = float(price_s.strip())
-            if min_rows < 0 or price_per_row <= 0 or not math.isfinite(price_per_row):
-                raise ValueError("参数不合法")
-            prices.append({"min_rows": min_rows, "price_per_row": price_per_row})
-        if not prices:
-            raise ValueError("至少一个档位")
-    except Exception:
-        await message.answer("格式错误，请按「行数:单价,行数:单价」发送，例如：<code>0:0.0018,100000:0.0014</code>")
-        return
-
-    # 检查是否低于价格下限
-    from database import get_wash_price_floor
-    with SessionLocal() as session:
-        floor = get_wash_price_floor(session)
-    low = [p for p in prices if p["price_per_row"] < floor]
-    if low:
-        await message.answer(
-            f"⚠️ 有档位单价低于价格下限 <b>¥{floor:.4f} 元/行</b>：\n"
-            + "\n".join(
-                f"  • {p['min_rows']:,} 行以上 → ¥{p['price_per_row']:.4f} 元/行"
-                for p in low
-            )
-            + "\n\n请调整后重发，或先在「洗数据价格下限」中修改下限。",
-            parse_mode="HTML",
-        )
-        return
-
-    from database import set_wash_prices
-    with SessionLocal() as session:
-        set_wash_prices(session, prices)
-
-    price_lines = "\n".join(
-        [f"  • {p['min_rows']:,} 行以上 → ¥{p['price_per_row']:.4f} 元/行" for p in prices]
-    )
-    await message.answer(
-        f"✅ 定价已保存！当前定价：\n{price_lines}",
-        reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-    )
-    await cleanup_state(state)
-
-
-# ---------------- 洗数据价格下限 ----------------
-
-@router.callback_query(F.data == "admin:set_price_floor")
-async def admin_set_price_floor_start(cq: CallbackQuery, state: FSMContext):
-    if not is_super_admin(cq.from_user.id):
-        await cq.answer("⛔ 仅总管理员可用", show_alert=True)
-        return
-    await cq.answer()
-
-    from database import get_wash_price_floor, DEFAULT_WASH_PRICE_FLOOR
-    with SessionLocal() as session:
-        floor = get_wash_price_floor(session)
-
-    await cq.message.edit_text(
-        "💲 <b>洗数据价格下限</b>\n\n"
-        f"当前价格下限：<b>¥{floor:.4f} 元/行</b>\n\n"
-        "────────────\n"
-        "发送新的价格下限（元/行），例如：<code>0.0010</code>\n"
-        "设置后，所有洗数据档位单价不得低于该值（已有更低档位会自动按下限计费）。\n\n"
-        f"发「重置」恢复默认 ¥{DEFAULT_WASH_PRICE_FLOOR}。",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.set_price_floor)
-
-
-@router.message(AdminStates.set_price_floor, F.text)
-async def admin_set_price_floor_input(message: Message, state: FSMContext):
-    if not is_super_admin(message.from_user.id):
-        await message.answer("⛔ 仅总管理员可用")
-        await cleanup_state(state)
-        return
-
-    raw = (message.text or "").strip()
-    if raw == "重置":
-        from database import set_wash_price_floor, DEFAULT_WASH_PRICE_FLOOR
-        with SessionLocal() as session:
-            set_wash_price_floor(session, DEFAULT_WASH_PRICE_FLOOR)
-        await message.answer(
-            f"✅ 已恢复默认价格下限 ¥{DEFAULT_WASH_PRICE_FLOOR:.4f} 元/行。",
-            reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-        )
-        await cleanup_state(state)
-        return
-
-    try:
-        value = float(raw)
-        if value <= 0 or not math.isfinite(value):
-            raise ValueError
-    except Exception:
-        await message.answer("格式错误，请输入大于 0 的数字，例如：0.0010")
-        return
-
-    from database import set_wash_price_floor
-    with SessionLocal() as session:
-        set_wash_price_floor(session, value)
-
-    await message.answer(
-        f"✅ 洗数据价格下限已设为 <b>¥{value:.4f} 元/行</b>。\n\n"
-        "之后设置的洗数据档位单价不得低于该值。",
-        reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-    )
-    await cleanup_state(state)
-
-
-# ---------------- 累计洗数据配额 ----------------
-
-@router.callback_query(F.data == "admin:set_wash_quota")
-async def admin_set_wash_quota_start(cq: CallbackQuery, state: FSMContext):
-    if not is_super_admin(cq.from_user.id):
-        await cq.answer("⛔ 仅总管理员可用", show_alert=True)
-        return
-    await cq.answer()
-
-    from database import get_wash_quota, get_washed_total
-    with SessionLocal() as session:
-        quota = get_wash_quota(session)
-        washed = get_washed_total(session)
-
-    quota_text = f"{quota:,} 行" if quota > 0 else "不限制（0）"
-    remain = (quota - washed) if quota > 0 else None
-    remain_text = f"{remain:,} 行" if remain is not None else "不限"
-
-    await cq.message.edit_text(
-        "📊 <b>累计洗数据配额</b>\n\n"
-        f"当前配额：<b>{quota_text}</b>\n"
-        f"累计已洗：<b>{washed:,} 行</b>\n"
-        f"剩余可洗：<b>{remain_text}</b>\n\n"
-        "────────────\n"
-        "发送新的累计可洗数据总量（行数），例如：<code>1000000</code>\n"
-        "达到上限后将不再接受新的洗数据任务（<code>0</code> 表示不限制）。",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.set_wash_quota)
-
-
-@router.message(AdminStates.set_wash_quota, F.text)
-async def admin_set_wash_quota_input(message: Message, state: FSMContext):
-    if not is_super_admin(message.from_user.id):
-        await message.answer("⛔ 仅总管理员可用")
-        await cleanup_state(state)
-        return
-
-    raw = (message.text or "").strip()
-    if raw == "重置":
-        from database import set_wash_quota
-        with SessionLocal() as session:
-            set_wash_quota(session, 0)
-        await message.answer(
-            "✅ 已恢复不限制（0）。",
-            reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-        )
-        await cleanup_state(state)
-        return
-
-    if not raw.isdigit():
-        await message.answer("格式错误，请输入整数行数，例如：1000000（0 表示不限制）")
-        return
-
-    value = int(raw)
-    from database import set_wash_quota
-    with SessionLocal() as session:
-        set_wash_quota(session, value)
-
-    if value == 0:
-        text = "✅ 累计洗数据配额已设为 <b>不限制</b>。"
-    else:
-        text = f"✅ 累计洗数据配额已设为 <b>{value:,} 行</b>。"
-    await message.answer(
-        text,
-        reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-    )
-    await cleanup_state(state)
-
-
-# ---------------- 洗数据用量统计 ----------------
-
-@router.callback_query(F.data == "admin:wash_usage")
-async def admin_wash_usage(cq: CallbackQuery):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    from database import get_washed_breakdown, get_wash_quota
-    with SessionLocal() as session:
-        charged, pending = get_washed_breakdown(session)
-        quota = get_wash_quota(session)
-    total = charged + pending
-
-    quota_text = f"{quota:,} 行" if quota > 0 else "不限制"
-    remain = (quota - total) if quota > 0 else None
-    remain_text = f"{remain:,} 行" if remain is not None else "不限"
-
-    await cq.message.edit_text(
-        "📊 <b>洗数据用量统计</b>\n\n"
-        f"🧼 累计已洗数据：<b>{total:,} 行</b>\n"
-        f"　└ 已完成（已扣费）：{charged:,} 行\n"
-        f"　└ 处理中（待扣费）：{pending:,} 行\n\n"
-        f"🎯 累计配额：{quota_text}\n"
-        f"　└ 剩余可洗：<b>{remain_text}</b>",
-        reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)),
-        parse_mode="HTML",
-    )
 
 
 # ---------------- 管理员管理（仅总管理员） ----------------
@@ -1417,9 +908,7 @@ def _admin_manage_kb():
 
 def _has_explicit_super() -> bool:
     """是否显式配置了总管理员。没配时不允许增删管理员，避免普通管理员互相提权。"""
-    from config import settings as _s
-
-    return bool(_s.SUPER_ADMIN_IDS)
+    return bool(settings.SUPER_ADMIN_IDS)
 
 
 @router.callback_query(F.data == "admin:manage_admins")
@@ -1545,232 +1034,7 @@ async def admin_remove_admin_input(message: Message, state: FSMContext):
     await cleanup_state(state)
 
 
-# ---------------- 绑定洗数据群 ----------------
 
-@router.callback_query(F.data == "admin:bind_wash")
-async def admin_bind_wash_start(cq: CallbackQuery, state: FSMContext):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    with SessionLocal() as session:
-        current = get_config(session, "wash_chat_id", "")
-
-    current_name = f"当前绑定：{current}" if current else "未绑定"
-
-    await cq.message.edit_text(
-        f"🧼 <b>绑定洗数据群</b>\n\n"
-        f"{current_name}\n\n"
-        "────────────\n"
-        "使用方法：\n"
-        "1. 把机器人拉进洗数据群\n"
-        "2. 在洗数据群里发命令：<code>/bind_wash</code>\n"
-        "3. 我会自动读取群ID并绑定\n\n"
-        "把机器人拉进洗数据群后，在群里发 /bind_wash 命令。",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.bind_wash_chat)
-
-
-@router.message(Command("bind_wash"))
-async def admin_bind_wash_got(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ 无权限")
-        await cleanup_state(state)
-        return
-
-    # 必须在群里发这个命令才有用
-    if message.chat.type == "private":
-        await message.answer("⚠️ 请在洗数据群里发这个命令。")
-        return
-
-    chat_id = str(message.chat.id)
-    chat_title = message.chat.title or "未知群"
-
-    with SessionLocal() as session:
-        set_config(session, "wash_chat_id", chat_id)
-
-    # 小号只监听「绑定的群」，换群后要重启小号才能重新订阅
-    try:
-        from utils.telethon_client import start_userbot
-        await start_userbot(message.bot)
-    except Exception as e:
-        print(f"⚠️ 重启小号监听失败：{e}")
-
-    await message.answer(
-        f"✅ 已绑定洗数据群！\n\n"
-        f"群名称：{chat_title}\n"
-        f"群ID：{chat_id}\n\n"
-        "用户上传的洗数据文件会自动转发到这个群。\n（小号已切换为只监听这个群）",
-    )
-    # 私聊里发提示
-    try:
-        from aiogram import Bot
-        bot = message.bot
-        await bot.send_message(
-            chat_id=message.from_user.id,
-            text=f"✅ 洗数据群已绑定：{chat_title}（{chat_id}）",
-            reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-        )
-    except Exception:
-        pass
-    await cleanup_state(state)
-
-
-# ---------------- 隐藏掉落：记录后台 / 通知群绑定 / 通知模板 ----------------
-
-@router.callback_query(F.data == "admin:drop_records")
-async def admin_drop_records(cq: CallbackQuery):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    with SessionLocal() as session:
-        stats = get_drop_stats(session)
-        records = get_drop_records(session, 30)
-        notify_chat = get_drop_notify_chat(session)
-
-    lines = [
-        "🎁 <b>掉落记录</b>\n\n"
-        f"累计掉落：{stats['total_cnt']} 次 / {stats['total_days']} 天\n"
-        f"├ 普通功能：{stats['other_cnt']} 次 / {stats['other_days']} 天\n"
-        f"├ 洗数据：{stats['wash_cnt']} 次 / {stats['wash_days']} 天\n"
-        f"└ 今日：{stats['today_cnt']} 次 / {stats['today_days']} 天\n\n"
-        f"📢 通知群：{'已绑定 ' + notify_chat if notify_chat else '未绑定'}\n"
-        "────────────\n"
-        "<b>最近掉落：</b>"
-    ]
-    if not records:
-        lines.append("（暂无掉落记录）")
-    for r in records:
-        who = f"@{r.username}" if r.username else str(r.user_id)
-        tag = "🧼" if r.is_wash else "📄"
-        lines.append(
-            f"{beijing_str(r.created_at)} {tag} {who} · {r.feature} · +{r.days}天"
-        )
-    await cq.message.edit_text(
-        "\n".join(lines),
-        reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "admin:bind_drop_chat")
-async def admin_bind_drop_chat_start(cq: CallbackQuery, state: FSMContext):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    with SessionLocal() as session:
-        current = get_drop_notify_chat(session)
-    current_name = f"当前绑定：{current}" if current else "未绑定"
-
-    await cq.message.edit_text(
-        f"🎁 <b>绑定抽奖通知群</b>\n\n"
-        f"{current_name}\n\n"
-        "────────────\n"
-        "使用方法：\n"
-        "1. 把机器人拉进抽奖通知群\n"
-        "2. 在群里发命令：<code>/bind_drop</code>\n"
-        "3. 我会自动读取群ID并绑定\n\n"
-        "之后有人抽中奖品，通知会自动发到这个群。",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.bind_drop_chat)
-
-
-@router.message(Command("bind_drop"))
-async def admin_bind_drop_got(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ 无权限")
-        await cleanup_state(state)
-        return
-
-    # 必须在群里发这个命令才有用
-    if message.chat.type == "private":
-        await message.answer("⚠️ 请在抽奖通知群里发这个命令。")
-        return
-
-    chat_id = str(message.chat.id)
-    chat_title = message.chat.title or "未知群"
-
-    with SessionLocal() as session:
-        set_drop_notify_chat(session, chat_id)
-
-    await message.answer(
-        f"✅ 已绑定抽奖通知群！\n\n"
-        f"群名称：{chat_title}\n"
-        f"群ID：{chat_id}\n\n"
-        "之后有人抽中奖品，通知会自动发到这个群。",
-    )
-    # 私聊里发提示
-    try:
-        await message.bot.send_message(
-            chat_id=message.from_user.id,
-            text=f"✅ 抽奖通知群已绑定：{chat_title}（{chat_id}）",
-            reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-        )
-    except Exception:
-        pass
-    await cleanup_state(state)
-
-
-@router.callback_query(F.data == "admin:edit_drop_template")
-async def admin_edit_drop_template_start(cq: CallbackQuery, state: FSMContext):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    with SessionLocal() as session:
-        current = get_drop_notify_template(session)
-
-    from utils.drops import drop_template_hint
-    await cq.message.edit_text(
-        "🎁 <b>掉落通知模板</b>\n\n"
-        "发送新的模板内容即可（支持换行）。\n\n"
-        f"<b>当前模板：</b>\n<code>{html.escape(current)}</code>\n\n"
-        f"{drop_template_hint()}",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.edit_drop_template)
-
-
-@router.message(AdminStates.edit_drop_template, F.text)
-async def admin_edit_drop_template_input(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ 无权限")
-        await cleanup_state(state)
-        return
-
-    template = (message.text or "").strip()
-    if not template:
-        await message.answer("模板不能为空，请重新发送。")
-        return
-
-    with SessionLocal() as session:
-        set_drop_notify_template(session, template)
-
-    preview = template.format(
-        user_id="123456789",
-        username="user123",
-        feature="文件切割",
-        days=5,
-        expires="2026-12-31 23:59",
-    )
-    await message.answer(
-        f"✅ 掉落通知模板已更新！\n\n"
-        f"<b>预览：</b>\n{preview}",
-        reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-        parse_mode="HTML",
-    )
-    await cleanup_state(state)
 
 # 所有可设置图标的按钮列表
 BTN_ICONS_LIST = [
@@ -1790,14 +1054,8 @@ BTN_ICONS_LIST = [
     ("催收分包", "menu:sort"),
     ("车牌分包", "menu:plate"),
     ("Excel转txt", "menu:xlsx"),
-    ("洗数据", "menu:wash"),
-    ("抽奖中心", "menu:lottery"),
     ("会员中心", "menu:membership"),
-    ("购买会员", "buy:plans"),
     ("管理面板", "menu:admin"),
-    ("预撞库开关", "admin:im_prewash"),
-    ("清空撞库库", "admin:imdb_clear"),
-    ("绑定抽奖通知群", "admin:bind_drop_chat"),
 ]
 
 
@@ -1984,7 +1242,6 @@ def alt_login_kb() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
-# ---------------- 洗数据账单 ----------------
 
 @router.callback_query(F.data == "admin:alt_delete")
 async def admin_alt_delete(cq: CallbackQuery):
@@ -1993,7 +1250,7 @@ async def admin_alt_delete(cq: CallbackQuery):
         return
     await cq.answer()
 
-    from database import get_config, delete_config
+    from database import delete_config
     with SessionLocal() as session:
         # 删除所有小号相关的配置
         for key in ["alt_session", "alt_username", "alt_user_id", "alt_status"]:
@@ -2004,243 +1261,6 @@ async def admin_alt_delete(cq: CallbackQuery):
         reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)),
     )
 
-
-@router.callback_query(F.data == "admin:wash_orders")
-async def admin_wash_orders(cq: CallbackQuery):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    from database import WashOrder, User, beijing_str
-    from sqlalchemy import select, desc, func
-
-    with SessionLocal() as session:
-        orders = session.execute(
-            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj", "image_zip_usdt")))
-            .order_by(desc(WashOrder.created_at)).limit(20)
-        ).scalars().all()
-
-        # 统计：历史数据里扣费有正有负，统一按绝对值汇总，口径与网页后台一致
-        def _sum_abs(*types):
-            return session.execute(
-                select(func.sum(func.abs(WashOrder.cost))).where(WashOrder.type.in_(types))
-            ).scalar() or 0
-
-        total_recharge = _sum_abs("recharge")
-        total_deduct = _sum_abs("deduct", "image_zip")
-        total_refund = _sum_abs("refund")
-
-    if not orders:
-        await cq.message.edit_text("暂无洗数据账单。", reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)))
-        return
-
-    # 查用户名
-    user_ids = set(o.user_id for o in orders)
-    with SessionLocal() as session:
-        users = session.execute(select(User).where(User.id.in_(user_ids))).scalars().all()
-        user_map = {u.id: (u.username or u.first_name or str(u.id)) for u in users}
-
-    type_names = {"recharge": "充值", "deduct": "扣费", "refund": "退款", "lottery": "抽奖发放", "image_zip": "图片次数购买"}
-    lines = [
-        "📊 <b>最近20条洗数据账单</b>\n",
-        f"💰 总充值：¥{total_recharge:.2f} | 总扣费：¥{total_deduct:.2f} | 总退款：¥{total_refund:.2f}\n",
-        "────────────\n",
-    ]
-    for o in orders:
-        type_name = type_names.get(o.type, o.type)
-        # 扣费一律显示为负，其余为正（历史数据符号不一致，统一展示口径）
-        sign = "-" if o.type in {"deduct", "image_zip"} else "+"
-        uname = user_map.get(o.user_id, str(o.user_id))
-        lines.append(
-            f"[{type_name}] @{uname}({o.user_id}) | ¥{sign}{abs(float(o.cost or 0)):.4f}\n"
-            f"  文件：{html.escape(str(o.filename))} | {o.row_count:,}行\n"
-            f"  时间：{beijing_str(o.created_at)}\n"
-        )
-
-    # 加下载按钮
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    kb = InlineKeyboardBuilder()
-    kb.button(text="📥 下载全部账单", callback_data="wash:download_orders")
-    kb.button(text="🔙 返回", callback_data="admin:home")
-    kb.adjust(1)
-
-    await cq.message.edit_text(
-        "\n".join(lines),
-        reply_markup=kb.as_markup(),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "wash:download_orders")
-async def wash_download_orders(cq: CallbackQuery):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    from database import WashOrder, User, beijing_str
-    from sqlalchemy import select, desc
-    import tempfile
-    import os
-    import uuid
-
-    with SessionLocal() as session:
-        orders = session.execute(
-            select(WashOrder).where(WashOrder.type.not_in(("image_zip_use", "image_zip_adj", "image_zip_usdt")))
-            .order_by(desc(WashOrder.created_at))
-        ).scalars().all()
-
-        user_ids = set(o.user_id for o in orders)
-        users = session.execute(select(User).where(User.id.in_(user_ids))).scalars().all()
-        user_map = {u.id: (u.username or u.first_name or str(u.id)) for u in users}
-
-    if not orders:
-        await cq.answer("暂无账单可下载。", show_alert=True)
-        return
-
-    lines = ["洗数据账单导出", f"共 {len(orders)} 条记录", "=" * 50, ""]
-    type_names = {"recharge": "充值", "deduct": "扣费", "refund": "退款", "lottery": "抽奖发放", "image_zip": "图片次数购买"}
-    for o in orders:
-        type_name = type_names.get(o.type, o.type)
-        # 统一符号：扣费显示为负，其余为正
-        sign = "-" if o.type in {"deduct", "image_zip"} else "+"
-        uname = user_map.get(o.user_id, str(o.user_id))
-        lines.append(f"[{type_name}] @{uname}({o.user_id})")
-        lines.append(f"  金额: ¥{sign}{abs(float(o.cost or 0)):.4f}")
-        lines.append(f"  文件: {o.filename}")
-        lines.append(f"  行数: {o.row_count:,}")
-        lines.append(f"  时间: {beijing_str(o.created_at)}")
-        lines.append("-" * 30)
-
-    tmp = os.path.join(tempfile.gettempdir(), f"wash_orders_{uuid.uuid4().hex}.txt")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-
-    try:
-        await cq.message.answer_document(
-            FSInputFile(tmp, filename="洗数据账单.txt"),
-            caption=f"📥 共导出 {len(orders)} 条账单",
-        )
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-
-
-# ---------------- 洗数据加/扣余额 ----------------
-
-@router.callback_query(F.data == "admin:wash_balance")
-async def admin_wash_balance_start(cq: CallbackQuery, state: FSMContext):
-    if not is_admin(cq.from_user.id):
-        await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    await cq.answer()
-
-    await cq.message.edit_text(
-        "💰 <b>洗数据加/扣余额</b>\n\n"
-        "请发送：<code>用户ID或用户名 金额(正数加/负数扣)</code>\n"
-        "例如：\n"
-        "<code>123456 10</code> → 给用户ID加10元\n"
-        "<code>@zhangsan 10</code> → 给用户名加10元\n"
-        "<code>123456 -5</code> → 给用户扣5元",
-        reply_markup=cancel_kb(),
-        parse_mode="HTML",
-    )
-    await state.set_state(AdminStates.wash_balance_input)
-
-
-@router.message(AdminStates.wash_balance_input, F.text)
-async def admin_wash_balance_input(message: Message, state: FSMContext, bot: Bot):
-    if not is_admin(message.from_user.id):
-        await message.answer("⛔ 无权限")
-        await cleanup_state(state)
-        return
-
-    raw = (message.text or "").strip()
-    parts = raw.split()
-    if len(parts) != 2:
-        await message.answer("格式错误，请按「用户ID或用户名 金额」发送，例如：<code>123456 10</code>")
-        return
-
-    user_identifier = parts[0].lstrip("@")
-    amount = float(parts[1]) if parts[1].replace("-", "").replace(".", "").isdigit() else 0
-    if amount == 0:
-        await message.answer("金额格式错误，请输入数字。")
-        return
-
-    from database import WashOrder, User, add_wash_balance, deduct_wash_balance, get_wash_balance
-    from sqlalchemy import select
-
-    with SessionLocal() as session:
-        # 先按数字当用户ID查，不是就按用户名查（不区分大小写）
-        if user_identifier.isdigit():
-            user_id = int(user_identifier)
-            user = session.get(User, user_id)
-        else:
-            user = session.execute(
-                select(User).where(func.lower(User.username) == user_identifier.lower())
-            ).scalar_one_or_none()
-            user_id = user.id if user else None
-
-        # 数字 ID 不存在时 user 为 None，这里必须先判空，否则下面会崩溃
-        if user is None:
-            await message.answer("找不到这个用户（用户需先使用过机器人）。")
-            await cleanup_state(state)
-            return
-
-        user_name = user.username or user.first_name or str(user_id)
-
-        if amount >= 0:
-            add_wash_balance(session, user_id, amount)
-            type_name = "手动充值"
-        else:
-            ok = deduct_wash_balance(session, user_id, -amount)
-            if not ok:
-                balance = get_wash_balance(session, user_id)
-                await message.answer(
-                    f"⚠️ 扣费失败：该用户余额不足（当前 ¥{balance:.4f}），未记录扣费。"
-                )
-                await cleanup_state(state)
-                return
-            type_name = "手动扣费"
-
-        balance = get_wash_balance(session, user_id)
-
-        # 记录账单
-        order = WashOrder(
-            user_id=user_id,
-            filename=type_name,
-            row_count=0,
-            cost=amount,
-            type="recharge" if amount >= 0 else "deduct",
-        )
-        session.add(order)
-        session.commit()
-
-    sign = "+" if amount >= 0 else ""
-    await message.answer(
-        f"✅ 已操作！\n\n"
-        f"用户：@{user_name}（{user_id}）\n"
-        f"操作金额：¥{sign}{amount:.4f}\n"
-        f"当前余额：¥{balance:.4f} 元",
-        reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
-    )
-    # 加余额时通知用户本人（扣费不通知；用户屏蔽机器人时静默忽略）
-    if amount >= 0:
-        try:
-            await bot.send_message(
-                user_id,
-                "💰 <b>余额到账通知</b>\n\n"
-                f"管理员为你充值了 <b>¥{amount:.4f}</b> 洗数据余额！\n"
-                f"当前洗数据余额：<b>¥{balance:.4f}</b> 元\n\n"
-                "可用于「洗数据」功能，祝你使用愉快～",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-    await cleanup_state(state)
 
 
 # ---------------- 小号登录 ----------------
@@ -2263,8 +1283,7 @@ async def admin_note_cmd(message: Message):
             "查看：<code>/备注 8253614014</code>\n"
             "设置：<code>/备注 8253614014 老客户/渠道A</code>\n"
             "清空：<code>/备注 8253614014 -</code>\n\n"
-            "备注会显示在：后台成员列表、<code>/交付</code> 查单、"
-            "调整余额/天数时发给用户的通知里。",
+            "备注会显示在后台成员列表和账户调整通知里。",
             parse_mode="HTML",
         )
         return
@@ -2288,10 +1307,9 @@ async def admin_note_cmd(message: Message):
         note = (user.note or "").strip()
         uid = user.id
         member = f"{remaining_days(user)} 天" if is_member(user) else "无会员"
-        wash = float(user.wash_balance or 0)
         cash = float(user.cash_balance or 0)
 
-    head = f"📝 <b>用户 {uid}</b>\n\n· 会员：{member}\n· 洗数据余额：¥{wash:.4f}\n· 用户余额：¥{cash:.4f}"
+    head = f"📝 <b>用户 {uid}</b>\n\n· 会员：{member}\n· 用户余额：¥{cash:.4f}"
     if new_note is not None:
         head += f"\n\n✅ 备注已{'清空' if note == '' else '保存'}：{html.escape(note) or '（空）'}"
     else:
@@ -2485,7 +1503,6 @@ async def admin_alt_qr_start(cq: CallbackQuery, state: FSMContext, bot: Bot):
 
     _qr_cancel(cq.from_user.id)
     try:
-        from telethon import TelegramClient
         from telethon.sessions import StringSession
 
         client = TelegramClient(
@@ -2551,7 +1568,7 @@ async def _qr_wait_loop(admin_id, client, qr, msg, state, bot):
                 "✅ 扫码登录成功！\n\n"
                 f"用户名：@{me.username or '无'}\n"
                 f"名字：{me.first_name}\n\n"
-                "洗数据中转已自动启动。"
+                "空号检测中转已自动启动。"
             )
             try:
                 await client.disconnect()
@@ -2625,7 +1642,6 @@ async def admin_alt_login_step1(message: Message, state: FSMContext):
 
     # 发送验证码
     try:
-        from telethon import TelegramClient
         from telethon.sessions import StringSession
 
         client = TelegramClient(StringSession(), settings.TELETHON_API_ID, settings.TELETHON_API_HASH)
@@ -2659,7 +1675,6 @@ async def admin_alt_resend(cq: CallbackQuery, state: FSMContext):
         return
     await cq.answer("正在重新发送…")
     try:
-        from telethon import TelegramClient
         from telethon.sessions import StringSession
 
         # 旧 client 可能已经断开，重开一个更稳
@@ -2720,7 +1735,7 @@ async def admin_alt_login_step2(message: Message, state: FSMContext, bot: Bot):
             f"✅ 小号登录成功！\n\n"
             f"用户名：@{me.username or '无'}\n"
             f"名字：{me.first_name}\n\n"
-            "洗数据中转已自动启动。",
+            "空号检测中转已自动启动。",
             reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
         )
         await client.disconnect()
@@ -2811,7 +1826,7 @@ async def admin_alt_login_step3(message: Message, state: FSMContext, bot: Bot):
             f"✅ 小号登录成功！\n\n"
             f"用户名：@{me.username or '无'}\n"
             f"名字：{me.first_name}\n\n"
-            "洗数据中转已自动启动。",
+            "空号检测中转已自动启动。",
             reply_markup=admin_kb(is_super=is_super_admin(message.from_user.id)),
         )
         await client.disconnect()

@@ -10,7 +10,6 @@ from aiogram.types import CallbackQuery, Message
 from config import settings
 from services.file_ops import decode_bytes, read_file, sanitize_filename
 from states import DoubleRowStates
-from utils.drops import maybe_drop
 from utils.helpers import (
     cleanup_state,
     ensure_member,
@@ -218,7 +217,6 @@ async def double_row_done(cq: CallbackQuery, state: FSMContext):
             report += f"\n已跳过空白行：{total_blanks:,} 行。"
         await progress.edit_text(report + "\n开始发送结果：")
         await send_files_in_batches(cq.message, outputs)
-        await maybe_drop(cq.message, "单转双排")
     else:
         await progress.edit_text("⚠️ 没有文件转换成功。")
 

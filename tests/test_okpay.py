@@ -25,7 +25,6 @@ from database import (  # noqa: E402
     SessionLocal,
     WashOrder,
     get_or_create_user,
-    get_wash_balance,
     init_db,
     set_config,
 )
@@ -104,44 +103,6 @@ class TestOkpayCredit(unittest.TestCase):
             )
             session.commit()
 
-    def test_callback_credits_wash_balance(self):
-        uid = 910001
-        self._make_order("okpay_cb1", uid, 0, "100")
-
-        async def run():
-            app = webapp.build_app()
-            async with TestClient(TestServer(app)) as client:
-                body = {
-                    "status": "success", "code": 200,
-                    "data": {
-                        "order_id": "abc123", "unique_id": "okpay_cb1",
-                        "pay_user_id": 1, "amount": "100", "coin": "USDT",
-                        "status": 1, "type": "deposit",
-                    },
-                    "id": 10001,
-                }
-                body["sign"] = okpay.sign(body, TEST_TOKEN)
-                resp = await client.post("/okpay/callback", json=body)
-                self.assertEqual(resp.status, 200, await resp.text())
-                # 重复回调：幂等，不再加余额
-                resp2 = await client.post("/okpay/callback", json=body)
-                self.assertEqual(resp2.status, 200)
-
-        asyncio.run(run())
-
-        from sqlalchemy import select
-
-        from database import get_usdt_rate
-
-        with SessionLocal() as session:
-            rows = list(session.scalars(
-                select(WashOrder).where(WashOrder.user_id == uid)
-            ))
-            self.assertTrue(rows, "应写一条洗数据充值流水")
-            # 入账用的是实时汇率，测试里不重新取（会不一致），直接用流水金额核对
-            cost = rows[0].cost
-            self.assertAlmostEqual(get_wash_balance(session, uid), cost, places=2)
-
     def test_callback_bad_sign_is_rejected(self):
         self._make_order("okpay_cb2", 910002, 0, "10")
 
@@ -159,33 +120,6 @@ class TestOkpayCredit(unittest.TestCase):
 
         status = asyncio.run(run())
         self.assertEqual(status, 400)
-
-    def test_member_order_adds_days(self):
-        uid = 910003
-        self._make_order("okpay_mem", uid, 30, "3")
-
-        async def run():
-            app = webapp.build_app()
-            async with TestClient(TestServer(app)) as client:
-                body = {
-                    "status": "success", "code": 200,
-                    "data": {"order_id": "y", "unique_id": "okpay_mem", "amount": "3",
-                             "coin": "USDT", "status": 1, "type": "deposit"},
-                    "id": 10001,
-                }
-                body["sign"] = okpay.sign(body, TEST_TOKEN)
-                return (await client.post("/okpay/callback", json=body)).status
-
-        self.assertEqual(asyncio.run(run()), 200)
-        from sqlalchemy import select
-
-        from database import User, is_member
-
-        with SessionLocal() as session:
-            user = session.scalar(select(User).where(User.id == uid))
-            self.assertTrue(is_member(user), "会员天数应已生效")
-            self.assertIsNotNone(user.membership_expires_at)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

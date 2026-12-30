@@ -188,13 +188,14 @@ async def menu_image_zip(cq: CallbackQuery, state: FSMContext):
         return
     user = cq.from_user
     credits, balance = await asyncio.to_thread(billing.account, user.id, user.username or "", user.first_name)
+    old_balance = f"｜可用旧余额：¥{balance:.2f}" if balance > 0 else ""
     if await state.get_state() in BUSY:
         await cq.answer("当前图片包正在处理。", show_alert=True)
         return
     await cleanup_state(state)
     await state.set_state(States.paywall)
     await cq.answer()
-    await cq.message.answer(f"🖼 图片工具\n剩余次数：{credits:,} 次｜洗数据余额：¥{balance:.2f}\n"
+    await cq.message.answer(f"🖼 图片工具\n剩余次数：{credits:,} 次{old_balance}\n"
                             "图片拆包和姓名手机号提取共用次数，每完成一个功能扣 1 次。",
                             reply_markup=_category_keyboard())
 
@@ -242,15 +243,14 @@ async def image_shop(cq: CallbackQuery, state: FSMContext):
         return
     user = cq.from_user
     credits, balance = await asyncio.to_thread(billing.account, user.id, user.username or "", user.first_name)
+    old_balance = f"｜可用旧余额：¥{balance:.2f}" if balance > 0 else ""
     packages = await asyncio.to_thread(billing.get_packages)
     rows = [[InlineKeyboardButton(text=f"{count} 次 · ¥{cents / 100:.2f}", callback_data=f"imgzip:plan:{count}:{cents}")]
             for count, cents in sorted(packages.items())]
-    if packages:
-        rows.append([InlineKeyboardButton(text="充值洗数据余额", callback_data="wash:recharge")])
     rows.append([InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")])
     await cq.answer()
     detail = "请选择套餐，再选择支付方式。" if packages else "暂未开放购买，请联系管理员。"
-    await cq.message.answer(f"剩余次数：{credits:,} 次｜洗数据余额：¥{balance:.2f}\n{detail}",
+    await cq.message.answer(f"剩余次数：{credits:,} 次{old_balance}\n{detail}",
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
@@ -268,11 +268,12 @@ async def quote_image_package(cq: CallbackQuery, state: FSMContext):
     available = image_zip_payment.channels()
     rows = [[InlineKeyboardButton(text=f"{label}支付 · USDT", callback_data=f"imgzip:pay:{channel}:{token}")]
             for channel, label in image_zip_payment.CHANNEL_NAMES.items() if channel in available]
-    rows.extend([
-        [InlineKeyboardButton(text="洗数据余额支付", callback_data=f"imgzip:buy:{token}")],
-        [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")],
-    ])
-    await cq.message.answer(f"购买 {count} 次 · ¥{cents / 100:.2f}\n请选择支付方式。",
+    _, balance = await asyncio.to_thread(billing.account, cq.from_user.id)
+    if balance >= cents / 100:
+        rows.append([InlineKeyboardButton(text="使用旧余额", callback_data=f"imgzip:buy:{token}")])
+    detail = "请选择支付方式。" if rows else "暂时没有可用的支付方式，请联系管理员。"
+    rows.append([InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")])
+    await cq.message.answer(f"购买 {count} 次 · ¥{cents / 100:.2f}\n{detail}",
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
@@ -289,7 +290,7 @@ async def buy_image_package(cq: CallbackQuery, state: FSMContext):
     except ValueError as exc:
         await cq.message.answer(str(exc), reply_markup=_buy_keyboard())
         return
-    await cq.message.answer(f"✅ 已购买 {quote[1]} 次，现有 {credits:,} 次。洗数据余额 ¥{balance:.2f}。",
+    await cq.message.answer(f"✅ 已购买 {quote[1]} 次，现有 {credits:,} 次。剩余旧余额 ¥{balance:.2f}。",
                             reply_markup=_category_keyboard())
 
 
@@ -311,7 +312,7 @@ async def pay_image_package(cq: CallbackQuery, state: FSMContext):
         return
     except Exception:
         logger.exception("Could not create image package payment link")
-        await cq.message.answer("收款渠道暂时无法创建订单。请重新选择套餐，或改用洗数据余额。", reply_markup=_buy_keyboard())
+        await cq.message.answer("收款渠道暂时无法创建订单。请选择其他可用的支付方式，或稍后重试。", reply_markup=_buy_keyboard())
         return
     if order.status == "paid":
         await cq.message.answer("该图片次数订单已到账。", reply_markup=_category_keyboard())

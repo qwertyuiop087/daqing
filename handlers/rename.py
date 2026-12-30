@@ -10,7 +10,6 @@ from config import settings
 from services.file_ops import sanitize_filename
 from states import RenameStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir, send_files_in_batches
-from utils.drops import maybe_drop
 from utils.keyboards import cancel_kb, finish_upload_kb, menu_kb
 
 router = Router(name="rename")
@@ -95,6 +94,5 @@ async def rename_get_prefix(message: Message, state: FSMContext):
 
     await message.answer(f"✅ 已重命名为「{base}_序号.txt」，开始发送：")
     await send_files_in_batches(message, out)
-    await maybe_drop(message, "批量重命名")
     await message.answer(f"✅ 完成！共 {len(out)} 个文件。", reply_markup=menu_kb(message.from_user.id))
     await cleanup_state(state)

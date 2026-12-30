@@ -24,7 +24,7 @@ FIELDS = [
     "site_title", "brand", "hero_highlight", "hero_subtitle", "accent",
     "contact1", "contact2", "contact1_label", "contact2_label", "bot_link",
     "mock_name", "mock_status", "mock_chip1", "mock_chip2",
-    "toast_prefix", "toast_footer", "footer_text", "footer_note",
+    "footer_text", "footer_note",
     "logo_icon", "logo_suffix",
 ]
 

@@ -49,7 +49,7 @@ class TestMembershipCount(unittest.TestCase):
 
     def test_report_still_lists_other_sections(self):
         text = reminders.collect_daily_report()
-        for needle in ("对账日报", "收入（当日）", "消耗（当日）", "对账（全期累计）"):
+        for needle in ("日报", "新增用户", "图片次数已支付", "图片次数待支付"):
             self.assertIn(needle, text)
 
 

@@ -34,7 +34,7 @@ class TestAdminWrite(unittest.TestCase):
             async with TestClient(TestServer(app)) as c:
                 await c.post("/api/login", json={"username": "admin", "password": "test12345"})
                 r = await c.post(
-                    "/api/config/referral_wash_rate",
+                    "/api/config/usdt_rate",
                     json={"value": "6"},
                     headers={"Origin": "http://127.0.0.1", "Sec-Fetch-Site": "same-origin"},
                 )
@@ -48,7 +48,7 @@ class TestAdminWrite(unittest.TestCase):
             async with TestClient(TestServer(app)) as c:
                 await c.post("/api/login", json={"username": "admin", "password": "test12345"})
                 r = await c.post(
-                    "/api/config/referral_wash_rate",
+                    "/api/config/usdt_rate",
                     json={"value": "7"},
                     headers={"Origin": "https://evil.example.com", "Sec-Fetch-Site": "cross-site"},
                 )
@@ -62,7 +62,7 @@ class TestAdminWrite(unittest.TestCase):
             async with TestClient(TestServer(app)) as c:
                 await c.post("/api/login", json={"username": "admin", "password": "test12345"})
                 r = await c.post(
-                    "/api/config/referral_wash_rate",
+                    "/api/config/usdt_rate",
                     data="value=8",
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )

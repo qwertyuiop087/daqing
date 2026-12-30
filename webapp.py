@@ -8,6 +8,7 @@
 """
 import asyncio
 import hashlib
+import html
 import hmac
 import math
 import os
@@ -241,7 +242,7 @@ background:linear-gradient(120deg,#8b5cf6,#22d3ee);color:#fff;text-decoration:no
 </style></head>
 <body><div>
 <h1>错落雨分包机器人</h1>
-<p>号码数据处理 · 抽奖系统 · 会员服务</p>
+<p>文件处理与会员服务</p>
 <a href="https://t.me/sechou_bot">✈️ 打开机器人</a>
 <p class="note">网站页面文件还未上传（缺少 website/index.html），当前为备用页</p>
 </div></body></html>"""
@@ -402,46 +403,6 @@ async def stats_api(request: web.Request):
         return web.json_response(config_api.get_stats(session))
 
 
-async def public_feed(request: web.Request):
-    """公开中奖播报（无需登录）：最近 10 条真实中奖记录，用户名打码。"""
-
-    def build():
-        with database.SessionLocal() as session:
-            records = database.get_lottery_records(session, 50)
-        items = []
-        for r in records:
-            if r.prize_type == "none" or not r.prize_label or r.prize_label == "谢谢参与":
-                continue
-            name = (r.username or "").strip()
-            if name:
-                masked = (name[:3] + "**") if len(name) > 3 else (name[:1] + "**")
-            else:
-                masked = "匿名用户"
-            items.append(
-                {
-                    "user": masked,
-                    "prize": r.prize_label,
-                    "time": database.beijing_str(r.created_at),
-                }
-            )
-            if len(items) >= 10:
-                break
-        return {"ok": True, "items": items}
-
-    return web.json_response(_cached("feed", build))
-
-
-async def public_plans(request: web.Request):
-    """公开套餐列表（无需登录）：与机器人后台配置同步。"""
-
-    def build():
-        with database.SessionLocal() as session:
-            plans = database.get_plans(session)
-        return {"ok": True, "items": [{"days": int(p["days"]), "price": p["price"]} for p in plans]}
-
-    return web.json_response(_cached("plans", build))
-
-
 # ---------------- 成员管理 ----------------
 
 async def members_api(request: web.Request):
@@ -453,7 +414,7 @@ async def members_api(request: web.Request):
 
 
 async def members_adjust_api(request: web.Request):
-    """调整成员天数/余额（正数增加、负数扣减），并给用户发到账通知（仅增加时）。"""
+    """调整会员天数和用户余额，并通知用户。"""
     admin = _auth(request)
     try:
         data = await request.json()
@@ -462,30 +423,27 @@ async def members_adjust_api(request: web.Request):
     try:
         user_id = int(data.get("user_id", 0) or 0)
         days_delta = int(data.get("days_delta", 0) or 0)
-        balance_delta = float(data.get("balance_delta", 0) or 0)
+        if data.get("balance_delta") not in (None, "", 0, "0"):
+            raise web.HTTPBadRequest(text="该余额调整入口已停用")
         cash_delta = float(data.get("cash_delta", 0) or 0)
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="数值格式错误")
     # 拒绝 NaN / Infinity：JSON 解析会接受这些值，写库会永久损坏余额
-    if (
-        not math.isfinite(balance_delta)
-        or not math.isfinite(float(days_delta))
-        or not math.isfinite(cash_delta)
-    ):
+    if not math.isfinite(cash_delta):
         raise web.HTTPBadRequest(text="数值格式错误")
-    if abs(days_delta) > 365000 or abs(balance_delta) > 1e9 or abs(cash_delta) > 1e9:
+    if abs(days_delta) > 365000 or abs(cash_delta) > 1e9:
         raise web.HTTPBadRequest(text="调整数值超出允许范围")
     note = data.get("note", None)
     if note is not None:
         note = str(note)[:255]
     if not user_id:
         raise web.HTTPBadRequest(text="缺少用户")
-    if not days_delta and not balance_delta and not cash_delta and note is None:
+    if not days_delta and not cash_delta and note is None:
         raise web.HTTPBadRequest(text="调整值不能为空")
     with database.SessionLocal() as session:
         try:
             result = config_api.adjust_member(
-                session, user_id, days_delta, balance_delta, cash_delta, note=note
+                session, user_id, days_delta, cash_delta, note=note
             )
         except ValueError as e:
             raise web.HTTPBadRequest(text=str(e))
@@ -493,16 +451,12 @@ async def members_adjust_api(request: web.Request):
         database.log_audit(session, admin, "member_adjust", f"用户 {user_id}：{detail}")
     # 通知用户：加钱/加天数叫「到账通知」，扣钱/扣天数叫「账户调整通知」；
     # 带了备注就把备注一起发过去（老板要求：扣费 10 元的通知里要看到备注）。
-    if _bot and (days_delta or balance_delta or cash_delta):
+    if _bot and (days_delta or cash_delta):
         parts = []
         if days_delta > 0:
             parts.append(f"· 会员 +<b>{days_delta}</b> 天")
         elif days_delta < 0:
             parts.append(f"· 会员 −<b>{-days_delta}</b> 天")
-        if balance_delta > 0:
-            parts.append(f"· 洗数据余额 +<b>¥{balance_delta:.4f}</b>")
-        elif balance_delta < 0:
-            parts.append(f"· 洗数据余额 −<b>¥{-balance_delta:.4f}</b>")
         if cash_delta > 0:
             parts.append(f"· 用户余额 +<b>¥{cash_delta:.4f}</b>")
         elif cash_delta < 0:
@@ -510,7 +464,7 @@ async def members_adjust_api(request: web.Request):
 
         if parts:
             plus_only = all(
-                d > 0 for d in (days_delta, balance_delta, cash_delta) if d
+                d > 0 for d in (days_delta, cash_delta) if d
             )
             title = "🎉 <b>到账通知</b>" if plus_only else "🔔 <b>账户调整通知</b>"
             head = "管理员为你添加了：" if plus_only else "管理员调整了你的账户："
@@ -518,11 +472,9 @@ async def members_adjust_api(request: web.Request):
 
             note_text = (result.get("note") or "").strip()
             if note_text:
-                lines += ["", f"📝 备注：{note_text}"]
+                lines += ["", f"📝 备注：{html.escape(note_text)}"]
 
             tail = []
-            if balance_delta:
-                tail.append(f"洗数据余额：¥{float(result.get('wash_balance') or 0):.4f}")
             if cash_delta:
                 tail.append(f"用户余额：¥{float(result.get('cash_balance') or 0):.4f}")
             if tail:
@@ -710,12 +662,11 @@ async def okpay_test_api(request: web.Request):
 # ---------------- OKPay 收款回调 ----------------
 
 async def okpay_callback(request: web.Request):
-    """OKPay 充值成功回调：验签 → 幂等入账 → 返回 200。
+    """图片次数的 OKPay 支付回调：验签 → 幂等入账 → 返回 200。
 
     OKPay 要求：处理成功返回 HTTP 200，否则会重试（最多约 5 次）。
     """
     from utils import okaypay_client as okpay
-    from utils.pay_credit import credit_order
     from services import image_zip_payment
 
     shop_id, token, _cb = okpay.get_config_values()
@@ -735,14 +686,9 @@ async def okpay_callback(request: web.Request):
     order_id = str(data.get("unique_id") or "").strip()
     if not order_id:
         return web.json_response({"ok": True, "ignored": True})
-    try:
-        amount = float(data.get("amount") or 0)
-    except Exception:
-        amount = 0.0
-
     from sqlalchemy import select
 
-    from database import PaymentOrder, SessionLocal, get_usdt_rate_async
+    from database import PaymentOrder, SessionLocal
 
     notify_text = None
     user_id = None
@@ -755,15 +701,14 @@ async def okpay_callback(request: web.Request):
         if order is None:
             # 不是本系统的订单：返回 200，避免平台反复重试
             return web.json_response({"ok": True, "unknown_order": order_id})
-        direct = image_zip_payment.is_image_order(order_id)
-        if direct and (order.coin != "okpay" or str(data.get("coin", "")).upper() != "USDT"):
+        if not image_zip_payment.is_image_order(order_id):
             return web.json_response({"ok": True, "ignored": True})
-        if direct and order.status != "paid" and image_zip_payment.received_amount(data.get("amount")) is None:
+        if order.coin != "okpay" or str(data.get("coin", "")).upper() != "USDT":
+            return web.json_response({"ok": True, "ignored": True})
+        if order.status != "paid" and image_zip_payment.received_amount(data.get("amount")) is None:
             return web.json_response({"ok": False, "error": "missing paid amount"}, status=503)
-        rate = 0.0 if direct else await get_usdt_rate_async(session)
-        notify_text = credit_order(
-            session, order, data.get("amount") if direct else amount or float(order.amount or 0), rate,
-            str(data.get("order_id") or ""),
+        notify_text = image_zip_payment.credit_payment(
+            session, order, data.get("amount"), str(data.get("order_id") or ""),
         )
         if notify_text is None:
             return web.json_response({"ok": True, "already": True})
@@ -844,22 +789,6 @@ async def admins_remove_api(request: web.Request):
     return web.json_response({"ok": True, "removed": removed, "user_id": tg_id})
 
 
-# ---------------- 洗数据账单 ----------------
-
-async def wash_orders_api(request: web.Request):
-    """洗数据流水：充值/扣费/退款/抽奖 + 汇总，可按类型与用户筛选。"""
-    _auth(request)
-    type_filter = (request.query.get("type") or "").strip()
-    q = (request.query.get("q") or "").strip()[:64]
-    try:
-        limit = int(request.query.get("limit") or 100)
-    except Exception:
-        limit = 100
-    limit = max(1, min(limit, 500))
-    with database.SessionLocal() as session:
-        data = config_api.get_wash_orders(session, limit, type_filter, q)
-    return web.json_response({"ok": True, **data})
-
 
 async def image_credits_api(request: web.Request):
     _auth(request)
@@ -904,8 +833,6 @@ def build_app(bot=None) -> web.Application:
     app.router.add_get("/landing.css", site_asset)
     app.router.add_get("/health", health)
     app.router.add_get("/api/version", version_api)
-    app.router.add_get("/api/public/feed", public_feed)
-    app.router.add_get("/api/public/plans", public_plans)
     app.router.add_get("/api/public/site", public_site)
     app.router.add_post("/api/login", login)
     app.router.add_post("/api/logout", logout)
@@ -925,7 +852,6 @@ def build_app(bot=None) -> web.Application:
     app.router.add_get("/api/admins", admins_api)
     app.router.add_post("/api/admins/add", admins_add_api)
     app.router.add_post("/api/admins/remove", admins_remove_api)
-    app.router.add_get("/api/wash/orders", wash_orders_api)
     app.router.add_get("/api/image/credits", image_credits_api)
     app.router.add_post("/api/image/credits/adjust", image_credits_adjust_api)
     return app

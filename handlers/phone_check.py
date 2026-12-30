@@ -1,23 +1,25 @@
 """空号检测：上传号码 → 批量检测 → 分成活跃号/空号/沉默号/风险号导出。"""
 import asyncio
 import os
+import re
+import time
 
-import requests
 from aiogram import Bot, F, Router
-from aiogram.filters import Command
+from aiogram.filters import BaseFilter, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from config import settings
-from database import SessionLocal, get_config, set_config
+from database import SessionLocal, delete_config, get_config, set_config
 from services.file_ops import decode_bytes
 from states import PhoneCheckStates
-from utils.helpers import cleanup_state, ensure_member, get_workdir, send_files_in_batches
-from utils.drops import maybe_drop
+from utils.helpers import cleanup_state, ensure_member, get_workdir
 from utils.keyboards import cancel_kb, menu_kb
 from utils.phone_db import extract_phones
 
 router = Router(name="phone_check")
+reply_router = Router(name="phone_check_reply")
+_RESULT_CODE = re.compile(r"([a-zA-Z0-9]{7})_")
 
 
 @router.callback_query(F.data == "menu:phonecheck")
@@ -39,30 +41,12 @@ async def menu_phone_check(cq: CallbackQuery, state: FSMContext):
         )
         return
 
-    # 价格与余额：进页面就说清楚，别等提交了才知道要扣钱
-    from database import get_phone_check_price, get_wash_balance
-
-    with SessionLocal() as session:
-        per_wan = get_phone_check_price(session)
-        balance = get_wash_balance(session, cq.from_user.id)
-
-    if per_wan > 0:
-        affordable = int(balance / per_wan * 10000) if per_wan else 0
-        price_line = (
-            f"💰 计费：<b>{per_wan:g} 元 / 1 万个号</b>（按提交号码数收费）\n"
-            f"　 例：1 万个号 ¥{per_wan:g}，5 万个号 ¥{per_wan * 5:g}\n"
-            f"　 当前余额 ¥{balance:.4f}，最多可检测约 <b>{affordable:,}</b> 个号码\n\n"
-        )
-    else:
-        price_line = "💰 空号检测当前免费\n\n"
-
     await state.update_data(workdir=get_workdir(cq.from_user.id))
     await state.set_state(PhoneCheckStates.waiting_file)
     await cq.answer()
     await cq.message.edit_text(
         "🔍 <b>空号检测</b>\n\n"
         "请发送号码列表，<b>一行一个</b>（可直接发文本消息，或上传 TXT 文件）。\n\n"
-        f"{price_line}"
         f"单次最多处理 <b>{settings.MAX_PHONES}</b> 个号码。",
         reply_markup=cancel_kb(),
     )
@@ -111,7 +95,7 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             + "、".join(f"<code>{c}</code>" for c in waiting[:3])
             + "）。\n\n"
             "上游系统忙的时候一批要跑几分钟，等它把结果发回来再提交下一批，"
-            "避免重复扣费。\n\n"
+            "避免重复提交。\n\n"
             "（只拦最近 1 小时内的任务，更早没回结果会自动忽略）",
             reply_markup=menu_kb(message.from_user.id),
         )
@@ -136,95 +120,9 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
         await cleanup_state(state)
         return
 
-    # ---- 计费：空号检测按「元/万号」收费（默认 5 元/万） ----
-    from database import WashOrder, add_wash_balance, deduct_wash_balance, get_wash_balance
-    from database import get_phone_check_price
-
     uid = message.from_user.id
     with SessionLocal() as session:
-        per_wan = get_phone_check_price(session)
-        balance = get_wash_balance(session, uid)
-    cost = round(per_wan * len(phones) / 10000.0, 4)
-
-    if cost > 0 and balance < cost:
-        await message.answer(
-            "⚠️ 余额不足！\n\n"
-            f"提交号码：{len(phones):,} 个\n"
-            f"本次费用：¥{cost:.4f}（{per_wan:g} 元/万号）\n"
-            f"当前余额：¥{balance:.4f}",
-            reply_markup=menu_kb(uid),
-        )
-        await cleanup_state(state)
-        return
-
-    paid = False
-    if cost > 0:
-        with SessionLocal() as session:
-            if not deduct_wash_balance(session, uid, cost):
-                await message.answer("⚠️ 扣费失败（余额不足），请充值后重试。", reply_markup=menu_kb(uid))
-                await cleanup_state(state)
-                return
-            session.add(
-                WashOrder(
-                    user_id=uid,
-                    filename=f"空号检测 {len(phones)}个号码",
-                    row_count=len(phones),
-                    cost=cost,
-                    type="deduct",
-                )
-            )
-            session.commit()
-        paid = True
-
-    # 扣完再读一次余额，直接回显给用户，避免「到底扣没扣」的疑惑
-    after_balance = balance
-    if cost > 0:
-        with SessionLocal() as session:
-            after_balance = get_wash_balance(session, uid)
-        print(
-            f"[phonecheck] {uid} 空号检测 {len(phones):,} 个 → 扣 ¥{cost:.4f}，"
-            f"余额 ¥{after_balance:.4f}"
-        )
-
-    # 扣费成功后才登记任务映射；发不出去就删掉，
-    # 否则这条记录会让用户被「上一批还在处理中」白白挡一小时
-    import time as _t2
-
-    with SessionLocal() as session:
-        set_config(
-            session,
-            f"phone_check_code:{random_code}",
-            f"{uid}:{int(_t2.time())}",
-        )
-
-    def _drop_task() -> None:
-        try:
-            from database import delete_config
-
-            with SessionLocal() as session:
-                delete_config(session, f"phone_check_code:{random_code}")
-        except Exception as exc:
-            print(f"[phonecheck] 清理任务映射失败：{exc}")
-
-    def _refund(reason: str) -> None:
-        """提交失败时把钱退回去。"""
-        if not paid:
-            return
-        try:
-            with SessionLocal() as session:
-                add_wash_balance(session, uid, cost)
-                session.add(
-                    WashOrder(
-                        user_id=uid,
-                        filename=reason,
-                        row_count=-len(phones),
-                        cost=-cost,
-                        type="refund",
-                    )
-                )
-                session.commit()
-        except Exception as exc:
-            print(f"[phonecheck] 退款失败：{exc}")
+        set_config(session, f"phone_check_code:{random_code}", f"{uid}:{int(time.time())}")
 
     # 发给小号，caption 标记是 phone_check
     progress_msg = await message.answer(f"⏳ 正在提交 {len(phones)} 个号码…")
@@ -235,21 +133,18 @@ async def phone_check_got(message: Message, state: FSMContext, bot: Bot):
             caption="phone_check",
         )
     except Exception as e:
-        _refund("空号检测提交失败退款")
-        _drop_task()   # 关键：发送没成功，这条任务不算存在
+        with SessionLocal() as session:
+            delete_config(session, f"phone_check_code:{random_code}")
         await progress_msg.edit_text(
-            f"⚠️ 提交失败：{str(e)[:120]}\n\n费用已原路退回，可以直接重试。"
+            f"⚠️ 提交失败：{str(e)[:120]}\n\n请稍后重试。"
         )
         await cleanup_state(state)
         return
 
     await progress_msg.edit_text(
         f"✅ 已提交 {len(phones)} 个号码，正在检测…\n"
-        + (f"💰 本次费用 ¥{cost:.4f}，扣后余额 ¥{after_balance:.4f}\n" if cost > 0 else "")
-        + 
         "检测完成后会自动把结果发给你，请稍等。"
     )
-    await maybe_drop(message, "空号检测")
     await cleanup_state(state)
 
 
@@ -268,7 +163,7 @@ async def phone_check_tasks_cmd(message: Message):
 
     import time as _time
 
-    from database import AppConfig, delete_config, get_config
+    from database import AppConfig
 
     args = (message.text or "").split(maxsplit=1)
     action = args[1].strip().lower() if len(args) > 1 else ""
@@ -308,3 +203,79 @@ async def phone_check_tasks_cmd(message: Message):
         lines.append(f"… 还有 {len(rows) - 20} 个")
     lines += ["", "清理全部：<code>/空号任务 清除</code>"]
     await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+async def _send_document_retry(bot, chat_id: int, document, caption: str, attempts: int = 3):
+    """把结果文件发给用户，带重试。成功返回 Telegram 的 Message（失败返回 None）。
+
+    返回 Message 是为了**事后实查**：机器人可以拿 message_id 去跟 Telegram 核对
+    「这条消息还在不在」，而不是只看我们自己服务器上的记录。
+    调用方按布尔值用也没问题（Message 为真、None 为假）。
+    """
+    from aiogram.exceptions import TelegramRetryAfter
+
+    delay = 2.0
+    for i in range(attempts):
+        try:
+            msg = await bot.send_document(
+                chat_id=chat_id, document=document, caption=caption
+            )
+            # 正常返回 Message；万一上层包了一层返回 None，也按「发成功」处理
+            # （没抛异常就是发出去了），否则会把成功当失败去退款/告警。
+            return msg if msg is not None else True
+        except TelegramRetryAfter as e:
+            wait = float(getattr(e, "retry_after", 5)) + 1
+            print(f"⏳ Telegram 限流，{wait:.0f}s 后重试发送给 {chat_id}")
+            await asyncio.sleep(wait)
+        except Exception as e:
+            if i == attempts - 1:
+                print(f"❌ 发送给 {chat_id} 最终失败: {e}")
+                # 网络抖动发不出去：排进补发队列，别让客户白等
+                try:
+                    from utils import outbox as _outbox
+
+                    _outbox.enqueue(
+                        chat_id,
+                        document,
+                        caption,
+                        tag=f"{chat_id}",
+                    )
+                except Exception as exc:
+                    print(f"[outbox] 入队异常：{exc}")
+                return None
+            await asyncio.sleep(delay)
+            delay *= 2
+    return None
+
+
+class PhoneCheckResultFilter(BaseFilter):
+    async def __call__(self, message: Message):
+        if not message.from_user or not message.document:
+            return False
+        filename = message.document.file_name or ""
+        if not any(label in filename for label in ("活跃号", "空号", "沉默号", "风险号")):
+            return False
+        match = _RESULT_CODE.search(f"{filename} {message.caption or ''}")
+        if not match:
+            return False
+        with SessionLocal() as session:
+            alt_id = get_config(session, "alt_user_id", "").strip()
+            if not alt_id.isdigit() or message.from_user.id != int(alt_id):
+                return False
+            code = match.group(1)
+            task = get_config(session, f"phone_check_code:{code}", "")
+        return {"code": code, "task": task} if task.split(":")[0].isdigit() else False
+
+
+@reply_router.message(F.document, PhoneCheckResultFilter())
+async def phone_check_reply(message: Message, bot: Bot, code: str, task: str):
+    uid, _, timestamp = task.partition(":")
+    timestamp = timestamp.split(":")[0] or str(int(time.time()))
+    doc = message.document
+    sent = await _send_document_retry(
+        bot, int(uid), doc.file_id, f"✅ 你的空号检测已完成！\n文件：{doc.file_name or '结果文件'}",
+    )
+    if sent:
+        with SessionLocal() as session:
+            if get_config(session, f"phone_check_code:{code}", "") == task:
+                set_config(session, f"phone_check_code:{code}", f"{uid}:{timestamp}:done")

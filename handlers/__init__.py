@@ -3,7 +3,6 @@ from aiogram import Dispatcher
 
 from handlers import (
     add_area_code,
-    buy,
     backup,
     classify,
     cut_by_phone,
@@ -12,10 +11,8 @@ from handlers import (
     extract,
     image_credit_admin,
     image_zip_split,
-    lottery,
     membership,
     merge,
-    okaypay,
     phone_check,
     plate,
     rename,
@@ -23,20 +20,15 @@ from handlers import (
     split,
     start,
     vcf,
-    wash,
     xlsx_convert,
     zip_extract,
 )
 
 
 def register_all_routers(dp: Dispatcher) -> None:
-    # 先注册洗数据回传路由，避免被其他文件 handler 拦截
-    dp.include_router(wash.wash_reply_router)
+    dp.include_router(phone_check.reply_router)
     dp.include_router(start.router)
     dp.include_router(membership.router)
-    dp.include_router(buy.router)
-    dp.include_router(okaypay.router)
-    dp.include_router(lottery.router)
     dp.include_router(phone_check.router)
     dp.include_router(extract.router)
     dp.include_router(add_area_code.router)
@@ -55,5 +47,3 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(plate.router)
     dp.include_router(xlsx_convert.router)
     dp.include_router(backup.router)
-    # wash 路由放最后，避免通用文件 handler 拦截其他功能的文件
-    dp.include_router(wash.router)

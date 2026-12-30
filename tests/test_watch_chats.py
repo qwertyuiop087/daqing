@@ -29,15 +29,11 @@ class TestWatchChats(unittest.TestCase):
             set_config(session, "wash_chat_id", "")
             set_config(session, "phone_check_bot", "")
 
-    def test_only_bound_group_and_phone_bot(self):
+    def test_ignores_old_group_and_uses_phone_bot(self):
         with SessionLocal() as session:
             set_config(session, "wash_chat_id", str(GROUP_ID))
             set_config(session, "phone_check_bot", "@haomamofang_bot")
-        chats = watch_chats()
-        self.assertEqual(chats[0], GROUP_ID)
-        self.assertIn("@haomamofang_bot", chats)
-        # 只有这两个，绝不包含其它会话
-        self.assertEqual(len(chats), 2)
+        self.assertEqual(watch_chats(), ["@haomamofang_bot"])
 
     def test_default_phone_bot_when_not_configured(self):
         with SessionLocal() as session:

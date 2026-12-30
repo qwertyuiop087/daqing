@@ -33,7 +33,7 @@ class TestAdjustNotice(unittest.TestCase):
         with SessionLocal() as s:
             s.query(User).delete()
             s.commit()
-            s.add(User(id=555001, username="c", wash_balance=100.0, cash_balance=0.0))
+            s.add(User(id=555001, username="c", cash_balance=100.0))
             s.commit()
         self.bot = FakeBot()
         webapp._bot = self.bot
@@ -62,7 +62,7 @@ class TestAdjustNotice(unittest.TestCase):
 
     def test_deduct_notice_contains_note(self):
         out = self._adjust(
-            {"user_id": 555001, "balance_delta": -10, "note": "补扣上次多给的额度"}
+            {"user_id": 555001, "cash_delta": -10, "note": "补扣上次多给的额度"}
         )
         self.assertTrue(out.get("ok"), out)
         self.assertEqual(len(self.bot.sent), 1, self.bot.sent)
@@ -70,23 +70,23 @@ class TestAdjustNotice(unittest.TestCase):
         self.assertIn("账户调整通知", text)
         self.assertIn("−<b>¥10.0000</b>", text)
         self.assertIn("📝 备注：补扣上次多给的额度", text)
-        self.assertIn("洗数据余额：¥90.0000", text)
+        self.assertIn("用户余额：¥90.0000", text)
 
     def test_add_notice_contains_note(self):
-        self._adjust({"user_id": 555001, "balance_delta": 20, "note": "活动返现"})
+        self._adjust({"user_id": 555001, "cash_delta": 20, "note": "活动返现"})
         text = self.bot.sent[0][1]
         self.assertIn("到账通知", text)
         self.assertIn("📝 备注：活动返现", text)
 
     def test_no_note_no_note_line(self):
-        self._adjust({"user_id": 555001, "balance_delta": -5})
+        self._adjust({"user_id": 555001, "cash_delta": -5})
         text = self.bot.sent[0][1]
         self.assertNotIn("📝 备注", text)
 
     def test_uses_existing_note_when_not_provided(self):
         self._adjust({"user_id": 555001, "note": "老客户"})
         self.bot.sent.clear()
-        self._adjust({"user_id": 555001, "balance_delta": -3})
+        self._adjust({"user_id": 555001, "cash_delta": -3})
         text = self.bot.sent[0][1]
         self.assertIn("📝 备注：老客户", text, "没传备注时用库里已有的备注")
 

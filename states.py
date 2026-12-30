@@ -104,42 +104,18 @@ class AdminStates(StatesGroup):
     adjust_deduct = State()     # 等待输入 用户 + 扣除天数
     broadcast = State()         # 等待输入广播内容
     edit_welcome = State()      # 等待输入新的欢迎语
-    edit_plans = State()        # 等待输入新的套餐配置
     image_zip_prices = State()  # 图片处理次数套餐
     image_credit_lookup = State()
     image_credit_amount = State()
     image_credit_confirm = State()
     btn_icon_pick = State()     # 选择要设置图标的按钮
     btn_icon_input = State()    # 等待发会员表情
-    bind_wash_chat = State()    # 等待绑定洗数据群
-    edit_wash_prices = State()  # 等待输入洗数据定价
-    set_price_floor = State()   # 等待输入洗数据价格下限
-    set_wash_quota = State()    # 等待输入累计洗数据配额
     add_admin = State()         # 等待输入要添加的管理员ID
     remove_admin = State()      # 等待输入要删除的管理员ID
-    wash_balance_input = State()  # 等待输入洗数据加扣余额
     alt_login_step1 = State()   # 小号登录：输入手机号
     alt_login_step2 = State()   # 小号登录：输入验证码
     alt_login_step3 = State()   # 小号登录：输入两步验证密码
-    imdb_restore = State()      # 撞库：恢复按类别导出的分段文件
-    imdb_apple_delete_upload = State()
-    imdb_apple_delete_download = State()
-    imdb_apple_delete_confirm = State()
-    imdb_apple_delete_running = State()
     full_import = State()       # 上传全量数据库备份分卷
-    wash_backfill = State()     # 洗数据历史苹果/安卓结果补录
-    bind_drop_chat = State()    # 等待绑定掉落通知群
-    edit_drop_template = State()  # 等待输入掉落通知模板
-    lottery_config = State()    # 等待输入抽奖奖品配置
-    lottery_premium_config = State()  # 等待输入高级抽奖奖品配置
-    lottery_redeem_config = State()   # 等待输入兑换价目表
-    lottery_template = State()  # 等待输入抽奖通知模板
-
-
-class WashStates(StatesGroup):
-    waiting_file = State()      # 等待用户上传要洗的文件
-    reviewing = State()         # 选择服务、核对费用或等待充值
-    waiting_custom_amount = State()  # 等待自定义充值金额
 
 
 class AddAreaCodeStates(StatesGroup):
@@ -147,10 +123,5 @@ class AddAreaCodeStates(StatesGroup):
     waiting_file = State()      # 等待上传txt文件
 
 
-class OkayPayStates(StatesGroup):
-    waiting_amount = State()
-
-
 class CashStates(StatesGroup):
-    waiting_transfer_amount = State()   # 转入洗数据的金额
-    waiting_withdraw_amount = State()   # 提现申请金额  # OKPay 充值：等待输入金额
+    waiting_withdraw_amount = State()   # 提现申请金额

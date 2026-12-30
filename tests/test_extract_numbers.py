@@ -71,13 +71,5 @@ class TestExtractHandlerUsesShared(unittest.TestCase):
         self.assertIn("from utils.phone_db import extract_numbers", src)
         self.assertNotIn("_RE_PHONE = re.compile", src)
 
-    def test_wash_uses_wide_extractor(self):
-        src = open(
-            os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
-            encoding="utf-8",
-        ).read()
-        self.assertIn("extract_numbers as extract_phones", src)
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

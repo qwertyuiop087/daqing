@@ -41,43 +41,24 @@ class TestConfigSave(unittest.TestCase):
     def setUp(self):
         database.init_db()
         with database.SessionLocal() as s:
-            database.set_config(s, "referral_wash_rate", "5")
+            database.set_config(s, "usdt_rate", "5")
             database.set_config(s, "referral_member_rate", "10")
-
-    def test_referral_rate_saved_and_effective(self):
-        """保存返佣比例 → DB 里是新值 → 业务侧读到新值。"""
-        asyncio.run(
-            with_login(
-                [
-                    ("post", "/api/config/referral_wash_rate", {"value": "12"},
-                     {"Sec-Fetch-Site": "same-origin"}),
-                    ("post", "/api/config/referral_member_rate", {"value": "20"},
-                     {"Sec-Fetch-Site": "same-origin"}),
-                ]
-            )
-        )
-        with database.SessionLocal() as s:
-            self.assertEqual(database.get_config(s, "referral_wash_rate", ""), "12")
-            self.assertEqual(database.get_config(s, "referral_member_rate", ""), "20")
-            wash, member = database.get_referral_rates(s)
-            self.assertAlmostEqual(wash, 12.0)
-            self.assertAlmostEqual(member, 20.0)
 
     def test_save_without_sec_fetch_header_works(self):
         """老浏览器/反代没有 Sec-Fetch-Site 时不能被误拦。"""
         results = asyncio.run(
             with_login(
-                [("post", "/api/config/referral_wash_rate", {"value": "7"}, None)]
+                [("post", "/api/config/usdt_rate", {"value": "7"}, None)]
             )
         )
         self.assertEqual(results[0][0], 200, results[0][1])
         with database.SessionLocal() as s:
-            self.assertEqual(database.get_config(s, "referral_wash_rate", ""), "7")
+            self.assertEqual(float(database.get_config(s, "usdt_rate", "")), 7)
 
     def test_cross_site_still_blocked(self):
         results = asyncio.run(
             with_login(
-                [("post", "/api/config/referral_wash_rate", {"value": "9"},
+                [("post", "/api/config/usdt_rate", {"value": "9"},
                   {"Sec-Fetch-Site": "cross-site"})]
             )
         )

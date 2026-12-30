@@ -9,7 +9,6 @@ from config import settings
 from services.file_ops import read_file, sanitize_filename, xlsx_to_lines
 from states import XlsxStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir, send_files_in_batches
-from utils.drops import maybe_drop
 from utils.keyboards import finish_upload_kb, menu_kb
 
 router = Router(name="xlsx_convert")
@@ -98,7 +97,6 @@ async def xlsx_done(cq: CallbackQuery, state: FSMContext):
             "内容保持原样，字段顺序不变。开始发送："
         )
         await send_files_in_batches(cq.message, outputs)
-        await maybe_drop(cq.message, "Excel转txt")
     if errors:
         await cq.message.answer("\n".join(errors))
     await cq.message.answer("✅ 完成！", reply_markup=menu_kb(cq.from_user.id))

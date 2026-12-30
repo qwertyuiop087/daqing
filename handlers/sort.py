@@ -20,7 +20,6 @@ from services.file_ops import (
 )
 from states import SortStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir, send_files_in_batches
-from utils.drops import maybe_drop
 from utils.keyboards import cancel_kb, finish_upload_kb, menu_kb
 
 router = Router(name="sort")
@@ -212,6 +211,5 @@ async def sort_got_order(message: Message, state: FSMContext):
         f"未提到的字段会按原顺序跟在后面，无法识别的字段放行尾。\n\n开始发送："
     )
     await send_files_in_batches(message, outputs)
-    await maybe_drop(message, "催收分包")
     await message.answer("✅ 完成！", reply_markup=menu_kb(message.from_user.id))
     await cleanup_state(state)

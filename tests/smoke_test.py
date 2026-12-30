@@ -31,7 +31,7 @@ from handlers import register_all_routers  # noqa: E402
 dp = Dispatcher()
 register_all_routers(dp)
 router_names = {r.name for r in dp.sub_routers}
-required = {"start", "membership", "buy", "wash", "wash_reply", "phone_check", "extract"}
+required = {"start", "membership", "phone_check_reply", "phone_check", "extract"}
 missing = required - router_names
 assert not missing, f"缺少路由: {missing}"
 

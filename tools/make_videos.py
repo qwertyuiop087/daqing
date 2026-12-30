@@ -2,7 +2,7 @@
 
 用法：
     python tools/make_videos.py            # 全部
-    python tools/make_videos.py wash split # 指定
+    python tools/make_videos.py split merge # 指定
 
 输出：docs/videos/<key>.mp4
 """

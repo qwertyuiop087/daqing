@@ -39,10 +39,6 @@ FILE_STATES = frozenset(
     )
     for state in group.__all_states_names__
 ) | frozenset((
-    AdminStates.imdb_apple_delete_upload.state,
-    AdminStates.imdb_apple_delete_download.state,
-    AdminStates.imdb_apple_delete_confirm.state,
-    AdminStates.imdb_apple_delete_running.state,
 ))
 IMAGE_STATES = frozenset(ImageZipSplitStates.__all_states_names__)
 IMAGE_IDLE_SECONDS = 8 * 60

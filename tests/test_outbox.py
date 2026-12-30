@@ -101,7 +101,7 @@ class TestOutbox(unittest.TestCase):
 class TestWiring(unittest.TestCase):
     def test_send_failure_goes_to_outbox(self):
         src = open(
-            os.path.join(os.path.dirname(__file__), "..", "handlers", "wash.py"),
+            os.path.join(os.path.dirname(__file__), "..", "handlers", "phone_check.py"),
             encoding="utf-8",
         ).read()
         self.assertIn("from utils import outbox as _outbox", src)
