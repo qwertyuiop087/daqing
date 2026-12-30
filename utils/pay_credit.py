@@ -5,6 +5,10 @@
 """
 from __future__ import annotations
 
+from math import isfinite
+
+from sqlalchemy import update
+
 
 def credit_order(session, order, amount_usdt: float, rate: float, txid: str = "") -> str | None:
     """标记订单已支付并发放权益，返回给用户的通知文本。
@@ -19,7 +23,10 @@ def credit_order(session, order, amount_usdt: float, rate: float, txid: str = ""
     if image_zip_payment.is_image_order(order.order_id):
         return image_zip_payment.credit_payment(session, order, amount_usdt, txid)
 
-    from database import User, WashOrder, add_user_days, add_wash_balance, get_wash_balance
+    from database import (
+        MEMBERSHIP_GROUP_INVITE, PaymentOrder, User, WashOrder, add_wash_balance,
+        get_wash_balance, grant_membership, utcnow,
+    )
 
     # 实付金额校验：会员权益不能只看"渠道说已支付"，
     # 否则用户把支付金额改小（USDT 转账可改额）就能拿到整档会员。
@@ -28,9 +35,14 @@ def credit_order(session, order, amount_usdt: float, rate: float, txid: str = ""
         expect_amount = float(order.amount or 0)
     except (TypeError, ValueError):
         paid_amount, expect_amount = 0.0, float(order.amount or 0)
+    if not isfinite(paid_amount):
+        paid_amount = 0.0
     if expect_amount > 0 and paid_amount + 1e-6 < expect_amount:
-        order.status = "underpaid"
-        session.commit()
+        changed = session.execute(update(PaymentOrder).where(
+            PaymentOrder.id == order.id, PaymentOrder.status != "paid",
+        ).values(status="underpaid"))
+        if changed.rowcount != 1:
+            return None
         return (
             "⚠️ <b>支付金额不足</b>\n\n"
             f"订单应付：{expect_amount:g} USDT\n"
@@ -38,21 +50,28 @@ def credit_order(session, order, amount_usdt: float, rate: float, txid: str = ""
             "订单已转人工核对，请联系客服处理。"
         )
 
-    order.status = "paid"
-    if txid:
-        order.txid = txid
-
     if (order.days or 0) > 0:
+        claimed = session.execute(update(PaymentOrder).where(
+            PaymentOrder.id == order.id, PaymentOrder.status != "paid",
+        ).values(status="paid", paid_at=utcnow(), txid=txid or order.txid))
+        if claimed.rowcount != 1:
+            return None
         user = session.get(User, order.user_id)
+        first = False
         if user is not None:
-            add_user_days(session, user, order.days)
+            _, first = grant_membership(session, user.id, order.days, payment_id=order.id)
             _pay_referral(session, user, "member_buy", float(amount_usdt or 0) * float(rate or 0))
         return (
             "🎉 <b>支付成功，会员已自动到账！</b>\n\n"
             f"套餐：<b>{order.days}</b> 天会员\n"
             f"金额：{order.amount} USDT\n\n"
             "感谢购买，祝你使用愉快～"
+            + (MEMBERSHIP_GROUP_INVITE if first else "")
         )
+
+    order.status = "paid"
+    if txid:
+        order.txid = txid
 
     rmb = float(amount_usdt) * float(rate)
     add_wash_balance(session, order.user_id, rmb)

@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -163,6 +164,8 @@ class TestOkpayCredit(unittest.TestCase):
     def test_member_order_adds_days(self):
         uid = 910003
         self._make_order("okpay_mem", uid, 30, "3")
+        self._make_order("okpay_mem_renew", uid, 30, "3")
+        bot = Mock(send_message=AsyncMock())
 
         async def run():
             app = webapp.build_app()
@@ -173,10 +176,18 @@ class TestOkpayCredit(unittest.TestCase):
                              "coin": "USDT", "status": 1, "type": "deposit"},
                     "id": 10001,
                 }
-                body["sign"] = okpay.sign(body, TEST_TOKEN)
-                return (await client.post("/okpay/callback", json=body)).status
+                for order_id in ("okpay_mem", "okpay_mem", "okpay_mem_renew"):
+                    body["data"]["unique_id"] = order_id
+                    body.pop("sign", None)
+                    body["sign"] = okpay.sign(body, TEST_TOKEN)
+                    async with client.post("/okpay/callback", json=body) as response:
+                        self.assertEqual(response.status, 200)
 
-        self.assertEqual(asyncio.run(run()), 200)
+        with patch.object(webapp, "_bot", bot):
+            asyncio.run(run())
+        self.assertEqual(bot.send_message.await_count, 2)
+        self.assertIn("@sechou", bot.send_message.await_args_list[0].args[1])
+        self.assertNotIn("@sechou", bot.send_message.await_args_list[1].args[1])
         from sqlalchemy import select
 
         from database import User, is_member

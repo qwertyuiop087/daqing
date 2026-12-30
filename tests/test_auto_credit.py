@@ -84,6 +84,7 @@ class TestAutoCredit(unittest.TestCase):
             # 两个到账通知都发了
             self.assertEqual(len(bot.sent), 2)
             self.assertTrue(any("会员已自动到账" in t for _, t in bot.sent))
+            self.assertEqual(sum("@sechou" in t for _, t in bot.sent), 1)
             self.assertTrue(any("洗数据充值已自动到账" in t for _, t in bot.sent))
 
             # 幂等：再扫一轮不应重复入账、不再通知

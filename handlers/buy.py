@@ -12,15 +12,14 @@ from config import settings
 from database import (
     PaymentOrder,
     SessionLocal,
-    add_user_days,
     get_or_create_user,
     get_plans,
-    get_user_by_id,
 )
 from services.image_zip_payment import is_image_order
 from utils.dali_client import get_client
 from utils.helpers import cleanup_state
 from utils.keyboards import cancel_kb, menu_kb
+from utils.pay_credit import credit_order
 
 router = Router(name="buy")
 
@@ -167,7 +166,7 @@ async def check_order(cq: CallbackQuery, state: FSMContext):
 
     with SessionLocal() as session:
         order = session.scalar(select(PaymentOrder).where(PaymentOrder.order_id == order_id))
-        if not order:
+        if not order or order.days <= 0:
             await cq.answer("订单不存在。", show_alert=True)
             return
         if order.user_id != cq.from_user.id:
@@ -207,23 +206,18 @@ async def check_order(cq: CallbackQuery, state: FSMContext):
         if locked is None or locked.status == "paid":
             await cq.answer("订单已支付。", show_alert=True)
             return
-        locked.status = "paid"
-        locked.txid = data.get("txid", locked.txid)
+        amount = data.get("amount")
+        if amount is None or amount == "":
+            amount = locked.amount
+        notice = credit_order(session, locked, amount, 0.0, data.get("txid") or "")
+        if notice is None:
+            await cq.answer("订单已支付。", show_alert=True)
+            return
+        session.commit()
 
-        user = get_user_by_id(session, locked.user_id)
-        if user:
-            add_user_days(session, user, locked.days)
-        else:
-            # 用户不存在时也要把订单状态提交掉，防止重复点击再次开通
-            session.commit()
-
-    await cq.answer(f"支付成功！会员已增加 {locked.days} 天。", show_alert=True)
+    await cq.answer("会员已到账。" if locked.status == "paid" else "请查看支付结果。", show_alert=True)
     await cq.message.edit_text(
-        f"✅ <b>支付成功！</b>\n\n"
-        f"已为你开通 {locked.days} 天会员。\n"
-        f"感谢购买！\n\n"
-        f"👉 会员群：@youzui\n"
-        f"进群获取最新资源和通知。",
+        notice,
         reply_markup=menu_kb(cq.from_user.id),
         parse_mode="HTML",
     )

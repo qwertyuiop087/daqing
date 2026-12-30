@@ -873,21 +873,19 @@ def redeem_card(session, tg_id: int, code: str) -> tuple[bool, str]:
     card = session.scalar(select(CardKey).where(CardKey.code == code))
     if card is None:
         return False, "❌ 卡密不存在，请检查后重试。"
-    if card.used_by is not None:
+    claimed = session.execute(update(CardKey).where(
+        CardKey.id == card.id, CardKey.used_by.is_(None),
+    ).values(used_by=tg_id, used_at=utcnow()))
+    if claimed.rowcount != 1:
         return False, "❌ 该卡密已被使用，无法重复兑换。"
 
-    card.used_by = tg_id
-    card.used_at = utcnow()
-
-    user = session.get(User, tg_id)
-    now = utcnow()
-    base = user.membership_expires_at if user.membership_expires_at and user.membership_expires_at > now else now
-    user.membership_expires_at = base + timedelta(days=card.days)
+    expiry, first = grant_membership(session, tg_id, card.days, card_id=card.id)
     session.commit()
     return (
         True,
         f"✅ 兑换成功！会员有效期增加 {card.days} 天，"
-        f"当前到期时间：{beijing_str(user.membership_expires_at)}（北京时间）。",
+        f"当前到期时间：{beijing_str(expiry)}（北京时间）。"
+        + (MEMBERSHIP_GROUP_INVITE if first else ""),
     )
 
 
@@ -919,33 +917,59 @@ def get_user_by_id(session, user_id: int):
     return session.get(User, user_id)
 
 
-def add_user_days(session, user: User, days: int) -> str:
-    """给用户添加会员天数（在原到期时间基础上累加，已过期则从现在起算）。
+MEMBERSHIP_GROUP_INVITE = "\n\n👉 会员群：@sechou\n欢迎进群查看通知。"
 
-    行锁：并发入账（支付回调 + 手动加天数）不会互相覆盖导致少加天数。
-    """
-    locked = session.get(User, user.id, with_for_update=True) or user
+
+def _lock_membership_user(session, user_id: int):
+    # A write locks the user in PostgreSQL and serializes writers in SQLite.
+    session.execute(update(User).where(User.id == user_id).values(membership_expires_at=User.membership_expires_at))
+    return session.get(User, user_id, populate_existing=True)
+
+
+def grant_membership(session, user_id: int, days: int, *, payment_id=None, card_id=None) -> tuple[datetime, bool]:
+    """Extend membership and record its first activation in the caller's transaction."""
+    user = _lock_membership_user(session, user_id)
+    marker = f"membership_started:{user_id}"
+    first = False
+    if session.get(AppConfig, marker) is None:
+        first = user.membership_expires_at is None
+        if first:
+            paid = select(PaymentOrder.id).where(
+                PaymentOrder.user_id == user_id, PaymentOrder.status == "paid", PaymentOrder.days > 0,
+            )
+            redeemed = select(CardKey.id).where(CardKey.used_by == user_id)
+            if payment_id is not None:
+                paid = paid.where(PaymentOrder.id != payment_id)
+            if card_id is not None:
+                redeemed = redeemed.where(CardKey.id != card_id)
+            first = session.scalar(paid.limit(1)) is None and session.scalar(redeemed.limit(1)) is None
+        session.add(AppConfig(key=marker, value="1"))
     now = utcnow()
-    base = (
-        locked.membership_expires_at
-        if locked.membership_expires_at and locked.membership_expires_at > now
-        else now
-    )
-    locked.membership_expires_at = base + timedelta(days=days)
-    expires_text = beijing_str(locked.membership_expires_at)
+    expiry = max(now, user.membership_expires_at or now) + timedelta(days=days)
+    user.membership_expires_at = expiry
+    return expiry, first
+
+
+def add_user_days(session, user: User, days: int) -> str:
+    """给用户添加会员天数，已过期则从现在起算。"""
+    expiry, _ = grant_membership(session, user.id, days)
     session.commit()
     return (
-        f"✅ 已为 <b>{locked.id}</b> 添加 {days} 天会员。\n"
-        f"当前到期时间：{expires_text}（北京时间）。"
+        f"✅ 已为 <b>{user.id}</b> 添加 {days} 天会员。\n"
+        f"当前到期时间：{beijing_str(expiry)}（北京时间）。"
     )
 
 
 def deduct_user_days(session, user: User, days: int) -> str:
     """扣除用户会员天数。扣到 0 或以下则会员失效。"""
+    user = _lock_membership_user(session, user.id)
     if not user.membership_expires_at:
         return f"ℹ️ 用户 <b>{user.id}</b> 当前没有会员时长，无需扣除。"
     new_exp = user.membership_expires_at - timedelta(days=days)
     if new_exp <= utcnow():
+        marker = f"membership_started:{user.id}"
+        if session.get(AppConfig, marker) is None:
+            session.add(AppConfig(key=marker, value="1"))
         user.membership_expires_at = None
         session.commit()
         return f"✅ 已为用户 <b>{user.id}</b> 扣除 {days} 天，该用户会员已到期失效。"

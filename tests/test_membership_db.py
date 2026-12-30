@@ -2,11 +2,14 @@
 
 运行：python tests/test_membership_db.py
 """
+import asyncio
 import itertools
 import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
+from concurrent.futures import ThreadPoolExecutor
 
 tmpdir = tempfile.mkdtemp(prefix="mdb_")
 os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(tmpdir, 'm.db')}"
@@ -15,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 _uid_counter = itertools.count(1)
 
 from database import (  # noqa: E402
+    PaymentOrder,
     SessionLocal,
     add_user_days,
     create_cards,
@@ -26,6 +30,8 @@ from database import (  # noqa: E402
     is_member,
     redeem_card,
 )
+from handlers import buy
+from utils.pay_credit import credit_order
 
 
 class TestAdminDb(unittest.TestCase):
@@ -96,6 +102,55 @@ class TestAdminDb(unittest.TestCase):
         ok, text = delete_card(self.session, codes[0])
         self.assertTrue(ok)
         self.assertIn("已被使用", text)
+
+    def test_card_invite_is_only_for_first_activation(self):
+        first, renewal, renewal_after_removal = create_cards(self.session, 3, 5, 1)
+        self.assertIn("@sechou", redeem_card(self.session, self.uid, first)[1])
+        self.assertNotIn("@sechou", redeem_card(self.session, self.uid, renewal)[1])
+        deduct_user_days(self.session, self.user, 99)
+        self.assertNotIn("@sechou", redeem_card(self.session, self.uid, renewal_after_removal)[1])
+
+    def test_dali_manual_payment_invites_once_then_card_is_renewal(self):
+        order = PaymentOrder(order_id=f"order_{self.uid}", user_id=self.uid, days=5, amount="2", coin="usdt")
+        self.session.add(order)
+        self.session.commit()
+        cq = Mock(data=f"buy:check:{order.order_id}", answer=AsyncMock())
+        cq.from_user.id = self.uid
+        cq.message.edit_text = AsyncMock()
+        gateway = Mock()
+        gateway.call.return_value = {"ok": True, "data": {"statusText": "paid", "amount": "2"}}
+        with patch.object(buy, "get_client", return_value=gateway):
+            asyncio.run(buy.check_order(cq, Mock()))
+            asyncio.run(buy.check_order(cq, Mock()))
+        self.assertEqual(cq.message.edit_text.await_count, 1)
+        self.assertIn("@sechou", cq.message.edit_text.await_args.args[0])
+        code, = create_cards(self.session, 1, 5, 1)
+        self.assertNotIn("@sechou", redeem_card(self.session, self.uid, code)[1])
+
+    def test_legacy_paid_order_prevents_repeat_invite_when_expiry_is_empty(self):
+        self.session.add(PaymentOrder(order_id=f"old_{self.uid}", user_id=self.uid, days=5, amount="2",
+                                      status="paid", coin="usdt"))
+        self.session.commit()
+        code, = create_cards(self.session, 1, 5, 1)
+        self.assertNotIn("@sechou", redeem_card(self.session, self.uid, code)[1])
+
+    def test_concurrent_card_and_payment_invite_only_once(self):
+        code, = create_cards(self.session, 1, 5, 1)
+        order = PaymentOrder(order_id=f"order_{self.uid}", user_id=self.uid, days=5, amount="2", coin="okpay")
+        self.session.add(order)
+        self.session.commit()
+
+        def redeem():
+            with SessionLocal() as session:
+                return redeem_card(session, self.uid, code)[1]
+
+        def pay():
+            with SessionLocal.begin() as session:
+                return credit_order(session, session.get(PaymentOrder, order.id), 2, 7)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(action) for action in (redeem, pay)]
+            self.assertEqual(sum("@sechou" in result.result() for result in results), 1)
 
 
 if __name__ == "__main__":

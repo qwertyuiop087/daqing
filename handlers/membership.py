@@ -456,16 +456,8 @@ async def msg_redeem(message: Message, state: FSMContext):
             message.from_user.username or "",
             message.from_user.first_name or "",
         )
-        ok, text = redeem_card(session, message.from_user.id, message.text)
+        _, text = redeem_card(session, message.from_user.id, message.text)
     await message.answer(text, reply_markup=menu_kb(message.from_user.id))
-    # 兑换成功后，发会员群信息
-    if ok:
-        await message.answer(
-            "🎉 <b>恭喜你成为会员！</b>\n\n"
-            "👉 会员群：@youzui\n"
-            "进群获取最新资源和通知。",
-            parse_mode="HTML",
-        )
     await cleanup_state(state)
 
 
