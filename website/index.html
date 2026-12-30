@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>错落雨分包机器人 · CUOLUOYU</title>
-<meta name="description" content="错落雨分包机器人：文件切割、单转双排、号码去重、空号检测、催收分包，Telegram 一键使用。">
+<meta name="description" content="错落雨分包机器人：文件切割、单转双排、号码去重、空号检测、催收分包、洗数据、抽奖系统，Telegram 一键使用。">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#f5f7fb">
 
@@ -16,7 +16,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="错落雨 CUOLUOYU">
 <meta property="og:title" content="错落雨分包机器人 · 号码数据处理一站式">
-<meta property="og:description" content="文件切割、单转双排、号码去重、空号检测、催收分包——Telegram 里发个文件就完事。">
+<meta property="og:description" content="文件切割、单转双排、号码去重、空号检测、催收分包、洗数据——Telegram 里发个文件就完事。">
 <meta property="og:url" content="https://cuoluoyu.com/">
 <meta property="og:image" content="https://cuoluoyu.com/og.jpg">
 <meta property="og:image:width" content="1200">
@@ -25,7 +25,7 @@
 <meta property="og:locale" content="zh_CN">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="错落雨分包机器人 · 号码数据处理一站式">
-<meta name="twitter:description" content="文件切割、单转双排、号码去重、空号检测、催收分包——Telegram 里发个文件就完事。">
+<meta name="twitter:description" content="文件切割、单转双排、号码去重、空号检测、催收分包、洗数据——Telegram 里发个文件就完事。">
 <meta name="twitter:image" content="https://cuoluoyu.com/og.jpg">
 
 <link rel="stylesheet" href="/landing.css">
@@ -64,7 +64,7 @@
   <div class="wrap">
     <a class="logo" href="#"><span class="mark" id="logoIcon"><svg class="ii" aria-hidden="true"><use href="#i-logo"/></svg></span><span id="brandText">错落雨</span><em id="logoSuffix"> CUOLUOYU</em></a>
     <div class="nav-links">
-      <a href="#features">功能</a><a href="#faq">常见问题</a>
+      <a href="#features">功能</a><a href="#lottery">抽奖系统</a><a href="#plans">会员套餐</a><a href="#faq">常见问题</a>
     </div>
     <a class="btn primary bot-link" href="https://t.me/sechou_bot" target="_blank" rel="noopener"><svg class="ii" aria-hidden="true"><use href="#i-send"/></svg> 打开机器人</a>
   </div>
@@ -74,7 +74,7 @@
   <div class="wrap">
     <span class="badge"><span class="dot"></span> Telegram 文件处理工具</span>
     <h1>常用文件处理工具<br>都在 <span class="grad-text" id="heroHighlight">Telegram 里</span></h1>
-    <p class="sub" id="heroSubtitle">切割、合并、去重、分类和格式转换。选择工具、上传文件，处理结果直接回到聊天。</p>
+    <p class="sub" id="heroSubtitle">切割、合并、去重、分类、格式转换和洗数据。选择工具、上传文件，处理结果直接回到聊天。</p>
     <div class="cta">
       <a class="btn primary bot-link" href="https://t.me/sechou_bot" target="_blank" rel="noopener"><svg class="ii" aria-hidden="true"><use href="#i-send"/></svg> 立即开始使用</a>
       <a class="btn ghost" href="#features">浏览全部功能 ↓</a>
@@ -89,11 +89,11 @@
         </div>
         <div class="msg me"><div class="bub">文件切割</div></div>
         <div class="msg bot"><div class="bub"><svg class="ii" aria-hidden="true"><use href="#i-check"/></svg> 已切割 12 份，开始发送…</div></div>
-        <div class="msg me"><div class="bub">文件切割</div></div>
-        <div class="win-chip"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg> 文件已切割完成</div>
+        <div class="msg me"><div class="bub">抽奖</div></div>
+        <div class="win-chip"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg> 恭喜抽中 <b>3 天会员</b>，已自动到账</div>
         <div class="msg bot"><div class="bub"><svg class="ii" aria-hidden="true"><use href="#i-gem"/></svg> 会员有效期已累加，感谢使用～</div></div>
       </div>
-      <div class="mini m1"><span class="ic"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg></span> <span id="mockChip1">文件切割</span></div>
+      <div class="mini m1"><span class="ic"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg></span> <span id="mockChip1">转盘抽奖</span></div>
       <div class="mini m2"><span class="ic"><svg class="ii" aria-hidden="true"><use href="#i-bolt"/></svg></span> <span id="mockChip2">自动回传</span></div>
     </div>
   </div>
@@ -101,8 +101,8 @@
 
 <div class="marquee">
   <div class="track">
-    <span>文件切割</span><span>单转双排</span><span>号码去重</span><span>空号检测</span><span>号码分类</span><span>催收分包</span><span>Excel转txt</span><span>批量重命名</span><span>加区号</span><span>号码转VCF</span><span>解压提取</span><span>合并文本</span>
-    <span>文件切割</span><span>单转双排</span><span>号码去重</span><span>空号检测</span><span>号码分类</span><span>催收分包</span><span>Excel转txt</span><span>批量重命名</span><span>加区号</span><span>号码转VCF</span><span>解压提取</span><span>合并文本</span>
+    <span>文件切割</span><span>单转双排</span><span>号码去重</span><span>空号检测</span><span>号码分类</span><span>催收分包</span><span>洗数据</span><span>抽奖中心</span><span>高级抽奖</span><span>奖品兑换</span><span>Excel转txt</span><span>批量重命名</span><span>加区号</span><span>号码转VCF</span><span>解压提取</span><span>合并文本</span>
+    <span>文件切割</span><span>单转双排</span><span>号码去重</span><span>空号检测</span><span>号码分类</span><span>催收分包</span><span>洗数据</span><span>抽奖中心</span><span>高级抽奖</span><span>奖品兑换</span><span>Excel转txt</span><span>批量重命名</span><span>加区号</span><span>号码转VCF</span><span>解压提取</span><span>合并文本</span>
   </div>
 </div>
 
@@ -127,7 +127,9 @@
       <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-merge"/></svg></span><h3>合并文本</h3><p>多文件一键合并，导出文件名自定义。</p></div>
       <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-list"/></svg></span><h3>催收分包</h3><p>自动识别字段，按指定顺序重排。</p></div>
       <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-sheet"/></svg></span><h3>Excel 转 TXT</h3><p>内容原样保真转换。</p></div>
-      <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-gem"/></svg></span><h3>会员体系</h3><p>卡密兑换，支持管理员添加会员时长。</p></div>
+      <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-drop"/></svg></span><h3>洗数据</h3><p>按行计费的专业清洗，自动回传。</p></div>
+      <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg></span><h3>抽奖系统</h3><p>每日抽奖 + 高级抽奖 + 奖品兑换。</p></div>
+      <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-gem"/></svg></span><h3>会员体系</h3><p>卡密兑换 + USDT 购买。</p></div>
     </div>
   </div>
 </section>
@@ -142,7 +144,41 @@
     <div class="features">
       <div class="fcard reveal"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-bolt"/></svg></span><h3>批量处理</h3><p>多个文件可以一次提交，适合日常重复整理工作。</p></div>
       <div class="fcard reveal" style="--d:.08s"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-send"/></svg></span><h3>结果自动回传</h3><p>处理完直接发回你的聊天；万一半路断了，也会自动补发。</p></div>
+      <div class="fcard reveal" style="--d:.16s"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-wallet"/></svg></span><h3>洗数据按行计费</h3><p>行数越多单价越低，抽奖赢的余额也能直接抵扣。</p></div>
       <div class="fcard reveal" style="--d:.24s"><span class="ico"><svg class="ii" aria-hidden="true"><use href="#i-check"/></svg></span><h3>完成后自动清理</h3><p>处理流程结束后，机器人会清理本次任务的临时文件。</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="lottery" id="lottery">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="kicker">Lucky Draw</span>
+      <h2>抽奖系统，让用户每天回来</h2>
+      <p>普通抽奖每日一次，抽中「高级券」可参与高级抽奖或直接兑换奖品。</p>
+    </div>
+    <div class="lottery-grid">
+      <div class="wheel-box reveal">
+        <div class="wheel-wrap">
+          <div class="wheel-pointer"></div>
+          <div class="wheel" id="wheel"></div>
+          <div class="wheel-hub"><svg class="ii" aria-hidden="true"><use href="#i-sparkle"/></svg></div>
+        </div>
+        <a class="btn primary" id="spinBtn" href="javascript:void(0)"><svg class="ii" aria-hidden="true"><use href="#i-sparkle"/></svg> 试一下手气（演示）</a>
+        <div class="prize-cards">
+          <div class="prize"><span class="t"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg></span><div><b>高级抽奖券</b><span>普通抽奖掉落</span></div></div>
+          <div class="prize"><span class="t"><svg class="ii" aria-hidden="true"><use href="#i-crown"/></svg></span><div><b>会员天数</b><span>1 ~ 365 天</span></div></div>
+          <div class="prize"><span class="t"><svg class="ii" aria-hidden="true"><use href="#i-wallet"/></svg></span><div><b>洗数据余额</b><span>直接到账</span></div></div>
+          <div class="prize"><span class="t"><svg class="ii" aria-hidden="true"><use href="#i-gift"/></svg></span><div><b>奖品兑换</b><span>券换固定奖品</span></div></div>
+        </div>
+      </div>
+      <div class="lottery-info reveal">
+        <h3>三级玩法，简单又有粘性</h3>
+        <div class="step"><div class="n">1</div><div><b>普通抽奖 · 每日一次</b><p>会员每天可抽一次，奖品池概率由后台配置，中奖直接到账。</p></div></div>
+        <div class="step"><div class="n">2</div><div><b>高级抽奖 · 更大奖池</b><p>抽中「高级券」解锁高级抽奖，30 天、90 天、365 天会员等你开。</p></div></div>
+        <div class="step"><div class="n">3</div><div><b>直接兑换 · 不靠运气</b><p>不想赌？用高级券按后台价目表直接兑换固定奖品。</p></div></div>
+        <a class="btn primary bot-link" href="https://t.me/sechou_bot" target="_blank" rel="noopener"><svg class="ii" aria-hidden="true"><use href="#i-ticket"/></svg> 去机器人里抽一次</a>
+      </div>
     </div>
   </div>
 </section>
@@ -162,7 +198,7 @@
           <tr><td>功能覆盖</td><td>单一</td><td class="us">15+ 项功能</td><td>3~5 项</td></tr>
           <tr><td>自动化程度</td><td>全手动</td><td class="us">全自动</td><td>半自动</td></tr>
           <tr><td>编码识别</td><td>手动判断</td><td class="us">自动识别 UTF-8 / GBK</td><td>按工具而定</td></tr>
-          <tr><td>运营能力</td><td>无</td><td class="us">会员与卡密</td><td>无</td></tr>
+          <tr><td>运营能力</td><td>无</td><td class="us">抽奖 + 会员</td><td>无</td></tr>
           <tr><td>交付方式</td><td>人工整理</td><td class="us">自动回传</td><td>手动下载</td></tr>
         </tbody>
       </table>
@@ -178,7 +214,7 @@
     </div>
     <div class="steps">
       <div class="step-card reveal"><div class="n">1</div><h3>打开机器人</h3><p>Telegram 搜索 @sechou_bot，点「开始」。</p></div>
-      <div class="step-card reveal" style="--d:.12s"><div class="n">2</div><h3>兑换卡密</h3><p>在会员中心输入卡密即可添加会员时长。</p></div>
+      <div class="step-card reveal" style="--d:.12s"><div class="n">2</div><h3>开通会员</h3><p>兑换卡密或 USDT 购买，时长自动累加。</p></div>
       <div class="step-card reveal" style="--d:.24s"><div class="n">3</div><h3>上传即用</h3><p>点选功能、上传文件，结果自动回传。</p></div>
     </div>
   </div>
@@ -194,8 +230,19 @@
     <div class="testis">
       <div class="tcard reveal"><span class="usecase">01 · 名单整理</span><h3>把原始文件整理成可用名单</h3><p>提取号码、去重、补区号或按号段分类，再下载整理后的文件。</p></div>
       <div class="tcard reveal"><span class="usecase">02 · 批量加工</span><h3>减少重复的文件操作</h3><p>切割、合并、重命名、Excel 转 TXT，多个文件可以批量处理。</p></div>
-      <div class="tcard reveal"><span class="usecase">03 · 会员运营</span><h3>在机器人内完成日常运营</h3><p>用卡密激活会员，管理员可直接添加会员时长。</p></div>
+      <div class="tcard reveal"><span class="usecase">03 · 会员运营</span><h3>在机器人内完成日常运营</h3><p>通过会员、卡密、抽奖和洗数据余额等功能管理使用流程。</p></div>
     </div>
+  </div>
+</section>
+
+<section id="plans">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="kicker">Pricing</span>
+      <h2>会员套餐</h2>
+      <p>USDT 支付，兑换后立即生效，套餐与机器人实时同步。</p>
+    </div>
+    <div class="plans" id="plansBox"></div>
   </div>
 </section>
 
@@ -206,8 +253,10 @@
       <h2>常见问题</h2>
     </div>
     <div class="faq">
-      <details class="reveal"><summary>机器人收费吗？</summary><div class="a">会员功能可通过兑换卡密或由管理员添加会员时长后使用。</div></details>
+      <details class="reveal"><summary>机器人收费吗？</summary><div class="a">所有功能需会员才能使用，会员可通过卡密兑换或 USDT 购买。每天还有抽奖可赢会员天数。</div></details>
       <details class="reveal"><summary>支持哪些文件格式？</summary><div class="a">TXT 为主，部分功能支持 ZIP、XLSX、XLS、CSV。上传自动识别 UTF-8 / GBK 编码。</div></details>
+      <details class="reveal"><summary>洗数据怎么收费？</summary><div class="a">按文件行数阶梯计费，行数越多单价越低，洗完再扣费，结果自动回传。</div></details>
+      <details class="reveal"><summary>抽奖怎么玩？</summary><div class="a">普通抽奖会员每天一次；抽中「高级券」可参加高级抽奖或直接兑换奖品。</div></details>
       <details class="reveal"><summary>数据安全吗？</summary><div class="a">文件仅用于本次处理，处理完成后临时文件自动清理。</div></details>
     </div>
   </div>
@@ -228,7 +277,7 @@
   <div class="wrap">
     <div id="footerText">© 2026 错落雨分包机器人 · CUOLUOYU</div>
     <div><span class="c1label">错落雨</span> <a class="contact1" href="https://t.me/mmmg" target="_blank" rel="noopener">@mmmmg</a> · <span class="c2label">客服</span> <a class="contact2" href="https://t.me/kefu686" target="_blank" rel="noopener">@kefu686</a></div>
-    <div id="footerNote">可在机器人「会员中心」查看状态并兑换卡密。</div>
+    <div id="footerNote">本页面为功能演示，奖品概率与套餐以机器人内实际配置为准。</div>
   </div>
 </footer>
 
@@ -238,12 +287,51 @@ const updateNav = () => nav.classList.toggle('scrolled', window.scrollY > 12);
 window.addEventListener('scroll', updateNav, { passive: true });
 updateNav();
 
+const wheel = document.getElementById('wheel');
+const spinButton = document.getElementById('spinBtn');
+if (wheel && spinButton) {
+  const labels = ['3天', '1天', '2天', '5天', '7天', '券', '余额', '无奖'];
+  wheel.innerHTML = labels.map((label, i) => `<div class="seg" style="transform:rotate(${i * 45}deg)"><span>${label}</span></div>`).join('');
+  let rotation = 0;
+  spinButton.addEventListener('click', () => {
+    rotation += 1440 + Math.floor(Math.random() * 360);
+    wheel.style.transform = `rotate(${rotation}deg)`;
+  });
+}
+
+const DEFAULT_PLANS = [{days:7,price:1},{days:30,price:3},{days:90,price:8},{days:365,price:25}];
+const plansBox = document.getElementById('plansBox');
+let SITE_CFG = {};
+function renderPlans(plans) {
+  if (!plansBox) return;
+  const preferred = plans.findIndex(plan => plan.days === 30);
+  const highlighted = preferred >= 0 ? preferred : (plans.length > 1 ? 1 : 0);
+  plansBox.innerHTML = plans.map((plan, index) => {
+    const isHot = index === highlighted;
+    return `<div class="plan${isHot ? ' hot' : ''}">
+      ${isHot ? '<span class="tag">推荐套餐</span>' : ''}
+      <h3>${plan.days} 天</h3>
+      <div class="price">${plan.price}<small> USDT</small></div>
+      <ul><li>${plan.days} 天会员</li><li>全部功能</li><li>每日抽奖</li></ul>
+      <a class="btn ${isHot ? 'primary' : 'ghost'} bot-link" href="${SITE_CFG.bot_link || 'https://t.me/sechou_bot'}" target="_blank" rel="noopener">选择套餐</a>
+    </div>`;
+  }).join('');
+}
+async function loadPlans() {
+  try {
+    const response = await fetch('/api/public/plans', { cache: 'no-store' });
+    const data = response.ok ? await response.json() : null;
+    if (data && Array.isArray(data.items) && data.items.length) return renderPlans(data.items);
+  } catch (error) { /* use the built-in plan list when offline */ }
+  renderPlans(DEFAULT_PLANS);
+}
 async function loadSiteConfig() {
   try {
     const response = await fetch('/api/public/site', { cache: 'no-store' });
     if (!response.ok) return;
     const data = await response.json();
     const site = (data && data.site) || {};
+    SITE_CFG = site;
     if (site.site_title) document.title = site.site_title;
     if (site.brand) document.getElementById('brandText').textContent = site.brand;
     if (site.logo_icon) {
@@ -279,6 +367,7 @@ async function loadSiteConfig() {
     console.warn('[site] Unable to load site configuration', error);
   }
 }
+loadPlans();
 loadSiteConfig();
 </script>
 </body>

@@ -10,6 +10,7 @@ from aiogram.types import CallbackQuery, Message
 from config import settings
 from services.file_ops import extract_txt_from_zip, read_file, sanitize_filename
 from states import ZipStates
+from utils.drops import maybe_drop
 from utils.helpers import (
     cleanup_state,
     ensure_member,
@@ -241,5 +242,6 @@ async def _do_send(event, state: FSMContext):
         f"（共 {total_lines:,} 行，另附解压报告），开始发送："
     )
     await send_files_in_batches(event, out)
+    await maybe_drop(event, "解压Zip提取TXT")
     await event.answer("✅ 完成！", reply_markup=menu_kb(event.from_user.id))
     await cleanup_state(state)

@@ -12,6 +12,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import settings
 from services.file_ops import decode_bytes, sanitize_filename, xlsx_to_lines
 from states import ExtractStates
+from utils.drops import maybe_drop
 from utils.helpers import cleanup_state, ensure_member, get_workdir, user_lock
 from utils.keyboards import finish_upload_kb, menu_kb
 
@@ -221,5 +222,6 @@ async def extract_dedup_choice(cq: CallbackQuery, state: FSMContext):
         f"输出数量：<b>{len(output_phones):,}</b> 个"
     )
     await cq.message.answer_document(FSInputFile(out_path, filename="提取手机号.txt"))
+    await maybe_drop(cq.message, "提取手机号")
     await cq.message.answer("✅ 完成！", reply_markup=menu_kb(cq.from_user.id))
     await cleanup_state(state)

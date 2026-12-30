@@ -10,6 +10,7 @@ from config import settings
 from services.file_ops import decode_bytes, merge_texts, read_file, sanitize_filename
 from states import MergeStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir, user_lock
+from utils.drops import maybe_drop
 from utils.keyboards import cancel_kb, finish_upload_kb, menu_kb, merge_skip_filename_kb
 
 router = Router(name="merge")
@@ -313,6 +314,7 @@ async def _do_merge(message: Message, state: FSMContext, filename: str = "合并
 
     merged_lines = len(merged.splitlines())
     await message.answer_document(FSInputFile(out_path, filename=filename))
+    await maybe_drop(message, "合并文本")
     if messages:
         summary = f"消息条数：{len(messages)} 条"
     else:

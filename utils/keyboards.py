@@ -23,7 +23,9 @@ DEFAULT_BTN_STYLES = {
     "menu:merge": None,            # 合并文本 - 默认
     "menu:sort": None,             # 定制分包 - 默认
     "menu:xlsx": None,             # xlsx转txt - 默认
+    "menu:wash": "success",       # 洗数据 - 绿
     "menu:membership": "success",  # 会员中心 - 绿
+    "buy:plans": "success",        # 购买会员 - 绿（突出）
     "menu:admin": "danger",        # 管理面板 - 红
 }
 
@@ -39,8 +41,9 @@ def load_btn_icons() -> None:
             for key in [
                 "menu:split", "menu:cut", "menu:zip", "menu:rename", "menu:vcf", "menu:double_row",
                 "menu:dedup", "menu:extract", "menu:addcode", "menu:classify", "menu:phonecheck",
-                "menu:merge", "menu:sort", "menu:plate", "menu:xlsx",
-                "menu:membership", "menu:admin",
+                "menu:merge", "menu:sort", "menu:plate", "menu:xlsx", "menu:wash", "menu:lottery",
+                "menu:membership", "buy:plans", "menu:admin",
+                "admin:bind_drop_chat", "admin:im_prewash", "admin:imdb_clear",
             ]:
                 icon_val = get_config(session, f"btn_icon:{key}", "")
                 if icon_val:
@@ -107,7 +110,10 @@ def main_menu_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
         ("催收分包", "menu:sort"),
         ("车牌分包", "menu:plate"),
         ("Excel转txt", "menu:xlsx"),
+        ("洗数据", "menu:wash"),
+        ("抽奖中心", "menu:lottery"),
         ("会员中心", "menu:membership"),
+        ("购买会员", "buy:plans"),
     ]
     if is_admin:
         buttons.append(("管理面板", "menu:admin"))
@@ -234,18 +240,19 @@ def merge_skip_filename_kb() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
-def membership_kb(*, include_balance: bool = True) -> InlineKeyboardMarkup:
+def membership_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
+    b.button(text="💰 用户余额", callback_data="membership:cash")
     b.button(text="🎫 兑换卡密", callback_data="membership:redeem")
-    if include_balance:
-        b.button(text="💰 用户余额", callback_data="membership:cash")
+    b.button(text="🎁 邀请返佣", callback_data="membership:referral")
     b.button(text="🔙 返回主菜单", callback_data="menu:home")
-    b.adjust(2 if include_balance else 1, 1)
+    b.adjust(2, 2)
     return b.as_markup()
 
 
 def cash_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
+    b.button(text="🔄 转入洗数据", callback_data="cash:to_wash")
     b.button(text="💸 申请提现", callback_data="cash:withdraw")
     b.button(text="📜 余额明细", callback_data="cash:history")
     b.button(text="🔙 返回", callback_data="menu:membership")
@@ -253,8 +260,33 @@ def cash_kb() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
+def buy_prompt_kb() -> InlineKeyboardMarkup:
+    """非会员使用功能时的门槛提示按钮：优先引导购买会员。"""
+    b = InlineKeyboardBuilder()
+    b.button(text="💎 购买会员", callback_data="buy:plans")
+    b.button(text="🎫 兑换卡密", callback_data="membership:redeem")
+    b.button(text="🔙 返回主菜单", callback_data="menu:home")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def im_prewash_state() -> bool:
+    """「苹果 iM 预撞库」当前是开还是关（管理面板按钮上要显示）。"""
+    try:
+        from database import SessionLocal
+        from services import im_prewash
+
+        with SessionLocal() as session:
+            return im_prewash.enabled(session)
+    except Exception:
+        return True
+
+
 def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
+    switch_text = (
+        "🟢 预撞库：开" if im_prewash_state() else "🔴 预撞库：关"
+    )
     items = [
         ("生成卡密", "admin:gen"),
         ("删除卡密", "admin:delcard"),
@@ -265,14 +297,34 @@ def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
         ("扣除天数", "admin:deduct"),
         ("全站广播", "admin:broadcast"),
         ("编辑欢迎语", "admin:edit_welcome"),
+        ("套餐设置", "admin:edit_plans"),
         ("按钮图标设置", "admin:btn_icons"),
+        ("绑定洗数据群", "admin:bind_wash"),
+        ("洗数据定价", "admin:edit_wash_prices"),
         ("图片次数套餐", "admin:image_zip_prices"),
         ("用户图片次数", "admin:image_credits"),
+        ("洗数据用量统计", "admin:wash_usage"),
+        (switch_text, "admin:im_prewash"),
+        ("🗑 清空撞库库", "admin:imdb_clear"),
+        ("📤 导出撞库数据", "admin:imdb_export"),
+        ("📥 恢复撞库数据", "admin:imdb_restore"),
+        ("🗑 删除苹果号码", "admin:imdb_apple_delete"),
         ("💾 导出全部数据", "admin:full_export"),
         ("📥 导入全部数据", "admin:full_import"),
+        ("洗数据账单", "admin:wash_orders"),
+        ("洗数据加/扣余额", "admin:wash_balance"),
         ("小号登录", "admin:alt_login"),
+        ("🎰 抽奖总览", "admin:lottery_pool"),
+        ("抽奖奖品设置", "admin:lottery_config"),
+        ("高级抽奖奖品", "admin:lottery_premium_config"),
+        ("兑换价目表", "admin:lottery_redeem_config"),
+        ("抽奖记录", "admin:lottery_records"),
+        ("绑定抽奖通知群", "admin:bind_drop_chat"),
+        ("抽奖通知模板", "admin:lottery_template"),
     ]
     if is_super:
+        items.append(("洗数据价格下限", "admin:set_price_floor"))
+        items.append(("累计洗数据配额", "admin:set_wash_quota"))
         items.append(("👥 管理员管理", "admin:manage_admins"))
     items.append(("返回主菜单", "menu:home"))
     for text, callback_data in items:

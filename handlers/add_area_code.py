@@ -11,6 +11,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 from config import settings
 from services.file_ops import decode_bytes, read_file, sanitize_filename
 from states import AddAreaCodeStates
+from utils.drops import maybe_drop
 from utils.helpers import cleanup_state, ensure_member, get_workdir, user_lock
 from utils.keyboards import cancel_kb, finish_upload_kb, menu_kb
 
@@ -472,5 +473,7 @@ async def _do_add_code(message: Message, state: FSMContext, bot: Bot):
     except Exception:
         await message.answer(summary)
 
+    if sent:
+        await maybe_drop(message, "加区号")
     await message.answer("完成，结果已发送。", reply_markup=menu_kb(message.from_user.id))
     await cleanup_state(state)

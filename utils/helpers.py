@@ -13,7 +13,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InputMediaDocument, Messag
 
 from config import settings
 from database import SessionLocal, User, get_or_create_user, is_member
-from utils.keyboards import membership_kb, menu_kb
+from utils.keyboards import buy_prompt_kb, menu_kb
 
 _RAILWAY_BOT_CACHE = Path("/data/telegram-bot-api/work")
 
@@ -141,13 +141,13 @@ async def ensure_member(event) -> User | None:
     text = (
         "❌ <b>未开通会员</b>\n\n"
         "您还未开通会员或会员已到期。\n"
-        "请兑换卡密，或联系管理员添加会员时长。"
+        "购买会员后即可使用全部功能（已有卡密可点下方兑换）。"
     )
     if isinstance(event, CallbackQuery):
         await event.answer()
-        await event.message.answer(text, reply_markup=membership_kb(include_balance=False))
+        await event.message.answer(text, reply_markup=buy_prompt_kb())
     else:
-        await event.answer(text, reply_markup=membership_kb(include_balance=False))
+        await event.answer(text, reply_markup=buy_prompt_kb())
     return None
 
 

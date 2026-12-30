@@ -12,6 +12,7 @@ from config import settings
 from services.file_ops import decode_bytes, dedup_numbers, read_file
 from states import DedupStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir
+from utils.drops import maybe_drop
 from utils.keyboards import cancel_kb, menu_kb
 
 router = Router(name="dedup")
@@ -183,5 +184,6 @@ async def dedup_finish(cq: CallbackQuery, state: FSMContext):
         f"{bar} 100%"
     )
     await cq.message.answer_document(FSInputFile(out_path, filename="去重结果.txt"))
+    await maybe_drop(cq.message, "号码去重")
     await cq.message.answer("✅ 完成！", reply_markup=menu_kb(cq.from_user.id))
     await cleanup_state(state)

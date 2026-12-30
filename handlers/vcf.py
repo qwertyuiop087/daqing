@@ -9,6 +9,7 @@ from config import settings
 from services.file_ops import decode_bytes, numbers_to_vcf, parse_numbers
 from states import VcfStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir
+from utils.drops import maybe_drop
 from utils.keyboards import cancel_kb, menu_kb
 
 router = Router(name="vcf")
@@ -64,5 +65,6 @@ async def vcf_got(message: Message, state: FSMContext, bot: Bot):
 
     await message.answer(f"✅ 共 <b>{len(numbers)}</b> 个号码" + ("（超出上限部分已忽略）" if truncated else "") + "，已生成 VCF：")
     await message.answer_document(FSInputFile(out_path, filename="通讯录.vcf"))
+    await maybe_drop(message, "号码转VCF")
     await message.answer("✅ 完成！", reply_markup=menu_kb(message.from_user.id))
     await cleanup_state(state)

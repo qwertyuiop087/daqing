@@ -156,6 +156,7 @@ td .tag{
 td .tag.recharge-t{color:var(--ok);border-color:rgba(63,107,79,.35);background:rgba(63,107,79,.06)}
 td .tag.refund-t{color:var(--accent);border-color:rgba(61,90,140,.35);background:rgba(61,90,140,.06)}
 td .tag.deduct-t{color:var(--danger);border-color:rgba(155,74,74,.3);background:rgba(155,74,74,.05)}
+td .tag.lottery-t{color:var(--ink-2);border-color:var(--line-2);background:var(--surface-2)}
 .num{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;text-align:right}
 .positive{color:var(--ok)}
 .negative{color:var(--accent)}
@@ -298,6 +299,7 @@ body{
 .rail a[data-p].on{background:#fff !important}
 /* ============================================================
    大数字不再被裁切：统计卡里的金额/行数可能很长
+   （例如「已洗数据」1,234,567 行、余额 ¥265,191.20）
    ============================================================ */
 .grid{grid-template-columns:repeat(auto-fit,minmax(172px,1fr)) !important}
 .stat{min-width:0;overflow:visible}
@@ -371,7 +373,11 @@ table{min-width:100%}
     <nav>
       <a data-p="overview" class="on" onclick="go('overview')"><svg class="ic"><use href="#i-grid"/></svg><span>概览</span></a>
       <a data-p="members" onclick="go('members')"><svg class="ic"><use href="#i-users"/></svg><span>成员管理</span></a>
-      <a data-p="member" onclick="go('member')"><svg class="ic"><use href="#i-card"/></svg><span>欢迎语</span></a>
+      <a data-p="lottery" onclick="go('lottery')"><svg class="ic"><use href="#i-ticket"/></svg><span>抽奖设置</span></a>
+      <a data-p="template" onclick="go('template')"><svg class="ic"><use href="#i-message"/></svg><span>通知模板</span></a>
+      <a data-p="member" onclick="go('member')"><svg class="ic"><use href="#i-card"/></svg><span>会员设置</span></a>
+      <a data-p="wash" onclick="go('wash')"><svg class="ic"><use href="#i-drop"/></svg><span>洗数据设置</span></a>
+      <a data-p="washorders" onclick="go('washorders')"><svg class="ic"><use href="#i-receipt"/></svg><span>洗数据账单</span></a>
       <a data-p="imagecredits" onclick="go('imagecredits')"><svg class="ic"><use href="#i-ticket"/></svg><span>用户图片次数</span></a>
       <a data-p="site" onclick="go('site')"><svg class="ic"><use href="#i-globe"/></svg><span>网站设置</span></a>
       <a data-p="botprofile" onclick="go('botprofile')"><svg class="ic"><use href="#i-sliders"/></svg><span>机器人资料</span></a>
@@ -393,39 +399,165 @@ table{min-width:100%}
       <div class="grid">
         <div class="stat"><b id="s-users">-</b><span>注册用户</span></div>
         <div class="stat"><b id="s-members">-</b><span>有效会员</span></div>
+        <div class="stat"><b id="s-lottery">-</b><span>累计抽奖</span></div>
+        <div class="stat"><b id="s-lottery-today">-</b><span>今日抽奖</span></div>
+        <div class="stat"><b id="s-washed">-</b><span>已洗数据（行）</span></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>最近抽奖与兑换</h2>
+          <p>最新 20 条记录</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>用户</th><th>来源</th><th>奖品</th></tr></thead>
+            <tbody id="records"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
     <section id="p-members" class="page" style="display:none">
       <div class="page-head">
         <h1>成员管理</h1>
-        <p>查看会员状态，调整会员时长与用户余额</p>
+        <p>查看会员剩余天数、洗数据余额与高级券，可直接加减</p>
       </div>
       <div class="card">
         <div class="row" style="margin-top:0;margin-bottom:16px">
-          <input id="member-q" placeholder="搜索 ID、用户名、昵称或备注" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadMembers()">
+          <input id="member-q" placeholder="搜索 ID、用户名或昵称" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadMembers()">
           <button onclick="loadMembers()"><svg class="ic ic-16"><use href="#i-search"/></svg>搜索</button>
           <button class="ghost" onclick="document.getElementById('member-q').value='';loadMembers()">显示全部</button>
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>用户</th><th>备注</th><th>会员</th><th>用户余额</th><th>操作</th></tr></thead>
+            <thead><tr><th>ID</th><th>用户</th><th>备注</th><th>会员</th><th>洗数据余额</th><th>用户余额</th><th>高级券</th><th>操作</th></tr></thead>
             <tbody id="member-rows"><tr><td colspan="6" style="color:var(--ink-2)">加载中</td></tr></tbody>
           </table>
         </div>
       </div>
     </section>
 
-    <section id="p-member" class="page" style="display:none">
+    <section id="p-lottery" class="page" style="display:none">
       <div class="page-head">
-        <h1>欢迎语</h1>
-        
+        <h1>抽奖设置</h1>
+        <p>保存后立即生效，概率总和不超过 100%，差额自动为「谢谢参与」</p>
       </div>
       <div class="card">
+        <div class="card-head"><h2>普通抽奖奖品池</h2></div>
+        <div class="hint">格式 <code>类型:数值:概率</code>，逗号分隔。类型：<code>天</code> 会员天数、<code>余额</code> 洗数据余额（元）、<code>高级券</code> 高级抽奖次数。<br>示例 <code>天:1:40,天:3:30,余额:5:5,高级券:1:3</code></div>
+        <textarea id="lottery_prizes"></textarea>
+        <div class="row"><button onclick="save('lottery_prizes')">保存</button><button class="ghost" onclick="reset('lottery_prizes')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>高级抽奖奖品池</h2></div>
+        <div class="hint">消耗 1 次高级券抽取，格式同普通抽奖，不支持高级券。示例 <code>天:30:45,天:90:30,天:365:15,余额:50:10</code></div>
+        <textarea id="lottery_premium_prizes"></textarea>
+        <div class="row"><button onclick="save('lottery_premium_prizes')">保存</button><button class="ghost" onclick="reset('lottery_premium_prizes')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>兑换价目表</h2></div>
+        <div class="hint">格式 <code>券数:类型:数值</code>，逗号分隔。示例 <code>1:天:10,2:余额:20</code>（1 券换 10 天会员，2 券换 20 元余额）</div>
+        <textarea id="lottery_redeem"></textarea>
+        <div class="row"><button onclick="save('lottery_redeem')">保存</button><button class="ghost" onclick="reset('lottery_redeem')">重置默认</button></div>
+      </div>
+    </section>
+
+    <section id="p-template" class="page" style="display:none">
+      <div class="page-head">
+        <h1>通知模板</h1>
+        <p>抽奖或兑换到账后，自动发送到已绑定的通知群</p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>抽奖到账通知模板</h2></div>
+        <div class="hint">可用占位符：<code>{username}</code> 用户名字（自动打码）、<code>{user_id}</code> Telegram ID、<code>{source}</code> 来源、<code>{prize}</code> 奖品</div>
+        <textarea id="lottery_notify_template" style="min-height:160px"></textarea>
+        <div class="row"><button onclick="save('lottery_notify_template')">保存</button><button class="ghost" onclick="reset('lottery_notify_template')">重置默认</button></div>
+      </div>
+    </section>
+
+    <section id="p-member" class="page" style="display:none">
+      <div class="page-head">
+        <h1>会员设置</h1>
+        <p>套餐与欢迎语，保存后立即生效</p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>会员套餐</h2></div>
+        <div class="hint">格式 <code>天数:价格(USDT)</code>，逗号分隔。示例 <code>7:1,30:3,90:8,365:25</code></div>
+        <textarea id="plans"></textarea>
+        <div class="row"><button onclick="save('plans')">保存</button><button class="ghost" onclick="reset('plans')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>欢迎语</h2></div>
         <div class="hint">在 /start 时显示。支持占位符 <code>{昵称}</code> 与 HTML 标签 <code>&lt;b&gt;加粗&lt;/b&gt;</code>。示例 <code>你好，{昵称}！欢迎使用 &lt;b&gt;错落雨分包机器人&lt;/b&gt;</code></div>
         <textarea id="welcome_text" style="min-height:150px"></textarea>
         <div class="row"><button onclick="save('welcome_text')">保存</button><button class="ghost" onclick="reset('welcome_text')">重置默认</button></div>
       </div>
+    </section>
+
+    <section id="p-wash" class="page" style="display:none">
+      <div class="page-head">
+        <h1>洗数据设置</h1>
+        <p>定价与配额，保存后立即生效</p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>阶梯定价</h2></div>
+        <div class="hint">格式 <code>行数:单价(元)</code>，逗号分隔。示例 <code>0:0.0013,100000:0.0010</code></div>
+        <textarea id="wash_prices"></textarea>
+        <div class="row"><button onclick="save('wash_prices')">保存</button><button class="ghost" onclick="reset('wash_prices')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>各类型单价</h2><p>按钮上显示的 W 价格，单位元/万行；苹果 iMessage 不在此列，仍走上面的阶梯价</p></div>
+        <div class="hint">格式 <code>类型:单价</code>，逗号分隔。示例 <code>ZFB:50,男女:35,DZ:100,SFZ:120</code></div>
+        <textarea id="wash_svc_prices"></textarea>
+        <div class="row"><button onclick="save('wash_svc_prices')">保存</button><button class="ghost" onclick="reset('wash_svc_prices')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>价格下限</h2><p>所有档位单价不得低于此值，单位元/行</p></div>
+        <input id="wash_price_floor" type="text">
+        <div class="row"><button onclick="save('wash_price_floor')">保存</button><button class="ghost" onclick="reset('wash_price_floor')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>累计洗数据配额</h2><p>达到后不再接受新任务，0 表示不限制</p></div>
+        <input id="wash_quota" type="text">
+        <div class="row"><button onclick="save('wash_quota')">保存</button><button class="ghost" onclick="reset('wash_quota')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>苹果 iMessage 预撞库</h2><p>1 开启 / 0 关闭。开启后用户洗苹果 iMessage 时，机器人先用本地撞库库把文件拆成「苹果 / 安卓」：只有苹果号送去群里洗（按苹果行数计费），安卓号不送群；群洗结果回来后把「撞库安卓 + 群里判定的安卓」合成一份「安卓合计」发回给用户</p></div>
+        <input id="im_prewash" type="text" placeholder="1">
+        <div class="row"><button onclick="save('im_prewash')">保存</button><button class="ghost" onclick="reset('im_prewash')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>洗好的苹果自动入库</h2><p>1 开启 / 0 关闭。开启后，群里判定成「苹果」的号码会自动写进本地撞库号码库（新号插入、老号改成苹果），下次别人洗同样的号本地就能直接命中</p></div>
+        <input id="im_autosave" type="text" placeholder="1">
+        <div class="row"><button onclick="save('im_autosave')">保存</button><button class="ghost" onclick="reset('im_autosave')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>USDT 固定汇率</h2><p>实时汇率获取失败时使用，留空则使用内置默认 6.8</p></div>
+        <input id="usdt_rate" type="text" placeholder="6.8">
+        <div class="row"><button onclick="save('usdt_rate')">保存</button><button class="ghost" onclick="reset('usdt_rate')">清空</button></div>
+      <div class="card">
+        <div class="card-head"><h2>OKPay 收款</h2><p>填好商户号与密钥后，机器人里会出现 OKPay 支付入口（充值洗数据余额 / 购买会员）</p></div>
+        <label>商户号（App ID）</label>
+        <input id="okpay_shop_id" type="text" placeholder="例如 10001">
+        <label>密钥（Token）</label>
+        <input id="okpay_token" type="text" placeholder="仅用于本地算签名，不会随请求外传">
+        <label>回调地址（需公网可访问）</label>
+        <input id="okpay_callback_url" type="text" placeholder="https://你的域名/okpay/callback">
+        <div class="row"><button onclick="saveOkpay()">保存 OKPay 配置</button><button class="ghost" onclick="testOkpay()">测试连接</button><button class="ghost" onclick="fillOkpayCallback()">用当前域名自动填回调地址</button></div><p id="okpay-test-result" style="margin-top:12px;font-size:12.5px;color:var(--ink-2);white-space:pre-wrap"></p>
+      </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>邀请返佣</h2><p>好友通过邀请链接进来后，充值洗数据 / 开通会员按比例返佣金进邀请人的洗数据余额</p></div>
+        <label>洗数据充值返佣比例（%）</label>
+        <input id="referral_wash_rate" type="text" placeholder="5">
+        <label>开通会员返佣比例（%）</label>
+        <input id="referral_member_rate" type="text" placeholder="10">
+        <label>总开关（1 开启 / 0 关闭）</label>
+        <input id="referral_enabled" type="text" placeholder="1">
+        <div class="row"><button onclick="saveReferral()">保存返佣设置</button></div>
+        <p style="margin-top:10px;font-size:12px;color:var(--ink-2)">用户入口：会员中心 →「🎁 邀请返佣」，链接格式 <code>https://t.me/机器人?start=ref_邀请码</code></p>
+      </div>
+
     </section>
 
     <section id="p-site" class="page" style="display:none">
@@ -464,7 +596,7 @@ table{min-width:100%}
         <input id="bot_link">
       </div>
       <div class="card">
-        <div class="card-head"><h2>首屏与页脚</h2></div>
+        <div class="card-head"><h2>首屏与通知文案</h2></div>
         <label>演示卡 · 名字</label>
         <input id="mock_name">
         <label>演示卡 · 在线状态</label>
@@ -473,6 +605,10 @@ table{min-width:100%}
         <input id="mock_chip1">
         <label>演示卡 · 浮动标签二</label>
         <input id="mock_chip2">
+        <label>中奖通知 · 动词</label>
+        <input id="toast_prefix">
+        <label>中奖通知 · 底部文字</label>
+        <input id="toast_footer">
         <label>页脚 · 版权文字</label>
         <input id="footer_text">
         <label>页脚 · 说明文字</label>
@@ -500,7 +636,7 @@ table{min-width:100%}
     <section id="p-admins" class="page" style="display:none">
       <div class="page-head">
         <h1>管理员</h1>
-        <p>总管理员可增删管理员</p>
+        <p>总管理员可管理管理员名单；管理员可用除「洗数据配额」「价格下限」「管理员管理」以外的全部功能</p>
       </div>
       <div class="grid">
         <div class="stat"><b id="adm-supers">-</b><span>总管理员</span></div>
@@ -539,6 +675,39 @@ table{min-width:100%}
       </div>
     </section>
 
+    <section id="p-washorders" class="page" style="display:none">
+      <div class="page-head">
+        <h1>洗数据账单</h1>
+        <p>充值、扣费、退款与抽奖发放流水，最近 100 条</p>
+      </div>
+      <div class="grid">
+        <div class="stat"><b id="w-recharge">-</b><span>总充值（元）</span></div>
+        <div class="stat"><b id="w-lottery">-</b><span>总抽奖发放（元）</span></div>
+        <div class="stat"><b id="w-deduct">-</b><span>总扣费（元）</span></div>
+        <div class="stat"><b id="w-refund">-</b><span>总退款（元）</span></div>
+        <div class="stat"><b id="w-balance">-</b><span>用户剩余余额合计（元）</span></div>
+      </div>
+      <p id="w-check" style="color:var(--ink-2);font-size:12px;margin:-8px 0 16px"></p>
+      <div class="row" style="margin-top:0;margin-bottom:16px">
+        <input id="wash-q" placeholder="搜索 ID、用户名、昵称或文件名" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadWashOrders()">
+        <button onclick="loadWashOrders()"><svg class="ic ic-16"><use href="#i-search"/></svg>搜索</button>
+        <button data-wt="" onclick="setWashType('')">全部</button>
+        <button class="ghost" data-wt="recharge" onclick="setWashType('recharge')">充值</button>
+        <button class="ghost" data-wt="deduct" onclick="setWashType('deduct')">扣费</button>
+        <button class="ghost" data-wt="image_zip" onclick="setWashType('image_zip')">图片次数购买</button>
+        <button class="ghost" data-wt="refund" onclick="setWashType('refund')">退款</button>
+        <button class="ghost" data-wt="lottery" onclick="setWashType('lottery')">抽奖发放</button>
+        <button class="ghost" onclick="document.getElementById('wash-q').value='';setWashType('')">重置</button>
+      </div>
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>时间</th><th>用户</th><th>类型</th><th>行数</th><th>金额（元）</th><th>当前余额（元）</th><th>说明</th></tr></thead>
+            <tbody id="wash-rows"><tr><td colspan="7" style="color:var(--ink-2)">加载中</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
     <section id="p-imagecredits" class="page" style="display:none">
       <div class="page-head"><h1>用户图片次数</h1><p>查询余额、购买记录和使用记录，或为指定用户调整次数。</p></div>
       <form class="row" onsubmit="event.preventDefault();loadImageCredits()">
@@ -546,22 +715,6 @@ table{min-width:100%}
         <button type="submit">查询</button>
       </form>
       <p id="image-credit-status" role="status"></p>
-      <div class="card">
-        <div class="card-head"><h2>OKPay 收款</h2><p>填好商户号与密钥后，机器人会显示图片次数的 OKPay 支付入口</p></div>
-        <label>商户号（App ID）</label>
-        <input id="okpay_shop_id" type="text" placeholder="例如 10001">
-        <label>密钥（Token）</label>
-        <input id="okpay_token" type="password" placeholder="留空保留当前密钥">
-        <label>回调地址（需公网可访问）</label>
-        <input id="okpay_callback_url" type="text" placeholder="https://你的域名/okpay/callback">
-        <div class="row"><button onclick="saveOkpay()">保存 OKPay 配置</button><button class="ghost" onclick="testOkpay()">测试连接</button><button class="ghost" onclick="fillOkpayCallback()">用当前域名自动填回调地址</button></div><p id="okpay-test-result" style="margin-top:12px;font-size:12.5px;color:var(--ink-2);white-space:pre-wrap"></p>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>图片支付汇率</h2></div>
-        <label for="usdt_rate">备用汇率（1 USDT 对人民币）</label>
-        <input id="usdt_rate" type="number" min="0" step="any">
-        <div class="row"><button onclick="save('usdt_rate')">保存</button><button class="ghost" onclick="reset('usdt_rate')">重置</button></div>
-      </div>
       <div id="image-credit-details" style="display:none">
         <div class="card">
           <form class="row" onsubmit="event.preventDefault();adjustImageCredits()">
@@ -592,9 +745,11 @@ table{min-width:100%}
   <h2 id="adjust-title">调整用户</h2>
   <label>会员天数（正数增加，负数扣减）</label>
   <input id="adjust-days" type="number" step="1" value="0">
+  <label>洗数据余额（正数增加，负数扣减，单位元）</label>
+  <input id="adjust-balance" type="number" step="0.0001" value="0">
   <label>用户余额（可提现；正数增加，负数扣减，单位元）</label>
   <input id="adjust-cash" type="number" step="0.0001" value="0">
-  <label>备注（清空输入框可删除现有备注）</label>
+  <label>备注（会显示在成员列表 / 账单 / 机器人里，留空表示不改）</label>
   <input id="adjust-note" type="text" maxlength="255" placeholder="例如：老客户 / 渠道A / 已核对身份证">
   <div class="row">
     <button onclick="doAdjust()">保存</button>
@@ -610,8 +765,8 @@ const $=id=>document.getElementById(id);
 let CONFIG={};
 
 const PAGE_META={
-  overview:'概览', members:'成员管理',
-  member:'欢迎语', imagecredits:'用户图片次数',
+  overview:'概览', members:'成员管理', lottery:'抽奖设置', template:'通知模板',
+  member:'会员设置', wash:'洗数据设置', washorders:'洗数据账单', imagecredits:'用户图片次数',
   site:'网站设置', botprofile:'机器人资料', audit:'操作记录',
 };
 
@@ -700,8 +855,9 @@ function go(p){
   if(p==='site')loadSite();
   if(p==='botprofile')loadBotProfile();
   if(p==='audit')loadAudit();
+  if(p==='washorders')loadWashOrders();
   if(p==='admins')loadAdmins();
-  if(['member','imagecredits','site'].includes(p)) refreshConfig();
+  if(['member','washset','site'].includes(p)) refreshConfig();
   if(p==='overview')setTimeout(fitStatNumbers,500);
 }
 
@@ -719,11 +875,25 @@ function countUp(el,to){
 }
 
 const KEY_TO_EL={
+  lottery_prizes:'lottery_prizes',
+  lottery_premium_prizes:'lottery_premium_prizes',
+  lottery_redeem:'lottery_redeem',
+  lottery_notify_template:'lottery_notify_template',
+  plans:'plans',
   welcome_text:'welcome_text',
+  wash_prices:'wash_prices',
+  wash_svc_prices:'wash_svc_prices',
+  wash_price_floor:'wash_price_floor',
+  wash_quota:'wash_quota',
+  im_prewash:'im_prewash',
+  im_autosave:'im_autosave',
   usdt_rate:'usdt_rate',
   okpay_shop_id:'okpay_shop_id',
   okpay_token:'okpay_token',
   okpay_callback_url:'okpay_callback_url',
+  referral_wash_rate:'referral_wash_rate',
+  referral_member_rate:'referral_member_rate',
+  referral_enabled:'referral_enabled',
 };
 
 async function refreshConfig(){
@@ -733,7 +903,7 @@ async function refreshConfig(){
       const node=$(el); if(!node) return;
       // 正在输入的框不要被覆盖
       if(document.activeElement===node) return;
-      node.value=k==='okpay_token'?'':(CONFIG[k]??'');
+      node.value=CONFIG[k]??'';
     });
   }catch(e){}
 }
@@ -749,10 +919,20 @@ async function refreshConfig(){
 
 async function loadAll(){
   try{
-    await refreshConfig();
+    CONFIG=await api('/api/config');
+    Object.entries(KEY_TO_EL).forEach(([k,el])=>{$(el).value=CONFIG[k]??'';});
     const st=await api('/api/stats');
     countUp($('s-users'),st.total_users);
     countUp($('s-members'),st.members);
+    countUp($('s-lottery'),st.lottery_total);
+    countUp($('s-lottery-today'),st.lottery_today);
+    countUp($('s-washed'),st.washed_charged);
+    const tags={ordinary:'普通抽奖',premium:'高级抽奖',redeem:'兑换'};
+    $('records').innerHTML=st.records.map(r=>{
+      const who=(r.user||'').replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+      const prize=(r.prize||'').replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+      return `<tr><td>${r.time}</td><td>@${who}</td><td><span class="tag">${tags[r.source]||r.source}</span></td><td>${prize}</td></tr>`;
+    }).join('')||'<tr><td colspan="4" style="color:var(--ink-2)">暂无记录</td></tr>';
   }catch(e){toast(e.message,false);}
 }
 
@@ -787,11 +967,13 @@ async function loadMembers(){
         <td>${esc(name)}</td>
         <td>${u.note?'🔖 '+esc(u.note):'<span style="color:var(--ink-3)">—</span>'}</td>
         <td>${esc(u.member_text)}${u.expires?'<br><span style="color:var(--ink-2);font-size:12px">'+esc(u.expires)+'</span>':''}</td>
+        <td>¥${Number(u.wash_balance).toFixed(4)}</td>
         <td>¥${Number(u.cash_balance||0).toFixed(4)}</td>
+        <td>${Number(u.lottery_tickets)||0}</td>
         <td><button class="ghost adjust-btn" style="height:32px;padding:0 12px" data-id="${u.id}" data-name="${esc(name)}">调整</button></td>
       </tr>`;
     }).join('');
-    $('member-rows').innerHTML=rows||'<tr><td colspan="6" style="color:var(--ink-2)">没有找到用户</td></tr>';
+    $('member-rows').innerHTML=rows||'<tr><td colspan="8" style="color:var(--ink-2)">没有找到用户</td></tr>';
   }catch(e){toast(e.message,false);}
 }
 
@@ -809,6 +991,7 @@ function openAdjust(id,name){
   const cur=CURRENT_NOTES[id]||'';
   $('adjust-title').textContent='调整用户：'+name+(cur?' · 📝 '+cur:'');
   $('adjust-days').value=0;
+  $('adjust-balance').value=0;
   if($('adjust-cash')) $('adjust-cash').value=0;
   if($('adjust-note')) $('adjust-note').value=CURRENT_NOTES[id]||'';
   document.getElementById('adjust-dialog').showModal();
@@ -816,18 +999,19 @@ function openAdjust(id,name){
 
 async function doAdjust(){
   const days=parseInt($('adjust-days').value||'0');
+  const balance=parseFloat($('adjust-balance').value||'0');
   const cash=parseFloat(($('adjust-cash')?.value)||'0');
   const note=$('adjust-note')?$('adjust-note').value:null;
-  if(!days&&!cash&&(note===null||note.trim()===(CURRENT_NOTES[adjustUserId]||''))){toast('请填写调整数值或备注',false);return;}
+  if(!days&&!balance&&!cash&&(note===null||note.trim()==='')){toast('请填写调整数值或备注',false);return;}
   try{
-    const d=await api('/api/members/adjust',{method:'POST',body:JSON.stringify({user_id:adjustUserId,days_delta:days,cash_delta:cash,note:note})});
+    const d=await api('/api/members/adjust',{method:'POST',body:JSON.stringify({user_id:adjustUserId,days_delta:days,balance_delta:balance,cash_delta:cash,note:note})});
     toast((d.result.changed||[]).join('，')||'已保存');
     document.getElementById('adjust-dialog').close();
     loadMembers();
   }catch(e){toast(e.message,false);}
 }
 
-const SITE_FIELDS=['site_title','brand','hero_highlight','hero_subtitle','accent','contact1','contact2','contact1_label','contact2_label','bot_link','mock_name','mock_status','mock_chip1','mock_chip2','footer_text','footer_note','logo_icon','logo_suffix'];
+const SITE_FIELDS=['site_title','brand','hero_highlight','hero_subtitle','accent','contact1','contact2','contact1_label','contact2_label','bot_link','mock_name','mock_status','mock_chip1','mock_chip2','toast_prefix','toast_footer','footer_text','footer_note','logo_icon','logo_suffix'];
 async function loadSite(){
   try{
     const d=await api('/api/site');
@@ -878,6 +1062,63 @@ async function loadAudit(){
   }catch(e){toast(e.message,false);}
 }
 
+/* ---- 洗数据账单 ---- */
+const WASH_TYPES={
+  recharge:['充值','tag recharge-t'],
+  deduct:['扣费','tag deduct-t'],
+  image_zip:['图片次数购买','tag deduct-t'],
+  refund:['退款','tag refund-t'],
+  lottery:['抽奖发放','tag lottery-t'],
+};
+async function loadWashOrders(){
+  try{
+    const qs=new URLSearchParams();
+    if(washType)qs.set('type',washType);
+    const q=$('wash-q')?$('wash-q').value.trim():'';
+    if(q)qs.set('q',q);
+    const d=await api('/api/wash/orders'+(qs.toString()?'?'+qs.toString():''));
+    const money=v=>'¥'+Number(v||0).toFixed(2);
+    if($('w-recharge'))$('w-recharge').textContent=money(d.total_recharge);
+    if($('w-lottery'))$('w-lottery').textContent=money(d.total_lottery);
+    if($('w-deduct'))$('w-deduct').textContent=money(d.total_deduct);
+    if($('w-refund'))$('w-refund').textContent=money(d.total_refund);
+    if($('w-balance'))$('w-balance').textContent=money(d.total_balance);
+    if($('w-check')){
+      const diff=Number(d.balance_check||0)-Number(d.total_balance||0);
+      const base='账目校验：总充值 '+money(d.total_recharge)+' + 总抽奖 '+money(d.total_lottery)
+        +' + 总退款 '+money(d.total_refund)+' − 总扣费 '+money(d.total_deduct)
+        +' = '+money(d.balance_check);
+      $('w-check').textContent=base+(Math.abs(diff)>0.02
+        ?'（比用户余额合计少 '+money(Math.abs(diff))+'：通常是早期抽奖送出的洗数据余额或人工加的余额当时没有记流水，2026-10-28.57 之后才记）'
+        :'，与用户余额合计一致');
+    }
+    const rows=(d.items||[]).map(o=>{
+      const [tn,tc]=WASH_TYPES[o.type]||[o.type,''];
+      const v=Number(o.cost)||0;
+      const cost=(v>=0?'+':'')+v.toFixed(4);
+      const cls=v>=0?'positive':'negative';
+      return `<tr>
+        <td>${esc(o.time)}</td>
+        <td>${esc(o.user)}${o.user_id?'<br><span style="color:var(--ink-2);font-size:11px">'+o.user_id+'</span>':''}</td>
+        <td><span class="tag ${tc}">${esc(tn)}</span></td>
+        <td class="num">${Number(o.row_count)||0?Number(o.row_count).toLocaleString():'-'}</td>
+        <td class="num ${cls}">${cost}</td>
+        <td class="num">${(Number(o.balance)||0).toFixed(4)}</td>
+        <td>${esc(o.filename)}</td>
+      </tr>`;
+    }).join('');
+    $('wash-rows').innerHTML=rows||'<tr><td colspan="7" style="color:var(--ink-2)">没有符合条件的账单</td></tr>';
+  }catch(e){toast(e.message,false);}
+}
+let washType='';
+function setWashType(t){
+  washType=t||'';
+  document.querySelectorAll('#p-washorders [data-wt]').forEach(b=>{
+    b.classList.toggle('ghost', b.dataset.wt!==washType);
+  });
+  loadWashOrders();
+}
+/* ---- 管理员 ---- */
 async function loadAdmins(){
   try{
     const d=await api('/api/admins');
@@ -1001,11 +1242,10 @@ async function saveOkpay(){
   try{
     for(const [key,el] of pairs){
       const node=$(el); if(!node)continue;
-      if(key==='okpay_token' && !node.value.trim())continue;
       if(key==='okpay_callback_url' && !node.value.trim()) autoFillOkpayCallback();
       await api('/api/config/'+key,{method:'POST',body:JSON.stringify({value:node.value.trim()})});
     }
-    toast('OKPay 配置已保存，可用于图片次数支付');
+    toast('OKPay 配置已保存，机器人里已出现支付入口');
   }catch(e){toast(e.message,false);}
 }
 </script>

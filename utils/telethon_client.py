@@ -1,4 +1,10 @@
-"""Telethon 小号客户端，负责提交空号检测并回传结果。"""
+"""Telethon 小号客户端：洗数据中转。
+流程：
+1. 我们的 bot 把要洗的文件私聊发给小号
+2. 小号自动转发到洗数据群
+3. 小号监听洗数据群，洗好的文件自动私聊发回给我们的 bot
+4. 我们的 bot 收到后，从文件名提取用户ID，发给用户
+"""
 import asyncio
 import time
 import uuid as _uuid
@@ -6,8 +12,8 @@ import uuid as _uuid
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
-from config import settings
-from database import SessionLocal, delete_config, get_config, set_config
+from config import WASH_CAPTIONS, settings
+from database import SessionLocal, get_config, set_config
 
 
 # 全局小号客户端
@@ -148,8 +154,6 @@ async def _notify_phone_check_failed(filename: str, reason: str) -> None:
     code = m.group(1)
     with SessionLocal() as session:
         user_id_str = get_config(session, f"phone_check_code:{code}", "")
-        if user_id_str:
-            delete_config(session, f"phone_check_code:{code}")
     if not bot_instance:
         return
     text = (
@@ -160,7 +164,7 @@ async def _notify_phone_check_failed(filename: str, reason: str) -> None:
     )
     if user_id_str:
         try:
-            await bot_instance.send_message(int(user_id_str.split(":")[0]), text, parse_mode="HTML")
+            await bot_instance.send_message(int(user_id_str), text, parse_mode="HTML")
         except Exception:
             pass
     await _notify_admins(
@@ -169,19 +173,32 @@ async def _notify_phone_check_failed(filename: str, reason: str) -> None:
     )
 
 
-def watch_chats() -> list[str]:
+def watch_chats() -> list:
+    """小号只监听这些会话，避免把无关群聊/私聊全部读进来。
+
+    - 绑定的洗数据群（wash_chat_id）
+    - 空号检测机器人（配置 phone_check_bot，默认 @haomamofang_bot）
+
+    返回 Telethon events.NewMessage 的 chats 参数；空列表表示不监听回传。
+    """
     with SessionLocal() as session:
-        phone_bot = get_config(session, "phone_check_bot", "").strip() or "@haomamofang_bot"
-    return [] if phone_bot.lower() in ("off", "none", "-", "0") else [phone_bot]
+        wash_raw = (get_config(session, "wash_chat_id", "") or "").strip()
+        phone_bot = (get_config(session, "phone_check_bot", "") or "").strip() or "@haomamofang_bot"
+
+    chats = []
+    if wash_raw:
+        try:
+            chats.append(int(wash_raw))
+        except ValueError:
+            print(f"⚠️ wash_chat_id 不是数字，已忽略：{wash_raw}")
+    if phone_bot and phone_bot.lower() not in ("off", "none", "-", "0"):
+        chats.append(phone_bot)
+    return chats
 
 
 def setup_handlers():
     """设置小号的事件处理器（只设置一次）。"""
-    listen = watch_chats()
-    if not listen:
-        return
-    phone_bot = listen[0]
-
+    # ---------------- 1. 收到我们 bot 发的文件 → 转发到对应处理方 ----------------
     @userbot.on(events.NewMessage(from_users=bot_id, incoming=True))
     async def forward_to_handler(event):
         print(f"📥 收到来自 bot 的消息: {event.message.file.name if event.document else '文字'}")
@@ -191,13 +208,29 @@ def setup_handlers():
         caption = event.message.message or ""
         filename = event.message.file.name or "unnamed"
 
+        # 洗数据：caption 是 im
+        if caption.strip() in WASH_CAPTIONS:
+            with SessionLocal() as session:
+                wash_chat_id = get_config(session, "wash_chat_id", "")
+            if not wash_chat_id:
+                print("⚠️ 未绑定洗数据群，无法转发")
+                return
+
+            try:
+                chat_id = int(wash_chat_id)
+                await event.forward_to(chat_id)
+                print(f"✅ 已转发文件到洗数据群（{chat_id}）: {filename}")
+            except Exception as e:
+                print(f"❌ 转发到洗数据群失败: {e}")
+            return
+
         # 空号检测：caption 是 phone_check
         if caption.strip() == "phone_check":
             print(f"📱 开始空号检测流程: {filename}")
             try:
                 # 1. 把文件发给空号检测机器人
                 await userbot.send_file(
-                    phone_bot,
+                    "@haomamofang_bot",
                     event.message.document,
                     caption=filename,
                 )
@@ -209,7 +242,7 @@ def setup_handlers():
                 for retry in range(5):
                     await asyncio.sleep(2)
                     print(f"⏳ 第{retry+1}次尝试找空号检测按钮...")
-                    async for msg in userbot.iter_messages(phone_bot, limit=10):
+                    async for msg in userbot.iter_messages("@haomamofang_bot", limit=10):
                         if msg.buttons:
                             for row in msg.buttons:
                                 for btn in row:
@@ -235,7 +268,7 @@ def setup_handlers():
                 for retry in range(10):
                     await asyncio.sleep(3)
                     print(f"⏳ 第{retry+1}次尝试找开始空号检测按钮...")
-                    async for msg in userbot.iter_messages(phone_bot, limit=10):
+                    async for msg in userbot.iter_messages("@haomamofang_bot", limit=10):
                         if msg.buttons:
                             for row in msg.buttons:
                                 for btn in row:
@@ -264,13 +297,49 @@ def setup_handlers():
                 traceback.print_exc()
             return
 
+    # ---------------- 2. 监听回传的文件 → 转发回我们的 bot ----------------
+    #     只订阅「绑定的洗数据群 + 空号检测机器人」，不再接收全部群聊消息
+    listen = watch_chats()
+    if not listen:
+        print("⚠️ 未绑定洗数据群，回传监听不启用（小号不会读取任何群聊）")
+        return
+    print(f"👀 小号只监听这些会话：{listen}")
+
     @userbot.on(events.NewMessage(incoming=True, chats=listen))
     async def forward_back_to_bot(event):
-        if event.document and "号码检测" in (event.message.file.name or ""):
+        with SessionLocal() as session:
+            wash_chat_id = get_config(session, "wash_chat_id", "")
+
+        chat_id_str = str(event.chat_id)
+        filename = event.message.file.name if event.document else "无文件"
+        caption = event.message.message or ""
+        search_text = filename + " " + caption
+
+        import re
+
+        # 情况1：洗数据群回传
+        if wash_chat_id:
+            # 兼容正负号
+            if chat_id_str == wash_chat_id or f"-100{chat_id_str}" == wash_chat_id:
+                # 只处理带7位随机码的文件，不管在什么位置
+                if event.document and re.search(r"[a-zA-Z0-9]{7}_", search_text):
+                    try:
+                        await event.forward_to(bot_id)
+                        print(f"✅ 已把洗好的文件转发回给 bot: {search_text[:50]}")
+                    except Exception as e:
+                        print(f"❌ 转发文件失败: {e}")
+                return
+
+        # 情况2：空号检测机器人回传（@haomamofang_bot）
+        # 不管机器人 username 是什么，只要文件名里有"号码检测"就转发
+        if event.document and "号码检测" in filename:
+            print(f"📱 收到空号检测结果文件: {filename}")
             try:
                 await event.forward_to(bot_id)
+                print(f"✅ 已把空号检测结果转发回给 bot: {filename}")
             except Exception as e:
                 print(f"❌ 转发空号检测结果失败: {e}")
+            return
 
 
 def _start_acquire_retry(bot=None, owner_key: str | None = None) -> None:
@@ -354,7 +423,7 @@ async def _start_userbot_inner(bot=None, force: bool = False):
         session_str = get_config(session, "alt_session", "")
 
     if not session_str or not settings.TELETHON_API_ID or not settings.TELETHON_API_HASH:
-        print("⚠️ 未登录小号，空号检测中转未启动，请在管理面板登录")
+        print("⚠️ 未登录小号，洗数据中转未启动，请在管理面板登录")
         return
 
     # 必须抢到「小号占用权」才连接。
@@ -416,13 +485,13 @@ async def _start_userbot_inner(bot=None, force: bool = False):
                 "⛔ <b>小号 session 已失效，必须重新登录</b>\n\n"
                 "Telegram 判定这份会话被两个 IP 同时使用，已永久作废。\n\n"
                 "修复：管理面板 → 🔑 小号登录 → 输手机号 → 收验证码 → 登录。\n"
-                "（重新登录前，空号检测功能不可用）",
+                "（重新登录前，洗数据功能不可用）",
                 force=True,
             )
             return
         await _notify_admins(
-            f"⚠️ <b>空号检测小号登录失败</b>\n\n{text[:200]}\n\n"
-            "空号检测中转不可用，请到管理面板「小号登录」重新登录。",
+            f"⚠️ <b>洗数据小号登录失败</b>\n\n{text[:200]}\n\n"
+            "洗数据中转不可用，请到管理面板「小号登录」重新登录。",
             force=True,
         )
         return
@@ -439,7 +508,7 @@ async def _start_userbot_inner(bot=None, force: bool = False):
         with SessionLocal() as session:
             set_config(session, "alt_username", me.username or "")
             set_config(session, "alt_user_id", str(me.id))
-        print(f"✅ 小号客户端已启动，空号检测中转已开启... 小号用户名: @{me.username}（ID: {me.id}）")
+        print(f"✅ 小号客户端已启动，洗数据中转已开启... 小号用户名: @{me.username}（ID: {me.id}）")
     except Exception as e:
         print(f"⚠️ 小号已连接，但获取账号信息失败（不影响使用）：{e}")
 
@@ -479,7 +548,7 @@ async def _start_userbot_inner(bot=None, force: bool = False):
                     with SessionLocal() as session:
                         set_config(session, "alt_status", "offline")
                     print("⚠️ 小号心跳检测：已断开，正在重连...")
-                    await _notify_admins("⚠️ <b>空号检测小号已掉线</b>，正在尝试自动重连…")
+                    await _notify_admins("⚠️ <b>洗数据小号已掉线</b>，正在尝试自动重连…")
                     try:
                         await userbot.connect()
                         # 验证是否真的登录了
@@ -490,13 +559,13 @@ async def _start_userbot_inner(bot=None, force: bool = False):
                                 set_config(session, "alt_username", me.username or "")
                                 set_config(session, "alt_user_id", str(me.id))
                             print(f"✅ 小号已重新连接成功: @{me.username}")
-                            await _notify_admins(f"✅ <b>空号检测小号已恢复在线</b>（@{me.username}）", force=True)
+                            await _notify_admins(f"✅ <b>洗数据小号已恢复在线</b>（@{me.username}）", force=True)
                     except Exception as e:
                         print(f"❌ 小号重连失败：{e}")
                         # 重连失败，标记离线
                         with SessionLocal() as session:
                             set_config(session, "alt_status", "offline")
-                        await _notify_admins(f"❌ <b>空号检测小号重连失败</b>：{str(e)[:200]}")
+                        await _notify_admins(f"❌ <b>洗数据小号重连失败</b>：{str(e)[:200]}")
             except Exception as e:
                 print(f"⚠️ 小号心跳检测异常：{e}")
 

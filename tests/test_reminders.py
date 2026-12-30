@@ -82,7 +82,7 @@ class TestDailyReport(unittest.TestCase):
 
     def test_report_contains_sections(self):
         text = reminders.collect_daily_report()
-        for kw in ("日报", "新增用户", "有效会员", "图片次数待支付"):
+        for kw in ("对账日报", "收入", "消耗", "对账", "待处理"):
             self.assertIn(kw, text)
 
     def test_report_once_per_day(self):

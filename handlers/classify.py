@@ -10,6 +10,7 @@ from aiogram.types import CallbackQuery, FSInputFile, InputMediaDocument, Messag
 from config import settings
 from states import ClassifyStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir
+from utils.drops import maybe_drop
 from utils.keyboards import (
     cancel_kb,
     classify_mode_kb,
@@ -258,4 +259,5 @@ async def _do_export(message: Message, state: FSMContext, prefix: str):
         f"号码总数：<b>{total_phones}</b> 个\n"
         f"{bar} 100%"
     )
+    await maybe_drop(message, "号码分类")
     await cleanup_state(state)

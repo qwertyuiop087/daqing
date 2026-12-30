@@ -20,7 +20,7 @@ from aiogram.types import FSInputFile
 
 from database import SessionLocal, delete_config, get_config, set_config
 
-KEY_PREFIX = "phone_check_outbox:"
+KEY_PREFIX = "outbox:"
 STATE_DIR = os.path.join(os.getcwd(), "data", "outbox")
 MAX_AGE = 24 * 3600          # 超过 24 小时放弃
 RETRY_INTERVAL = 45          # 后台扫描间隔（秒）
@@ -82,7 +82,7 @@ def pending_items() -> list[tuple[str, dict]]:
         from database import AppConfig
 
         with SessionLocal() as session:
-            rows = session.query(AppConfig).filter(AppConfig.key.startswith(KEY_PREFIX, autoescape=True)).all()
+            rows = session.query(AppConfig).filter(AppConfig.key.like(KEY_PREFIX + "%")).all()
         for row in rows:
             try:
                 out.append((row.key, json.loads(row.value or "{}")))

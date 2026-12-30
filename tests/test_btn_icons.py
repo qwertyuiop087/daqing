@@ -33,7 +33,7 @@ class TestButtonIcons(unittest.TestCase):
     def test_new_buttons_are_listed_in_icon_settings(self):
         """图标设置列表里必须有新按钮，否则用户根本选不到。"""
         keys = {key for _text, key in membership.BTN_ICONS_LIST}
-        for need in ("menu:cut", "menu:membership", "menu:phonecheck"):
+        for need in ("menu:cut", "admin:im_prewash", "admin:imdb_clear"):
             self.assertIn(need, keys, f"按钮图标设置里缺少 {need}")
 
     def test_list_has_no_duplicate_keys(self):

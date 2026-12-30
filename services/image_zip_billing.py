@@ -85,7 +85,7 @@ def buy_package(user_id, count, cents, quote):
                 User.id == user_id, User.wash_balance >= amount, User.image_zip_credits <= 2_000_000_000 - count,
             ).values(wash_balance=User.wash_balance - amount, image_zip_credits=User.image_zip_credits + count))
             if changed.rowcount != 1:
-                raise ValueError("可用旧余额不足，或次数余额已达到上限。")
+                raise ValueError("洗数据余额不足，或次数余额已达到上限。")
             session.add(WashOrder(user_id=user_id, filename=f"图片处理套餐（{count} 次）",
                                   row_count=count, cost=amount, type=RECORD_TYPES["buy"]))
             return session.execute(select(User.image_zip_credits, User.wash_balance).where(User.id == user_id)).one()

@@ -24,6 +24,8 @@ import webapp
 from database import SessionLocal, User, WashOrder, engine, init_db
 from handlers import image_zip_split as handler
 from services import image_zip_billing as billing, image_zip_payment as payment
+from utils.config_api import get_wash_orders
+from utils.pay_credit import credit_order
 
 atexit.register(engine.dispose)
 
@@ -70,7 +72,7 @@ class ImagePaymentTests(unittest.TestCase):
 
         def settle():
             with SessionLocal.begin() as session:
-                return payment.credit_payment(session, order, "1.43", "tx")
+                return credit_order(session, order, "1.43", 99.0, "tx")
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             results = list(executor.map(lambda _: settle(), range(2)))
@@ -83,6 +85,7 @@ class ImagePaymentTests(unittest.TestCase):
         with SessionLocal() as session:
             rows = session.scalars(select(WashOrder).where(WashOrder.user_id == self.owner)).all()
             self.assertEqual([row.type for row in rows], [billing.DIRECT_PURCHASE])
+            self.assertEqual(get_wash_orders(session, q=str(self.owner))["items"], [])
 
     def test_okpay_callback_and_duplicate_delivery(self):
         order = self.make_order("okpay")
@@ -136,7 +139,7 @@ class ImagePaymentTests(unittest.TestCase):
                 state.get_data = AsyncMock(return_value={"image_quote": quote})
                 keyboard = cq.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
                 self.assertEqual([row[0].text for row in keyboard][:3],
-                                 ["dali支付 · USDT", "OK 钱包支付 · USDT", "使用旧余额"])
+                                 ["dali支付 · USDT", "OK 钱包支付 · USDT", "洗数据余额支付"])
                 cq.data = keyboard[1][0].callback_data
                 await handler.pay_image_package(cq, state)
                 self.assertIn("应付：1.43 USDT", cq.message.answer.call_args.args[0])

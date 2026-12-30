@@ -22,6 +22,7 @@ from services.file_ops import (
 )
 from states import SplitStates
 from utils.helpers import cleanup_state, ensure_member, get_workdir, reply_event, send_files_in_batches
+from utils.drops import maybe_drop
 from utils.keyboards import (
     SPLIT_SIZE_PRESETS_MB,
     cancel_kb,
@@ -275,7 +276,7 @@ async def _finish_split_with_prefix(event, state: FSMContext, prefix: str):
     await state.update_data(chunk_paths=paths, final_stem=final_stem, chunks=[])
 
     # 切出来的单份超过 19MB 时要提醒：Telegram 只允许机器人下载 20MB 以内
-    # （正好 20.0MB 会被拒），这种大份传回来合并都会被拒收。
+    # （正好 20.0MB 会被拒），这种大份传回来洗数据/合并都会被拒收。
     limit = settings.MAX_FILE_SIZE
     oversize: list[tuple[str, int]] = []
     for p, name in paths:
@@ -291,7 +292,7 @@ async def _finish_split_with_prefix(event, state: FSMContext, prefix: str):
             event,
             f"⚠️ <b>有 {len(oversize)} 份超过 {limit // 1024 // 1024}MB</b>"
             f"（最大 {biggest / 1024 / 1024:.1f}MB：<code>{html.escape(oversize[0][0])}</code>）。\n\n"
-            "机器人只能下载 19MB 以内的文件，这种大份再传回来（合并 / 去重）"
+            "机器人只能下载 19MB 以内的文件，这种大份再传回来（洗数据 / 合并 / 去重）"
             "会被 Telegram 直接拒绝（Bad Request: file is too big）。\n"
             "建议趁现在把「每份行数」填小一点重新切一次。",
         )
@@ -433,6 +434,7 @@ async def split_got_phones(message: Message, state: FSMContext, bot: Bot):
             FSInputFile(report_path, filename="插入报告.txt"),
             caption="📋 插入报告：每个号码插入的文件与行号",
         )
+    await maybe_drop(message, "文件切割")
     if failed:
         await message.answer(
             f"⚠️ 有 <b>{failed}</b> 个文件发送失败，请稍后重试或联系客服。",
@@ -452,6 +454,7 @@ async def finish_split(message: Message, state: FSMContext):
         return
     await message.answer(f"✅ 共 <b>{len(paths)}</b> 份，开始发送：")
     failed = await send_files_in_batches(message, paths)
+    await maybe_drop(message, "文件切割")
     summary = f"⚠️ 有 {failed} 份发送失败。" if failed else "✅ 全部完成！"
     await message.answer(summary, reply_markup=menu_kb(message.from_user.id))
     await cleanup_state(state)

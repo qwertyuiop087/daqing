@@ -42,7 +42,7 @@ class Settings:
     ]
 
     # 总管理员 Telegram 数字 ID，多个用英文逗号分隔（例如 100000001,100000002）
-    # 总管理员可以增删管理员。
+    # 总管理员拥有最高权限：可管理管理员（增删）、调整洗数据价格下限与累计洗数据配额。
     SUPER_ADMIN_IDS: list[int] = [
         int(x) for x in _clean_env(os.getenv("SUPER_ADMIN_IDS", "")).split(",") if x.strip().isdigit()
     ]
@@ -92,7 +92,7 @@ class Settings:
     # 空号检测API密钥
     PHONE_CHECK_API_KEY: str = _clean_env(os.getenv("PHONE_CHECK_API_KEY", ""))
 
-    # ---------------- 小号登录（空号检测中转） ----------------
+    # ---------------- 小号登录（洗数据中转用） ----------------
     # Telegram API ID（从 my.telegram.org 获取，放环境变量）
     TELETHON_API_ID: int = int(os.getenv("TELETHON_API_ID", "0") or 0)
     # Telegram API Hash（从 my.telegram.org 获取，放环境变量）
@@ -107,17 +107,42 @@ class Settings:
     OKPAY_TOKEN: str = _clean_env(os.getenv("OKPAY_TOKEN", ""))
     OKPAY_CALLBACK_URL: str = _clean_env(os.getenv("OKPAY_CALLBACK_URL", ""))
     # 版本号：/version 命令会显示，用于确认线上部署的是不是最新包
-    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-30.1"))
+    VERSION: str = _clean_env(os.getenv("BOT_VERSION", "2026-12-21.8"))
 
 
 settings = Settings()
+
+
+# ---------------- 洗数据类型 ----------------
+# (小号发给洗数据群的关键词, 给客户看的名字)
+# 用户选类型后，小号转发文件时把关键词作为 caption 发出去，洗数据群据此分辨业务。
+# 新增类型只改这里即可，两边都会生效。
+WASH_SERVICES: list[tuple[str, str, float]] = [
+    ("im", "🍎 苹果 iMessage", 0),        # 0 = 按钮上不显示价格，按阶梯价计费
+    ("ZFB", "💙 支付宝", 50),
+    ("男女", "💚 微信（男女）", 35),
+    ("DZ", "📍 地址", 100),
+    ("XM", "👤 姓名", 60),
+    ("SFZ", "🪪 身份证", 120),
+    ("XN", "👤 姓名年龄", 85),
+    ("SN", "🎂 年龄", 60),
+    ("手转Q", "📱 手洗 Q", 30),
+    ("Q转手", "📱 Q 洗手", 30),
+    ("IMDB", "🍎 苹果iM撞库", 7),    # 只查本地号码库，不转发
+]
+
+# 小号转发时认这些 caption（发给洗数据群）
+WASH_CAPTIONS: set[str] = {code for code, _label, _price in WASH_SERVICES}
+
+# 关键词 → 中文名（回传/报告里显示用）
+WASH_SERVICE_LABELS: dict[str, str] = {code: label for code, label, _p in WASH_SERVICES}
+
 
 
 # ---------------- 版本更新说明 ----------------
 # /version 只显示「当前 VERSION 对应的那一条」。
 # 升版本时把新版本放在最前面，版本号必须和上面的 VERSION 完全一致（有测试校验）。
 CHANGELOG: list[tuple[str, list[str]]] = [
-    ("2026-12-30.1", ["会员可通过卡密兑换或由管理员添加时长"]),
     (
         "2026-12-21.8",
         [

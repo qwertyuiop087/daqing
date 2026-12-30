@@ -26,12 +26,20 @@ from database import (
     PaymentOrder,
     SessionLocal,
     User,
+    WashOrder,
+    add_user_days,
+    add_wash_balance,
+    engine,
+    get_usdt_rate_async,
+    get_wash_balance,
     init_db,
     utcnow,
 )
 from handlers import register_all_routers
 from services import image_zip_payment
+from utils.dali_client import get_client
 from utils.file_sessions import FileSessionCleanup
+from utils.pay_credit import credit_order
 
 logging.basicConfig(level=logging.INFO)
 
@@ -160,6 +168,54 @@ AUTO_CREDIT_MAX_ORDERS = 50        # 每轮最多处理订单数
 _last_checked: dict[str, float] = {}
 
 
+async def _query_paid(order) -> tuple[bool, float, str]:
+    """查单：返回 (是否已支付, USDT 金额, txid)。按订单渠道自动选择。"""
+    if (order.coin or "").lower().startswith("okpay"):
+        from utils import okaypay_client as okpay
+
+        shop_id, token, _cb = okpay.get_config_values()
+        if not (shop_id and token):
+            return False, 0.0, ""
+        try:
+            data = await asyncio.to_thread(okpay.check_deposit, shop_id, token, order.order_id)
+        except Exception as e:
+            logging.warning("⚠️ OKPay 查单失败 %s：%s", order.order_id, e)
+            return False, 0.0, ""
+        if str(data.get("status", "0")) != "1":
+            return False, 0.0, ""
+        try:
+            amount = float(data.get("amount") or order.amount or 0)
+        except Exception:
+            amount = float(order.amount or 0)
+        return True, amount, str(data.get("order_id") or "")
+
+    client = get_client()
+    if not client:
+        return False, 0.0, ""
+    try:
+        result = await asyncio.to_thread(
+            client.call, "/merchant/checkDeposit", {"userOrder": order.order_id}
+        )
+    except Exception:
+        return False, 0.0, ""
+    if not result.get("ok"):
+        return False, 0.0, ""
+    data = result.get("data") or {}
+    if data.get("statusText") != "paid":
+        return False, 0.0, ""
+    try:
+        amount = float(data.get("amount") or 0)
+    except Exception:
+        amount = 0.0
+    if amount <= 0:
+        # 渠道没给金额：回退到订单金额，避免"付了钱按 0 入账"
+        try:
+            amount = float(order.amount or 0)
+        except Exception:
+            amount = 0.0
+    return True, amount, data.get("txid", "") or ""
+
+
 def _fmt_duration(minutes: float) -> str:
     """把分钟数写成人话：5 分钟 / 1 小时 / 1 小时 30 分钟。"""
     minutes = float(minutes)
@@ -245,8 +301,7 @@ async def _sweep_payments(bot) -> int:
         orders = list(
             session.scalars(
                 select(PaymentOrder)
-                .where(PaymentOrder.status == "pending",
-                       PaymentOrder.order_id.startswith(image_zip_payment.ORDER_PREFIX, autoescape=True))
+                .where(PaymentOrder.status == "pending")
                 .order_by(PaymentOrder.id.asc())  # 最旧的先处理，避免大量订单时饿死
                 .limit(AUTO_CREDIT_MAX_ORDERS)
             )
@@ -262,14 +317,18 @@ async def _sweep_payments(bot) -> int:
                 continue
             _last_checked[order.order_id] = now
 
-        try:
-            paid, amount, txid = await asyncio.to_thread(image_zip_payment.query_payment, order)
-        except Exception:
-            if not expired:
-                continue
-            paid, amount, txid = False, None, ""
-        if paid and image_zip_payment.received_amount(amount) is None and expired:
-            paid = False
+        direct = image_zip_payment.is_image_order(order.order_id)
+        if direct:
+            try:
+                paid, amount, txid = await asyncio.to_thread(image_zip_payment.query_payment, order)
+            except Exception:
+                if not expired:
+                    continue
+                paid, amount, txid = False, None, ""
+            if paid and image_zip_payment.received_amount(amount) is None and expired:
+                paid = False
+        else:
+            paid, amount, txid = await _query_paid(order)
 
         # 1) 超时且未付款：标记失效并提醒用户
         if not paid:
@@ -284,10 +343,11 @@ async def _sweep_payments(bot) -> int:
                         PaymentOrder.id == fresh.id, PaymentOrder.status == "pending",
                     ).values(status="timeout")).rowcount == 1:
                         session.commit()
-                        detail = (
-                            f"{_fmt_duration(timeout_minutes)}内未确认付款。"
-                            "如已付款，请在原订单中查询支付状态。"
-                        )
+                        detail = (f"{_fmt_duration(timeout_minutes)}内未确认付款。"
+                                  "如已付款，请在原订单中查询支付状态。"
+                                  if direct else
+                                  f"{_fmt_duration(timeout_minutes)}内未完成支付，订单已失效，请重新下单。\n"
+                                  "（已付款但刚确认的订单会自动补上，无需担心）")
                         try:
                             await bot.send_message(
                                 fresh.user_id,
@@ -301,6 +361,14 @@ async def _sweep_payments(bot) -> int:
             continue
 
         # 2) 已付款：行锁 + 幂等入账（与「我已支付」按钮互斥）
+        notify_text = None
+        # 汇率是网络请求，必须在进入行锁事务之前取好：
+        # 在事务里 await 外部 HTTP 会长时间持锁，SQLite 下 FOR UPDATE 又形同虚设，
+        # 容易导致同一订单被并发入账两次。
+        rate = 0.0
+        if not direct:
+            with SessionLocal() as session:
+                rate = await get_usdt_rate_async(session)
         with SessionLocal() as session:
             fresh = session.scalar(
                 select(PaymentOrder)
@@ -309,7 +377,7 @@ async def _sweep_payments(bot) -> int:
             )
             if fresh is None or fresh.status == "paid":
                 continue
-            notify_text = image_zip_payment.credit_payment(session, fresh, amount, txid)
+            notify_text = credit_order(session, fresh, amount, rate, txid)
             if notify_text is None:
                 continue
             session.commit()
@@ -485,7 +553,7 @@ async def _time_handler(message: Message) -> None:
 
     from sqlalchemy import func as _func
 
-    from database import beijing_str, time_verdict
+    from database import beijing_str, time_verdict, to_beijing
 
     now_utc = utcnow()
     local = datetime.now().astimezone()
@@ -506,7 +574,7 @@ async def _time_handler(message: Message) -> None:
         with SessionLocal() as s:
             dialect = s.bind.dialect.name if s.bind is not None else "?"
             last_user = s.scalar(select(User).order_by(User.registered_at.desc()).limit(1))
-            last_order = s.scalar(select(PaymentOrder).where(PaymentOrder.order_id.startswith(image_zip_payment.ORDER_PREFIX, autoescape=True)).order_by(PaymentOrder.id.desc()).limit(1))
+            last_order = s.scalar(select(WashOrder).order_by(WashOrder.id.desc()).limit(1))
             expiry_cnt = int(
                 s.scalar(
                     select(_func.count(User.id)).where(
@@ -542,7 +610,7 @@ async def _time_handler(message: Message) -> None:
         else:
             lines.append("⑤ 还没有注册用户，无法判断写入层。")
 
-        # 第二个锚点：图片次数订单的创建时间
+        # 第二个锚点：洗数据订单每天都在产生，比注册时间更能代表「现在写进去的值」
         if order_at is not None:
             off2 = (order_at - now_utc).total_seconds() / 3600
             lines.append(
@@ -601,7 +669,7 @@ async def _time_fix_confirm(message: Message) -> None:
             or 0
         )
         last_user = s.scalar(select(User).order_by(User.registered_at.desc()).limit(1))
-        last_order = s.scalar(select(PaymentOrder).where(PaymentOrder.order_id.startswith(image_zip_payment.ORDER_PREFIX, autoescape=True)).order_by(PaymentOrder.id.desc()).limit(1))
+        last_order = s.scalar(select(WashOrder).order_by(WashOrder.id.desc()).limit(1))
         reg = last_user.registered_at if last_user is not None else None
         order_at = last_order.created_at if last_order is not None else None
 
@@ -806,7 +874,7 @@ def _table_rows_hint() -> str:
                 _text(
                     "SELECT relname, GREATEST(reltuples, 0)::bigint FROM pg_class "
                     "WHERE relkind='r' AND relname IN "
-                    "('users','card_keys','payment_orders') "
+                    "('users','phone_profiles','wash_orders','card_keys','payment_orders') "
                     "ORDER BY 2 DESC"
                 )
             ).all()
@@ -884,6 +952,7 @@ async def _load_handler(message: Message) -> None:
                 work_mb += m
     except Exception:
         pass
+    state_files, state_mb = _dir_mb(os.path.join(tmp_root, "dq_im_prewash"))
 
     pool = "?"
     try:
@@ -907,6 +976,7 @@ async def _load_handler(message: Message) -> None:
         f"· 表行数：{_table_rows_hint()}",
         "",
         f"· 用户临时目录：{work_files} 个文件 / <b>{work_mb:.0f} MB</b>",
+        f"· 预撞库状态：{state_files} 个文件 / {state_mb:.1f} MB",
         *_disk_lines(),
     ]
 
@@ -915,6 +985,8 @@ async def _load_handler(message: Message) -> None:
         tips.append("RSS 偏高：多半是同时处理大文件，考虑限制并发或把上传上限压到 10MB。")
     if work_mb > 500:
         tips.append("临时目录很占盘：把 TEMP_KEEP_SECONDS 调小，或让用户别一次传几十个文件。")
+    if state_mb > 100:
+        tips.append("预撞库状态文件多：STATE_TTL 到期会自动删，重启也会清，属正常。")
     if tasks > 120:
         tips.append("协程任务偏多：检查有没有卡住的上传/回传任务在等超时。")
     if not tips:
@@ -924,10 +996,188 @@ async def _load_handler(message: Message) -> None:
     lines += [
         "",
         "省钱三步（按收益排序）：",
+        "1. 库大的话「加区号 / 撞库 / 预撞库」的计数已经缓存 10 分钟，别反复点开面板刷新；",
         "2. 支付扫描已经改成忙闲自适应：没待支付订单时 20 秒才扫一次；",
         "3. 内存是最贵的：Railway 上把实例内存从「实际峰值 + 30%」给，别按高峰的 2 倍买。",
     ]
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+def _pg_sizes() -> list[tuple[str, int]]:
+    """phone_profiles 相关对象占多少。
+
+    用 `pg_relation_size`（对象自身）：表行取出来是**堆**的大小，
+    索引各算各的 —— 不能对表用 `pg_total_relation_size`，那已经把索引算进去了，
+    再加一遍索引会重复计算（以前「合计 6.26GB」对不上 `/负载` 的 4.2GB 就是这个原因）。
+    """
+    from sqlalchemy import text as _text
+
+    with SessionLocal() as s:
+        if (s.bind.dialect.name if s.bind is not None else "") != "postgresql":
+            return []
+        rows = s.execute(
+            _text(
+                "SELECT c.relname, pg_relation_size(c.oid) AS bytes, c.relkind "
+                "FROM pg_class c "
+                "WHERE (c.relname = 'phone_profiles' AND c.relkind = 'r') "
+                "   OR (c.relkind = 'i' AND ("
+                "        c.relname LIKE 'ix_phone_profiles%' "
+                "     OR c.relname LIKE 'phone_profiles_pkey%')) "
+                "ORDER BY 2 DESC"
+            )
+        ).all()
+    return [(str(name), int(size or 0)) for name, size, _kind in rows]
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1024 / 1024:.0f} MB" if n < 1024**3 else f"{n / 1024**3:.2f} GB"
+
+
+def _dbopt_kb():
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🧹 确认清理（删冗余索引 + VACUUM）", callback_data="dbopt:run")],
+            [InlineKeyboardButton(text="取消", callback_data="dbopt:cancel")],
+        ]
+    )
+
+
+async def _dbopt_handler(message: Message) -> None:
+    """管理员 /库优化：看清楚号码库到底把 4GB 花在哪，然后一键回收。"""
+    from utils.roles import admin_id_list
+
+    if message.from_user is None or message.from_user.id not in admin_id_list():
+        return
+
+    try:
+        sizes = await asyncio.to_thread(_pg_sizes)
+    except Exception as e:
+        await message.answer(f"⚠️ 查不到表大小：{type(e).__name__}: {e}")
+        return
+    if not sizes:
+        await message.answer(
+            "这个部署不是 Postgres（或表还没建），没有可优化的大表。\n"
+            "SQLite 的话体积主要看 .db / -wal 文件，导入后已经会自动 checkpoint。"
+        )
+        return
+
+    total = sum(n for _name, n in sizes)
+    heap = sum(n for name, n in sizes if name == "phone_profiles")
+    idx_bytes = total - heap
+    lines = ["🗄 <b>号码库体积明细</b>", ""]
+    for name, size in sizes:
+        mark = ""
+        if name == "phone_profiles":
+            mark = "  ← 表数据本身"
+        elif name == "phone_profiles_pkey":
+            mark = "  ← 号码主键索引（撞库点查靠它，必须留）"
+        elif name == "ix_phone_profiles_updated_at":
+            mark = "  ← 全库没有任何查询用它，可以删"
+        elif name == "ix_phone_profiles_kind":
+            mark = "  ← 只在「按类型计数」用，已缓存，可以删"
+        lines.append(f"· <code>{name}</code>：{_mb(size)}{mark}")
+    lines.append(
+        f"\n小计：表数据 <b>{_mb(heap)}</b> + 索引 <b>{_mb(idx_bytes)}</b>"
+        f" = 合计 <b>{_mb(total)}</b>"
+    )
+
+    drop_bytes = sum(n for name, n in sizes if name in ("ix_phone_profiles_updated_at", "ix_phone_profiles_kind"))
+    lines += [
+        "",
+        "🧹 清理会做三件事：",
+        f"1. 删两个冗余索引（预计立刻回收 <b>{_mb(drop_bytes)}</b>）；",
+        "2. <code>VACUUM FULL</code> 把删完留下的空洞压掉（会锁表，几千万行可能要几分钟，"
+        "期间撞库/预撞库会排队，用户看到的是「转圈」而不是报错）；",
+        "3. <code>ANALYZE</code> 刷新统计，让查询计划更准。",
+        "",
+        f"⚠️ VACUUM FULL 重写表期间，数据库盘要能放下约 <b>{_mb(heap)}</b> 的空闲空间"
+        "（先删索引正好腾出来一部分）。",
+        "数据一行都不会少，只是把库压小。做完再发 /负载 看新体积。",
+    ]
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_dbopt_kb())
+
+
+async def _dbopt_cb(cq) -> None:
+    from utils.roles import admin_id_list
+
+    if cq.from_user is None or cq.from_user.id not in admin_id_list():
+        await cq.answer("没有权限", show_alert=True)
+        return
+    if cq.data == "dbopt:cancel":
+        await cq.answer("已取消")
+        try:
+            await cq.message.edit_text("已取消，没有改动数据库。")
+        except Exception:
+            pass
+        return
+
+    await cq.answer("开始清理…", show_alert=False)
+    try:
+        await cq.message.edit_text(
+            "⏳ <b>正在优化号码库…</b>\n\n"
+            "删索引 → VACUUM FULL → ANALYZE。几千万行可能要几分钟，"
+            "期间撞库会暂时排队，别重复点。",
+        )
+    except Exception:
+        pass
+
+    before = await asyncio.to_thread(_pg_sizes)
+    ok_drop = await asyncio.to_thread(_drop_redundant_indexes)
+    ok_vacuum, err = await asyncio.to_thread(_vacuum_phone_profiles)
+    after = await asyncio.to_thread(_pg_sizes)
+
+    before_total = sum(n for _n, n in before)
+    after_total = sum(n for _n, n in after)
+    saved = max(0, before_total - after_total)
+    text = (
+        f"✅ <b>号码库优化完成</b>\n\n"
+        f"清理前：{_mb(before_total)}\n"
+        f"清理后：<b>{_mb(after_total)}</b>\n"
+        f"回收：<b>{_mb(saved)}</b>\n\n"
+        f"删索引：{'成功' if ok_drop else '跳过（可能本来就没有）'}\n"
+        f"VACUUM：{'成功' if ok_vacuum else f'失败：{err}'}\n\n"
+        "再发 /负载 看「数据库」那一行确认。"
+    )
+    try:
+        await cq.message.edit_text(text)
+    except Exception:
+        await cq.message.answer(text)
+
+
+def _drop_redundant_indexes() -> bool:
+    """删掉没人用的两个索引（kind / updated_at）。"""
+    from sqlalchemy import text as _text
+
+    try:
+        with SessionLocal() as s:
+            if (s.bind.dialect.name if s.bind is not None else "") != "postgresql":
+                return False
+            s.execute(_text("DROP INDEX IF EXISTS ix_phone_profiles_updated_at"))
+            s.execute(_text("DROP INDEX IF EXISTS ix_phone_profiles_kind"))
+            s.commit()
+        logging.warning("[dbopt] 已删除 phone_profiles 的冗余索引")
+        return True
+    except Exception as e:
+        logging.warning("[dbopt] 删索引失败：%s", e)
+        return False
+
+
+def _vacuum_phone_profiles() -> tuple[bool, str]:
+    """VACUUM FULL 必须在事务外跑，所以要 AUTOCOMMIT 连接（仅 Postgres）。"""
+    from sqlalchemy import text as _text
+
+    try:
+        if engine.dialect.name != "postgresql":
+            return False, "只有 Postgres 需要这一步"
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(_text("VACUUM (FULL, ANALYZE) phone_profiles"))
+        logging.warning("[dbopt] VACUUM FULL phone_profiles 完成")
+        return True, ""
+    except Exception as e:
+        logging.warning("[dbopt] VACUUM 失败：%s", e)
+        return False, f"{type(e).__name__}: {e}"
 
 
 async def _pay_term_handler(message: Message) -> None:
@@ -936,7 +1186,7 @@ async def _pay_term_handler(message: Message) -> None:
     用法：`/支付期限` 看当前值；`/支付期限 5` 改成 5 分钟（默认按分钟）；
     `/支付期限 2h` 或 `/支付期限 2小时` 改成 2 小时。范围 1 分钟 ~ 7 天。
     """
-    from database import set_config
+    from database import get_config, set_config
     from utils.roles import admin_id_list
 
     if message.from_user is None or message.from_user.id not in admin_id_list():
@@ -1013,7 +1263,7 @@ async def _diag_handler(message: Message) -> None:
     except Exception as e:
         parts.append(f"· 数据库：<b>异常</b> {type(e).__name__}: {str(e)[:60]}")
 
-    # 小号（空号检测中转）
+    # 小号（洗数据中转）
     try:
         from database import get_config as _gc
         from utils.telethon_client import userbot as _ub
@@ -1045,8 +1295,7 @@ async def _diag_handler(message: Message) -> None:
                 list(
                     s.scalars(
                         select(PaymentOrder)
-                        .where(PaymentOrder.status == "pending",
-                       PaymentOrder.order_id.startswith(image_zip_payment.ORDER_PREFIX, autoescape=True))
+                        .where(PaymentOrder.status == "pending")
                         .limit(1000)
                     )
                 )
@@ -1054,6 +1303,39 @@ async def _diag_handler(message: Message) -> None:
         parts.append(f"· 待支付订单：{n}")
     except Exception:
         pass
+
+    # 账目对账：余额合计 vs 全期流水推算
+    try:
+        from sqlalchemy import func as _func
+
+        from database import WashOrder
+
+        with SessionLocal() as s:
+            balance = float(
+                s.scalar(select(_func.coalesce(_func.sum(User.wash_balance), 0.0)))
+                or 0.0
+            )
+
+            def _total(t: str) -> float:
+                return float(
+                    s.scalar(
+                        select(_func.coalesce(_func.sum(WashOrder.cost), 0.0)).where(
+                            WashOrder.type == t
+                        )
+                    )
+                    or 0.0
+                )
+
+            check = _total("recharge") + _total("lottery") - _total("deduct") + _total(
+                "refund"
+            )
+        diff = balance - check
+        flag = "✅" if abs(diff) < 1 else "⚠️"
+        parts.append(
+            f"· 账目：余额 ¥{balance:,.2f} / 流水 ¥{check:,.2f} / 差 ¥{diff:,.2f} {flag}"
+        )
+    except Exception as e:
+        parts.append(f"· 账目：检查失败 {type(e).__name__}")
 
     try:
         from database import beijing_str as _bj_str
@@ -1093,6 +1375,93 @@ async def _net_selftest(bot) -> None:
             )
         await asyncio.sleep(1)
 
+async def start_refund_notices(bot) -> None:
+    """补发「洗数据超时退款」通知。
+
+    退款本身是在 database.get_washed_breakdown() 里做的：那是同步的数据库层，
+    拿不到 bot，所以只把通知落库（refund_notice:*），这里负责发出去并清理。
+    """
+    while True:
+        await asyncio.sleep(20)
+        try:
+            from database import AppConfig, SessionLocal, delete_config
+
+            with SessionLocal() as session:
+                rows = list(
+                    session.scalars(
+                        select(AppConfig)
+                        .where(AppConfig.key.like("refund_notice:%"))
+                        .limit(20)
+                    )
+                )
+                items = [(r.key or "", r.value or "") for r in rows]
+
+            for key, value in items:
+                try:
+                    uid_s, amount_s, lines_s, code = (value.split(":", 3) + ["", "", "", ""])[:4]
+                    uid = int(uid_s)
+                    text = (
+                        "💸 <b>洗数据超时退款</b>\n\n"
+                        f"任务编号：<code>{code}</code>\n"
+                        f"未回传行数：{int(lines_s or 0):,} 行\n"
+                        f"退款金额：¥{float(amount_s or 0):.4f}\n\n"
+                        "48 小时内没有收到洗数据结果，已按未回传部分退款到洗数据余额。"
+                    )
+                    await bot.send_message(uid, text, parse_mode=ParseMode.HTML)
+                    logging.info("💸 已发送超时退款通知：用户 %s 任务 %s", uid, code)
+                except Exception as e:
+                    logging.warning("退款通知发送失败（%s）：%s", key, e)
+                # 不论成功失败都删掉，避免坏数据反复重试刷屏
+                try:
+                    with SessionLocal() as session:
+                        delete_config(session, key)
+                except Exception:
+                    pass
+        except Exception as e:
+            logging.warning("退款通知扫描异常：%s", e)
+
+
+async def _refund_watch(bot) -> None:
+    """后台：把超时退款请求推给管理员，让他们点按钮决定。"""
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    from database import list_refund_requests, mark_refund_notified
+    from database import SessionLocal as _S
+
+    await asyncio.sleep(20)
+    while True:
+        try:
+            with _S() as session:
+                items = [i for i in list_refund_requests(session) if not i.get("notified")]
+            admins = set(settings.ADMIN_IDS) | set(settings.SUPER_ADMIN_IDS)
+            for item in items:
+                code = item.get("code")
+                kb = InlineKeyboardBuilder()
+                kb.button(text="✅ 允许退款", callback_data=f"wash:refund:ok:{code}")
+                kb.button(text="⛔ 不退（作废）", callback_data=f"wash:refund:no:{code}")
+                kb.adjust(2)
+                text = (
+                    "💸 <b>超时退款待审批</b>\n\n"
+                    f"· 任务码：<code>{code}</code>\n"
+                    f"· 用户：<code>{item.get('uid')}</code>\n"
+                    f"· 未回传行数：{int(item.get('lines') or 0):,}\n"
+                    f"· 应退金额：<b>¥{float(item.get('amount') or 0):.4f}</b>\n\n"
+                    "钱先留在账上，你点「允许退款」才真的退。"
+                )
+                sent = 0
+                for admin in admins:
+                    try:
+                        await bot.send_message(admin, text, reply_markup=kb.as_markup())
+                        sent += 1
+                    except Exception:
+                        continue
+                mark_refund_notified(code)
+                print(f"[wash] 已推送待审批退款 {code} 给 {sent} 个管理员")
+        except Exception as e:
+            print(f"[wash] 退款审批推送异常：{e}")
+        await asyncio.sleep(120)
+
+
 async def main() -> None:
     if not settings.BOT_TOKEN:
         raise SystemExit(
@@ -1120,6 +1489,18 @@ async def main() -> None:
         session=session,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    # 一次性的返佣默认值迁移：把旧默认（洗数据 5% / 会员 10%）改成 3% / 5%
+    try:
+        from database import SessionLocal as _SessionLocal
+        from database import migrate_referral_defaults
+
+        with _SessionLocal() as _s:
+            _changed = migrate_referral_defaults(_s)
+        if _changed:
+            logging.info("返佣默认值已更新：%s", "；".join(_changed))
+    except Exception as e:
+        logging.warning("返佣默认值迁移失败：%s", e)
+
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
     file_sessions = FileSessionCleanup(storage, idle_seconds=TEMP_KEEP_SECONDS, bot=bot)
@@ -1136,12 +1517,14 @@ async def main() -> None:
     dp.message.register(_time_entry, _Command("时间", "time", "tz"))
     dp.callback_query.register(_time_fix_cb, _F.data.startswith("time:"))
     dp.message.register(_load_handler, _Command("负载", "load", "资源"))
+    dp.message.register(_dbopt_handler, _Command("库优化", "dbopt"))
     dp.message.register(_pay_term_handler, _Command("支付期限", "payterm"))
+    dp.callback_query.register(_dbopt_cb, _F.data.startswith("dbopt:"))
 
     # 启动自检：把 getMe 的耗时打进日志，方便判断是不是网络层在拖
     asyncio.create_task(_net_selftest(bot))
 
-    # 记录机器人用户名
+    # 记录机器人用户名：邀请链接要用它拼 t.me/xxx?start=ref_<id>
     try:
         me = await bot.get_me()
         if me and me.username:
@@ -1153,9 +1536,11 @@ async def main() -> None:
     except Exception as e:
         logging.warning("获取机器人用户名失败：%s", e)
 
-    # 启动小号客户端（空号检测中转）
+    # 启动小号客户端（洗数据中转）
     from utils.telethon_client import start_userbot
     asyncio.create_task(start_userbot(bot))
+    # 超时退款审批：把待审批的请求推给管理员（每条只推一次）
+    asyncio.create_task(_refund_watch(bot))
 
     # 投递补发队列：网络恢复后自动把没发出去的结果补上
     try:
@@ -1166,7 +1551,7 @@ async def main() -> None:
     except Exception as _e:
         print(f"[outbox] 启动失败：{_e}")
 
-    # 启动会员到期提醒与每日报告
+    # 启动会员到期提醒 + 每日对账日报
     from utils.reminders import start_reminders
     asyncio.create_task(start_reminders(bot))
 
@@ -1175,6 +1560,14 @@ async def main() -> None:
 
     asyncio.create_task(file_sessions.run())
     asyncio.create_task(start_temp_cleanup(file_sessions))
+
+    # 启动超时退款通知补发（退款在数据库层静默发生，这里负责告知用户）
+    asyncio.create_task(start_refund_notices(bot))
+
+    # 启动洗数据结果补发：每分钟扫一次洗数据群最近 30 分钟的消息，
+    # 把「已经处理好但没送到用户手上」的结果文件补发过去
+    from utils.wash_resend import start_wash_resend
+    asyncio.create_task(start_wash_resend(bot))
 
     # 全局异常兜底：记录日志并通知管理员（节流：30 分钟最多一条）
     _err_notify_state = {"ts": 0.0}

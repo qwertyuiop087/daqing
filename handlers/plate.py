@@ -21,6 +21,7 @@ from services.file_ops import (
     xlsx_to_lines,
 )
 from states import PlateStates
+from utils.drops import maybe_drop
 from utils.helpers import (
     cleanup_state,
     ensure_member,
@@ -398,5 +399,6 @@ async def _do_finish(event, state: FSMContext, per_file: int):
         await event.answer(summary)
 
     await send_files_in_batches(event, outputs)
+    await maybe_drop(event, "车牌分包")
     await event.answer("✅ 全部完成！", reply_markup=menu_kb(event.from_user.id))
     await cleanup_state(state)
