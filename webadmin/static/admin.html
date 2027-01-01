@@ -378,7 +378,7 @@ table{min-width:100%}
       <a data-p="member" onclick="go('member')"><svg class="ic"><use href="#i-card"/></svg><span>会员设置</span></a>
       <a data-p="wash" onclick="go('wash')"><svg class="ic"><use href="#i-drop"/></svg><span>洗数据设置</span></a>
       <a data-p="washorders" onclick="go('washorders')"><svg class="ic"><use href="#i-receipt"/></svg><span>洗数据账单</span></a>
-      <a data-p="imagecredits" onclick="go('imagecredits')"><svg class="ic"><use href="#i-ticket"/></svg><span>用户图片次数</span></a>
+      <a data-p="imagecredits" onclick="go('imagecredits')"><svg class="ic"><use href="#i-ticket"/></svg><span>用户图片权益</span></a>
       <a data-p="site" onclick="go('site')"><svg class="ic"><use href="#i-globe"/></svg><span>网站设置</span></a>
       <a data-p="botprofile" onclick="go('botprofile')"><svg class="ic"><use href="#i-sliders"/></svg><span>机器人资料</span></a>
       <a data-p="admins" onclick="go('admins')"><svg class="ic"><use href="#i-users"/></svg><span>管理员</span></a>
@@ -420,19 +420,30 @@ table{min-width:100%}
     <section id="p-members" class="page" style="display:none">
       <div class="page-head">
         <h1>成员管理</h1>
-        <p>查看会员剩余天数、洗数据余额与高级券，可直接加减</p>
+        <p>查看普通会员、图片会员和账户权益。所有时间均为北京时间。</p>
       </div>
       <div class="card">
         <div class="row" style="margin-top:0;margin-bottom:16px">
-          <input id="member-q" placeholder="搜索 ID、用户名或昵称" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadMembers()">
+          <input id="member-q" maxlength="100" placeholder="搜索 ID、用户名、昵称或备注" style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')loadMembers()">
+          <select id="member-filter" aria-label="会员筛选" onchange="loadMembers()">
+            <option value="all">全部成员</option>
+            <option value="ordinary">普通会员有效</option>
+            <option value="image">图片会员有效</option>
+            <option value="expired">会员已过期</option>
+          </select>
           <button onclick="loadMembers()"><svg class="ic ic-16"><use href="#i-search"/></svg>搜索</button>
-          <button class="ghost" onclick="document.getElementById('member-q').value='';loadMembers()">显示全部</button>
+          <button class="ghost" onclick="$('member-q').value='';$('member-filter').value='all';loadMembers()">显示全部</button>
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>用户</th><th>备注</th><th>会员</th><th>洗数据余额</th><th>用户余额</th><th>高级券</th><th>操作</th></tr></thead>
-            <tbody id="member-rows"><tr><td colspan="6" style="color:var(--ink-2)">加载中</td></tr></tbody>
+            <thead><tr><th>用户 / ID</th><th>注册 / 邀请人</th><th>普通会员</th><th>图片会员</th><th>图片次数</th><th>洗数据余额</th><th>用户余额</th><th>高级券</th><th>备注</th><th>操作</th></tr></thead>
+            <tbody id="member-rows"><tr><td colspan="10" style="color:var(--ink-2)">加载中</td></tr></tbody>
           </table>
+        </div>
+        <div class="row">
+          <button class="ghost" id="members-prev" onclick="loadMembers(membersPage-1)" disabled>上一页</button>
+          <span id="members-status" role="status"></span>
+          <button class="ghost" id="members-next" onclick="loadMembers(membersPage+1)" disabled>下一页</button>
         </div>
       </div>
     </section>
@@ -709,13 +720,20 @@ table{min-width:100%}
       </div>
     </section>
     <section id="p-imagecredits" class="page" style="display:none">
-      <div class="page-head"><h1>用户图片次数</h1><p>查询余额、购买记录和使用记录，或为指定用户调整次数。</p></div>
+      <div class="page-head"><h1>用户图片权益</h1><p>查询图片会员到期时间和剩余次数，也可以增加图片会员天数。</p></div>
       <form class="row" onsubmit="event.preventDefault();loadImageCredits()">
         <input id="image-credit-user" inputmode="numeric" pattern="[0-9]+" maxlength="19" required placeholder="Telegram 用户 ID" aria-label="Telegram 用户 ID">
         <button type="submit">查询</button>
       </form>
       <p id="image-credit-status" role="status"></p>
       <div id="image-credit-details" style="display:none">
+        <div class="card">
+          <form class="row" onsubmit="event.preventDefault();addImageMembershipDays()">
+            <label for="image-member-days">增加图片会员时间</label>
+            <input id="image-member-days" type="number" min="1" max="3650" step="1" required placeholder="天数">
+            <button id="image-member-apply" type="submit">确认增加</button>
+          </form>
+        </div>
         <div class="card">
           <form class="row" onsubmit="event.preventDefault();adjustImageCredits()">
             <label for="image-credit-delta">调整次数</label>
@@ -766,7 +784,7 @@ let CONFIG={};
 
 const PAGE_META={
   overview:'概览', members:'成员管理', lottery:'抽奖设置', template:'通知模板',
-  member:'会员设置', wash:'洗数据设置', washorders:'洗数据账单', imagecredits:'用户图片次数',
+  member:'会员设置', wash:'洗数据设置', washorders:'洗数据账单', imagecredits:'用户图片权益',
   site:'网站设置', botprofile:'机器人资料', audit:'操作记录',
 };
 
@@ -791,6 +809,7 @@ function showLogin(){$('login').style.display='grid';$('app').style.display='non
 function showApp(){$('login').style.display='none';$('app').style.display='block';loadAll();}
 
 let imageCreditTarget='', imageCreditNext='', imageCreditQuery=0;
+let imageMembershipRequest=null;
 
 async function loadImageCredits(before='', useSelected=false){
   const id=useSelected ? imageCreditTarget : $('image-credit-user').value.trim();
@@ -799,6 +818,7 @@ async function loadImageCredits(before='', useSelected=false){
   if(!useSelected){
     $('image-credit-kind').value='';
     $('image-credit-note').value='';$('image-credit-delta').value='';
+    $('image-member-days').value='';
   }
   imageCreditTarget='';imageCreditNext='';
   $('image-credit-details').style.display='none';
@@ -810,7 +830,11 @@ async function loadImageCredits(before='', useSelected=false){
     imageCreditTarget=data.user_id;
     imageCreditNext=data.next_before || '';
     const user=data.username ? '@'+data.username : (data.name || '用户');
-    $('image-credit-status').textContent=user+'（'+data.user_id+'） · 剩余 '+data.credits.toLocaleString()+' 次';
+    const expiry=data.image_membership_expires_at
+      ? data.image_membership_expires_at+'（北京时间）'+(data.image_membership_active?'':' · 已到期')
+      : '未开通';
+    $('image-credit-status').textContent=user+'（'+data.user_id+'） · 图片会员到期：'+expiry+
+      ' · 剩余 '+data.credits.toLocaleString()+' 次';
     const tbody=$('image-credit-rows');tbody.replaceChildren();
     for(const item of data.records){
       const row=tbody.insertRow();
@@ -835,6 +859,32 @@ async function adjustImageCredits(){
     const data=await api('/api/image/credits/adjust',{method:'POST',body:JSON.stringify({user_id:user,delta,note:$('image-credit-note').value,request_id})});
     toast('已调整，剩余 '+data.credits+' 次');
     if(imageCreditTarget===user){$('image-credit-delta').value='';$('image-credit-note').value='';$('image-credit-kind').value='';await loadImageCredits('',true);}
+  } catch(e){toast(e.message,false);}
+  finally {button.disabled=false;}
+}
+
+async function addImageMembershipDays(){
+  const user=imageCreditTarget, days=Number($('image-member-days').value);
+  const button=$('image-member-apply');
+  if(button.disabled)return;
+  if(!user || !Number.isInteger(days) || days<1 || days>3650){
+    toast('请输入 1–3650 之间的整数天数',false);return;
+  }
+  if(!confirm('给用户 '+user+' 增加 '+days+' 天图片会员？'))return;
+  button.disabled=true;
+  if(!imageMembershipRequest || imageMembershipRequest.user_id!==user || imageMembershipRequest.days!==days){
+    const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                               value=>value.toString(16).padStart(2,'0')).join('');
+    imageMembershipRequest={user_id:user,days,request_id:requestId};
+  }
+  try {
+    const data=await api('/api/image/membership/add',{method:'POST',body:JSON.stringify(imageMembershipRequest)});
+    imageMembershipRequest=null;
+    toast('已增加 '+data.days+' 天，图片会员到期：'+data.image_membership_expires_at);
+    if(imageCreditTarget===user){
+      $('image-member-days').value='';
+      await loadImageCredits('',true);
+    }
   } catch(e){toast(e.message,false);}
   finally {button.disabled=false;}
 }
@@ -954,34 +1004,56 @@ const esc=t=>String(t??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&a
 let adjustUserId=null;
 let CURRENT_NOTES={};
 
-async function loadMembers(){
+let membersPage=1, membersQuerySequence=0;
+async function loadMembers(page=1){
   const q=$('member-q').value.trim();
+  const membership=$('member-filter').value;
+  const sequence=++membersQuerySequence;
   try{
-    const d=await api('/api/members?q='+encodeURIComponent(q));
+    const d=await api('/api/members?'+new URLSearchParams({q,page,membership}));
+    if(sequence!==membersQuerySequence)return;
+    membersPage=d.page;
+    $('members-prev').disabled=d.page<=1;
+    $('members-next').disabled=d.page>=d.pages;
+    $('members-status').textContent='共 '+d.total.toLocaleString()+' 人 · '+d.page+'/'+d.pages+' 页';
     CURRENT_NOTES={};
     const rows=d.items.map(u=>{
-      CURRENT_NOTES[u.id]=u.note||'';
-      const name=[u.username?'@'+u.username:'',u.first_name].filter(Boolean).join(' / ')||String(u.id);
+      const id=u.id_text;
+      CURRENT_NOTES[id]=u.note||'';
+      const name=[u.first_name,u.username?'@'+u.username:''].filter(Boolean).join(' / ')||id;
+      const picture=u.image_membership_expires_at
+        ? (u.image_membership_active?'有效':'已过期')+'<br>'+esc(u.image_membership_expires_at)
+        : '未开通';
       return `<tr>
-        <td>${u.id}</td>
-        <td>${esc(name)}</td>
-        <td>${u.note?'🔖 '+esc(u.note):'<span style="color:var(--ink-3)">—</span>'}</td>
+        <td>${esc(name)}<br><span style="color:var(--ink-2)">${esc(id)}</span></td>
+        <td>${esc(u.registered_at||'—')}${u.inviter_id?'<br>邀请人 '+esc(u.inviter_id):''}</td>
         <td>${esc(u.member_text)}${u.expires?'<br><span style="color:var(--ink-2);font-size:12px">'+esc(u.expires)+'</span>':''}</td>
+        <td>${picture}</td>
+        <td>${u.image_zip_credits.toLocaleString()}</td>
         <td>¥${Number(u.wash_balance).toFixed(4)}</td>
         <td>¥${Number(u.cash_balance||0).toFixed(4)}</td>
         <td>${Number(u.lottery_tickets)||0}</td>
-        <td><button class="ghost adjust-btn" style="height:32px;padding:0 12px" data-id="${u.id}" data-name="${esc(name)}">调整</button></td>
+        <td>${u.note?'🔖 '+esc(u.note):'<span style="color:var(--ink-3)">—</span>'}</td>
+        <td><button class="ghost adjust-btn" data-id="${esc(id)}" data-name="${esc(name)}">调整</button>
+        <button class="ghost member-image-btn" data-id="${esc(id)}">图片权益</button></td>
       </tr>`;
     }).join('');
-    $('member-rows').innerHTML=rows||'<tr><td colspan="8" style="color:var(--ink-2)">没有找到用户</td></tr>';
-  }catch(e){toast(e.message,false);}
+    $('member-rows').innerHTML=rows||'<tr><td colspan="10" style="color:var(--ink-2)">没有找到用户</td></tr>';
+  }catch(e){if(sequence===membersQuerySequence)toast(e.message,false);}
 }
 
 /* 事件委托：昵称可能含引号，不用内联 onclick（防注入） */
 document.addEventListener('click',e=>{
+  const image=e.target.closest('.member-image-btn');
+  if(image){
+    go('imagecredits');
+    $('image-credit-user').value=image.dataset.id;
+    loadImageCredits();
+    return;
+  }
   const btn=e.target.closest('.adjust-btn');
   if(!btn)return;
-  const id=parseInt(btn.dataset.id,10);
+  const id=btn.dataset.id;
   const name=btn.dataset.name||String(id);
   openAdjust(id,name);
 });
@@ -1007,7 +1079,7 @@ async function doAdjust(){
     const d=await api('/api/members/adjust',{method:'POST',body:JSON.stringify({user_id:adjustUserId,days_delta:days,balance_delta:balance,cash_delta:cash,note:note})});
     toast((d.result.changed||[]).join('，')||'已保存');
     document.getElementById('adjust-dialog').close();
-    loadMembers();
+    loadMembers(membersPage);
   }catch(e){toast(e.message,false);}
 }
 

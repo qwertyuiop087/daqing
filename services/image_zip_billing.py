@@ -184,6 +184,8 @@ def adjust_credits(user_id, delta, operator, note, request_id):
 
 
 def credit_history(user_id, kind="", before=None, limit=20, *, include_adjustments=True):
+    from services.vip_membership import image_membership_status
+
     user_id = parse_user_id(user_id)
     available = RECORD_TYPES if include_adjustments else {key: RECORD_TYPES[key] for key in ("buy", "use")}
     if kind and kind not in available:
@@ -212,6 +214,7 @@ def credit_history(user_id, kind="", before=None, limit=20, *, include_adjustmen
                             "detail": row.filename})
         return {"user_id": str(user_id), "username": user.username, "name": user.first_name,
                 "credits": user.image_zip_credits, "records": records,
+                **image_membership_status(session, user_id),
                 "next_before": str(rows[limit - 1].id) if len(rows) > limit else None}
 
 

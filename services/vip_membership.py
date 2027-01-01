@@ -1,9 +1,12 @@
 """VIP month pricing, upgrade eligibility and atomic payment settlement."""
+import json
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_UP
 from secrets import token_hex
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from database import (
     MEMBERSHIP_GROUP_INVITE, AppConfig, PaymentOrder, SessionLocal, _lock_membership_user,
@@ -26,6 +29,61 @@ def is_vip_order(order_id):
 def image_expiry(session, user_id):
     value = get_config(session, f"image_member_until:{user_id}", "")
     return datetime.fromisoformat(value) if value else None
+
+
+def image_membership_status(session, user_id):
+    expiry = image_expiry(session, user_id)
+    return {
+        "image_membership_expires_at": beijing_str(expiry) if expiry else None,
+        "image_membership_active": bool(expiry and expiry > utcnow()),
+    }
+
+
+def parse_image_days(value):
+    raw = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or not 1 <= int(raw) <= 3650:
+        raise ValueError("请输入 1–3650 之间的整数天数。")
+    return int(raw)
+
+
+def _save_image_expiry(session, user_id, expiry):
+    key = f"image_member_until:{user_id}"
+    record = session.get(AppConfig, key)
+    if record is None:
+        session.add(AppConfig(key=key, value=expiry.isoformat()))
+    else:
+        record.value = expiry.isoformat()
+
+
+def add_image_membership_days(user_id, days, operator, request_id):
+    from services.image_zip_billing import parse_user_id
+
+    user_id = parse_user_id(user_id)
+    days = parse_image_days(days)
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{24,32}", request_id):
+        raise ValueError("增加请求格式错误，请重新提交。")
+    marker = f"image_member_grant:{request_id}"
+    try:
+        with SessionLocal.begin() as session:
+            if _lock_membership_user(session, user_id) is None:
+                raise ValueError("没有找到该用户。")
+            previous = session.get(AppConfig, marker)
+            if previous is not None:
+                recorded = json.loads(previous.value)
+                if (recorded["user_id"], recorded["days"]) != (str(user_id), days):
+                    raise ValueError("该确认请求已用于另一笔操作，请重新提交。")
+                return {"user_id": str(user_id), "days": days, **image_membership_status(session, user_id)}
+            now = utcnow()
+            expiry = max(now, image_expiry(session, user_id) or now) + timedelta(days=days)
+            _save_image_expiry(session, user_id, expiry)
+            session.add(AppConfig(key=marker, value=json.dumps({
+                "user_id": str(user_id), "days": days, "operator": str(operator)[:100],
+                "granted_at": now.isoformat(), "expires_at": expiry.isoformat(),
+            }, ensure_ascii=False)))
+            return {"user_id": str(user_id), "days": days, "image_membership_expires_at": beijing_str(expiry),
+                    "image_membership_active": True}
+    except IntegrityError as exc:
+        raise ValueError("该确认请求已处理，请刷新用户状态。") from exc
 
 
 def _validate_price(raw):
@@ -157,14 +215,9 @@ def credit_order(session, order, raw_amount, txid=""):
         session.add(AppConfig(key=marker, value=order.order_id))
 
     now = utcnow()
-    image_key = f"image_member_until:{user.id}"
-    record = session.get(AppConfig, image_key)
     current = image_expiry(session, user.id) or now
     image_until = max(now + timedelta(days=DAYS), current) if upgrade else max(now, current) + timedelta(days=DAYS)
-    if record is None:
-        session.add(AppConfig(key=image_key, value=image_until.isoformat()))
-    else:
-        record.value = image_until.isoformat()
+    _save_image_expiry(session, user.id, image_until)
 
     normal_until, first = (user.membership_expires_at, False) if upgrade else grant_membership(
         session, user.id, DAYS, payment_id=order.id,

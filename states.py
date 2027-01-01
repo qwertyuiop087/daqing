@@ -122,6 +122,9 @@ class AdminStates(StatesGroup):
     image_credit_lookup = State()
     image_credit_amount = State()
     image_credit_confirm = State()
+    image_membership_add = State()
+    image_membership_confirm = State()
+    member_search = State()
     btn_icon_pick = State()     # 选择要设置图标的按钮
     btn_icon_input = State()    # 等待发会员表情
     bind_wash_chat = State()    # 等待绑定洗数据群

@@ -437,48 +437,114 @@ def get_wash_orders(session, limit: int = 100, type_filter: str = "", q: str = "
     }
 
 
-def search_members(session, q: str = "", limit: int = 100) -> list[dict]:
-    """按 ID / 用户名 / 昵称搜索成员，返回会员状态与余额等。"""
-    from sqlalchemy import or_, select
+MEMBER_FILTERS = {
+    "all": "全部成员",
+    "ordinary": "普通会员有效",
+    "image": "图片会员有效",
+    "expired": "会员已过期",
+}
 
-    query = select(database.User).order_by(database.User.id.desc())
-    qs = (q or "").strip()
-    if qs:
-        if qs.isdigit():
-            query = query.where(database.User.id == int(qs))
-        else:
-            like = f"%{qs}%"
-            query = query.where(
-                or_(
-                    database.User.username.ilike(like),
-                    database.User.first_name.ilike(like),
-                    database.User.note.ilike(like),   # 备注也能搜到人
-                )
-            )
-    users = list(session.scalars(query.limit(limit)))
+
+def _member_query(q, membership="all"):
+    from sqlalchemy import String, cast, literal, or_, select
+
+    if membership not in MEMBER_FILTERS:
+        raise ValueError("未知的会员筛选条件。")
+
+    user = database.User
+    query = select(user)
+    term = (q or "").strip().lstrip("@")[:100]
+    if term.isascii() and term.isdigit() and int(term) < 2**63:
+        query = query.where(user.id == int(term))
+    elif term:
+        query = query.where(or_(user.username.icontains(term, autoescape=True),
+                               user.first_name.icontains(term, autoescape=True),
+                               user.note.icontains(term, autoescape=True)))
+    if membership == "all":
+        return query
+
     now = database.utcnow()
-    out = []
-    for u in users:
-        if u.membership_expires_at and u.membership_expires_at > now:
-            member_text = f"{database.remaining_days(u)} 天"
-            expires = database.beijing_str(u.membership_expires_at)
-        else:
-            member_text = "无会员"
-            expires = ""
-        out.append(
-            {
-                "id": u.id,
-                "username": u.username or "",
-                "first_name": u.first_name or "",
-                "member_text": member_text,
-                "expires": expires,
-                "wash_balance": round(u.wash_balance or 0, 4),
-                "cash_balance": round(u.cash_balance or 0, 4),
-                "lottery_tickets": int(u.lottery_tickets or 0),
-                "note": u.note or "",
-            }
-        )
-    return out
+    ordinary = user.membership_expires_at
+    if membership == "ordinary":
+        return query.where(ordinary > now)
+
+    config = database.AppConfig
+    image_record = select(config.key).where(
+        config.key == literal("image_member_until:") + cast(user.id, String),
+        config.value.like("____-__-__T__:__:__%"),
+    )
+    image_active = image_record.where(config.value > now.isoformat()).exists()
+    if membership == "image":
+        return query.where(image_active)
+
+    image_expired = image_record.where(config.value <= now.isoformat()).exists()
+    return query.where(or_(ordinary.is_(None), ordinary <= now), ~image_active,
+                       or_(ordinary <= now, image_expired))
+
+
+def _member_rows(session, users):
+    from datetime import datetime
+    from sqlalchemy import select
+
+    if not users:
+        return []
+    prefix = "image_member_until:"
+    expiries = dict(session.execute(select(database.AppConfig.key, database.AppConfig.value).where(
+        database.AppConfig.key.in_([prefix + str(user.id) for user in users])
+    )).all())
+    now = database.utcnow()
+    rows = []
+    for user in users:
+        raw = expiries.get(prefix + str(user.id))
+        try:
+            picture = datetime.fromisoformat(raw) if raw else None
+            if picture is not None and picture.tzinfo is not None:
+                picture = None
+        except ValueError:
+            picture = None
+        ordinary = user.membership_expires_at
+        active = bool(ordinary and ordinary > now)
+        rows.append({
+            "id": user.id,
+            "id_text": str(user.id),
+            "username": user.username or "",
+            "first_name": user.first_name or "",
+            "member_text": f"{database.remaining_days(user)} 天" if active else "已过期" if ordinary else "未开通",
+            "expires": database.beijing_str(ordinary) if ordinary else "",
+            "image_membership_active": bool(picture and picture > now),
+            "image_membership_expires_at": database.beijing_str(picture) if picture else "",
+            "image_zip_credits": int(user.image_zip_credits or 0),
+            "registered_at": database.beijing_str(user.registered_at) if user.registered_at else "",
+            "inviter_id": str(user.inviter_id) if user.inviter_id else "",
+            "wash_balance": round(user.wash_balance or 0, 4),
+            "cash_balance": round(user.cash_balance or 0, 4),
+            "lottery_tickets": int(user.lottery_tickets or 0),
+            "note": user.note or "",
+        })
+    return rows
+
+
+def search_members(session, q: str = "", limit: int = 100) -> list[dict]:
+    query = _member_query(q).order_by(database.User.registered_at.desc(), database.User.id.desc())
+    return _member_rows(session, list(session.scalars(query.limit(limit))))
+
+
+def member_page(session, q="", page=1, size=20, *, membership="all"):
+    from sqlalchemy import func, select
+
+    query = _member_query(q, membership)
+    total = session.scalar(select(func.count()).select_from(query.subquery()))
+    pages = max(1, (total + size - 1) // size)
+    page = min(max(1, page), pages)
+    query = query.order_by(database.User.registered_at.desc(), database.User.id.desc())
+    users = list(session.scalars(query.offset((page - 1) * size).limit(size)))
+    return {"items": _member_rows(session, users), "total": total, "page": page, "pages": pages}
+
+
+def iter_members(session, q="", *, membership="all"):
+    query = _member_query(q, membership).order_by(database.User.registered_at.desc(), database.User.id.desc())
+    for users in session.scalars(query.execution_options(yield_per=200)).partitions():
+        yield from _member_rows(session, users)
 
 
 def adjust_member(

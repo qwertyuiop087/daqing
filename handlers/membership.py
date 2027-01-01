@@ -43,6 +43,7 @@ from database import (
     set_plans,
 )
 from states import AdminStates, CashStates, RedeemStates
+from utils import config_api
 from utils.helpers import cleanup_state
 from utils.keyboards import userbot_kb, alt_login_resend_kb, cash_kb, admin_kb, cancel_kb, membership_kb, menu_kb
 from utils.roles import is_admin, is_super_admin
@@ -628,12 +629,12 @@ async def _refresh_usernames(bot: Bot) -> None:
             last = get_config(session, "username_check_ts", "")
             if last.isdigit() and time.time() - int(last) < USERNAME_REFRESH_SECONDS:
                 return
-            user_ids = list(session.scalars(select(User.id)).all())
+            user_ids = list(session.scalars(select(User.id).limit(USERNAME_REFRESH_MAX)))
         if not user_ids:
             return
         changed = 0
         checked = 0
-        for uid in user_ids[:USERNAME_REFRESH_MAX]:
+        for uid in user_ids:
             try:
                 chat = await bot.get_chat(uid)
                 username = getattr(chat, "username", "") or ""
@@ -660,56 +661,184 @@ async def _refresh_usernames(bot: Bot) -> None:
         print(f"⚠️ 用户名刷新失败：{e}")
 
 
-@router.callback_query(F.data == "admin:members")
-async def admin_members(cq: CallbackQuery):
+async def _members_admin(cq):
     if not is_admin(cq.from_user.id):
         await cq.answer("⛔ 无权限", show_alert=True)
-        return
-    # 后台异步刷新用户名（每 24 小时最多一次），列表先按现有数据显示
-    asyncio.create_task(_refresh_usernames(cq.bot))
+        return False
+    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊中查看成员。", show_alert=True)
+        return False
+    return True
+
+
+def _members_data(term, page, membership="all"):
     with SessionLocal() as session:
-        users = list(session.scalars(select(User).order_by(User.registered_at.desc())))
-    await cq.answer()
-    if not users:
-        await cq.message.edit_text("👥 暂无用户。", reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)))
+        return config_api.member_page(session, term, page, size=5, membership=membership)
+
+
+def _member_label(user):
+    alias = "@" + user["username"] if user["username"] else ""
+    return " / ".join(part for part in (user["first_name"], alias) if part) or user["id_text"]
+
+
+def _member_details(user, *, compact=False):
+    ordinary = " · ".join(part for part in (user["member_text"], user["expires"]) if part)
+    picture_date = user["image_membership_expires_at"]
+    picture = ("有效至 " if user["image_membership_active"] else "已过期 · ") + picture_date if picture_date else "未开通"
+    lines = [
+        f"普通会员：{ordinary}",
+        f"图片会员：{picture}｜剩余次数：{user['image_zip_credits']:,}",
+        f"洗数据余额：¥{user['wash_balance']:,.4f}｜用户余额：¥{user['cash_balance']:,.4f}",
+    ]
+    if not compact:
+        lines.extend([
+            f"注册时间：{user['registered_at'] or '未知'}",
+            f"邀请人 ID：{user['inviter_id'] or '无'}｜高级券：{user['lottery_tickets']:,} 张",
+            f"备注：{user['note'] or '无'}",
+        ])
+    return lines
+
+
+async def _render_members(message, state, term, page, *, membership="all", edit=False):
+    result = await asyncio.to_thread(_members_data, term, page, membership)
+    page = result["page"]
+    await state.update_data(directory_term=term, directory_page=page, directory_filter=membership)
+    title = f"👥 <b>成员列表</b> · 共 {result['total']:,} 人 · {page}/{result['pages']} 页"
+    if membership != "all":
+        title += "\n筛选：" + config_api.MEMBER_FILTERS[membership]
+    if term:
+        title += "\n搜索：" + html.escape(term)
+    lines = [title, "以下时间均为北京时间。"]
+    filters = [
+        InlineKeyboardButton(text=("✓ " if value == membership else "") + label,
+                             callback_data=f"admin:members:filter:{value}")
+        for value, label in config_api.MEMBER_FILTERS.items()
+    ]
+    rows = [filters[:2], filters[2:]]
+    for user in result["items"]:
+        label = _member_label(user)
+        lines.append(f"<b>{html.escape(label[:75])}</b> · <code>{user['id_text']}</code>\n"
+                     + "\n".join(html.escape(line) for line in _member_details(user, compact=True)))
+        rows.append([InlineKeyboardButton(text=f"详情 · {label[:30]}", callback_data=f"admin:members:user:{user['id_text']}")])
+    if not result["items"]:
+        lines.append("没有找到成员。")
+    navigation = []
+    if page > 1:
+        navigation.append(InlineKeyboardButton(text="上一页", callback_data=f"admin:members:page:{page - 1}"))
+    if page < result["pages"]:
+        navigation.append(InlineKeyboardButton(text="下一页", callback_data=f"admin:members:page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="搜索成员", callback_data="admin:members:search"),
+                 InlineKeyboardButton(text="导出列表", callback_data="admin:members:export")])
+    if term:
+        rows.append([InlineKeyboardButton(text="查看全部", callback_data="admin:members")])
+    rows.append([InlineKeyboardButton(text="返回管理面板", callback_data="admin:home")])
+    respond = message.edit_text if edit else message.answer
+    await respond("\n\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data == "admin:members")
+async def admin_members(cq: CallbackQuery, state: FSMContext):
+    if not await _members_admin(cq):
         return
+    await cq.answer()
+    asyncio.create_task(_refresh_usernames(cq.bot))
+    await _render_members(cq.message, state, "", 1, edit=True)
 
-    lines = []
-    from database import beijing_str
-    for u in users:
-        name = html.escape(u.username or u.first_name or str(u.id))
-        # 已过期的会员按「无会员」显示，不再显示过期的到期时间
-        status = (
-            "会员至 " + beijing_str(u.membership_expires_at)
-            if is_member(u)
-            else "无会员"
-        )
-        wash_balance = u.wash_balance or 0
-        lines.append(f"{u.id} | @{name} | {status} | 洗数据余额:¥{wash_balance:.2f}")
 
-    header = f"👥 <b>成员列表：共 {len(users)} 人</b>\n\n"
-    if len(lines) <= 30:
-        await cq.message.edit_text(
-            header + "\n".join(f"<code>{l}</code>" for l in lines),
-            reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)),
-        )
-    else:
-        import tempfile
-        import uuid
-        path = os.path.join(tempfile.gettempdir(), f"members_{uuid.uuid4().hex}.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-        try:
-            await cq.message.edit_text(
-                header + "\n".join(f"<code>{l}</code>" for l in lines[:20]) + "\n\n…完整列表见文件",
-                reply_markup=admin_kb(is_super=is_super_admin(cq.from_user.id)),
-            )
-            await cq.message.answer_document(FSInputFile(path, filename="成员列表.txt"))
-        finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+@router.callback_query(F.data.regexp(r"^admin:members:page:[0-9]{1,10}$"))
+async def admin_members_page(cq: CallbackQuery, state: FSMContext):
+    if not await _members_admin(cq):
+        return
+    page = int(cq.data.rsplit(":", 1)[-1])
+    data = await state.get_data()
+    await cq.answer()
+    await _render_members(cq.message, state, data.get("directory_term", ""), page,
+                          membership=data.get("directory_filter", "all"), edit=True)
+
+
+@router.callback_query(F.data.regexp(r"^admin:members:filter:(all|ordinary|image|expired)$"))
+async def admin_members_filter(cq: CallbackQuery, state: FSMContext):
+    if not await _members_admin(cq):
+        return
+    membership = cq.data.rsplit(":", 1)[-1]
+    data = await state.get_data()
+    if membership == data.get("directory_filter", "all") and data.get("directory_page") == 1:
+        await cq.answer("当前已使用这个筛选。")
+        return
+    await cq.answer()
+    await _render_members(cq.message, state, data.get("directory_term", ""), 1, membership=membership, edit=True)
+
+
+@router.callback_query(F.data == "admin:members:search")
+async def admin_members_search(cq: CallbackQuery, state: FSMContext):
+    if not await _members_admin(cq):
+        return
+    membership = (await state.get_data()).get("directory_filter", "all")
+    await cleanup_state(state)
+    await state.update_data(directory_filter=membership)
+    await state.set_state(AdminStates.member_search)
+    await cq.answer()
+    await cq.message.answer("输入 Telegram 用户 ID、用户名、昵称或备注。", reply_markup=cancel_kb())
+
+
+@router.message(AdminStates.member_search, F.chat.type == "private", F.text, ~F.text.startswith("/"))
+async def admin_members_find(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    term = message.text.strip()[:100]
+    if not term:
+        return
+    membership = (await state.get_data()).get("directory_filter", "all")
+    await state.set_state(None)
+    await _render_members(message, state, term, 1, membership=membership)
+
+
+@router.callback_query(F.data.regexp(r"^admin:members:user:[0-9]{1,19}$"))
+async def admin_member_details(cq: CallbackQuery, state: FSMContext):
+    if not await _members_admin(cq):
+        return
+    uid = cq.data.rsplit(":", 1)[-1]
+    result = await asyncio.to_thread(_members_data, uid, 1)
+    target = next((user for user in result["items"] if user["id_text"] == uid), None)
+    if target is None:
+        await cq.answer("没有找到该成员。", show_alert=True)
+        return
+    page = (await state.get_data()).get("directory_page", 1)
+    await cq.answer()
+    text = (f"<b>{html.escape(_member_label(target))}</b> · <code>{uid}</code>\n\n"
+            + "\n".join(html.escape(line) for line in _member_details(target)) + "\n\n时间均为北京时间。")
+    await cq.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="返回成员列表", callback_data=f"admin:members:page:{page}")],
+    ]))
+
+
+def _write_members_export(path, term, membership):
+    with SessionLocal() as session, open(path, "w", encoding="utf-8-sig") as out:
+        out.write("成员列表 · 所有时间均为北京时间\n")
+        out.write(f"筛选：{config_api.MEMBER_FILTERS[membership]}\n")
+        for user in config_api.iter_members(session, term, membership=membership):
+            name = " ".join(_member_label(user).split())
+            out.write(f"\n{name} · {user['id_text']}\n")
+            for line in _member_details(user):
+                out.write(" ".join(line.split()) + "\n")
+
+
+@router.callback_query(F.data == "admin:members:export")
+async def admin_members_export(cq: CallbackQuery, state: FSMContext):
+    if not await _members_admin(cq):
+        return
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+
+    data = await state.get_data()
+    await cq.answer("正在导出成员列表…")
+    with TemporaryDirectory(prefix="members_") as directory:
+        path = Path(directory) / "成员列表.txt"
+        await asyncio.to_thread(_write_members_export, path, data.get("directory_term", ""),
+                                data.get("directory_filter", "all"))
+        await cq.message.answer_document(FSInputFile(path))
 
 
 # ---------------- 添加 / 扣除天数 ----------------

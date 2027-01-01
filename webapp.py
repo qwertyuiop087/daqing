@@ -20,7 +20,7 @@ from aiohttp import web
 
 import database
 from config import settings
-from services import image_zip_billing
+from services import image_zip_billing, vip_membership
 from utils import config_api
 
 ROOT = Path(__file__).resolve().parent
@@ -445,11 +445,19 @@ async def public_plans(request: web.Request):
 # ---------------- 成员管理 ----------------
 
 async def members_api(request: web.Request):
-    """成员列表：搜索 ID / 用户名 / 昵称。"""
+    """分页查询成员档案。"""
     _auth(request)
     q = request.query.get("q", "")
-    with database.SessionLocal() as session:
-        return web.json_response({"ok": True, "items": config_api.search_members(session, q)})
+    try:
+        page = int(request.query.get("page", "1"))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="页码格式错误") from exc
+    try:
+        with database.SessionLocal() as session:
+            result = config_api.member_page(session, q, page, membership=request.query.get("membership", "all"))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({"ok": True, **result})
 
 
 async def members_adjust_api(request: web.Request):
@@ -892,6 +900,19 @@ async def image_credits_adjust_api(request: web.Request):
     return web.json_response({"ok": True, "user_id": str(user_id), "credits": credits})
 
 
+async def image_membership_add_api(request: web.Request):
+    admin = _auth(request)
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求格式错误。")
+        result = await asyncio.to_thread(vip_membership.add_image_membership_days,
+                                         data.get("user_id"), data.get("days"), f"网页:{admin}", data.get("request_id"))
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    return web.json_response({"ok": True, **result})
+
+
 def build_app(bot=None) -> web.Application:
     global _bot
     if bot is not None:
@@ -928,4 +949,5 @@ def build_app(bot=None) -> web.Application:
     app.router.add_get("/api/wash/orders", wash_orders_api)
     app.router.add_get("/api/image/credits", image_credits_api)
     app.router.add_post("/api/image/credits/adjust", image_credits_adjust_api)
+    app.router.add_post("/api/image/membership/add", image_membership_add_api)
     return app

@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import database  # noqa: E402  （机器人同款 ORM 与配置读写，保证两边格式一致）
+from services import image_zip_billing, vip_membership  # noqa: E402
+from utils import config_api  # noqa: E402
 from utils.lottery import parse_prizes_input, parse_redeem_input  # noqa: E402
 
 from fastapi import FastAPI, HTTPException, Request  # noqa: E402
@@ -68,6 +70,93 @@ def _check_token(token: str | None) -> bool:
 def _auth(request: Request) -> None:
     if not _check_token(request.cookies.get(COOKIE_NAME)):
         raise HTTPException(status_code=401, detail="未登录")
+
+
+async def _admin_json_payload(request):
+    _auth(request)
+    if request.headers.get("Sec-Fetch-Site", "").lower() in {"cross-site", "same-site"}:
+        raise HTTPException(status_code=403, detail="请从本站管理后台提交。")
+    if request.headers.get("Content-Type", "").split(";", 1)[0].lower().strip() != "application/json":
+        raise HTTPException(status_code=415, detail="请使用 JSON 提交。")
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="请求格式错误。") from exc
+    return data
+
+
+@app.get("/api/image/credits")
+def image_credits_api(request: Request, user_id: str = "", kind: str = "", before: str = ""):
+    _auth(request)
+    try:
+        cursor = image_zip_billing.parse_user_id(before) if before else None
+        result = image_zip_billing.credit_history(user_id, kind, cursor, 25)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **result}
+
+
+@app.get("/api/members")
+def members_api(request: Request, q: str = "", page: int = 1, membership: str = "all"):
+    _auth(request)
+    try:
+        with database.SessionLocal() as session:
+            return {"ok": True, **config_api.member_page(session, q, page, membership=membership)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/members/adjust")
+async def members_adjust_api(request: Request):
+    from starlette.concurrency import run_in_threadpool
+
+    data = await _admin_json_payload(request)
+
+    def adjust():
+        user_id = image_zip_billing.parse_user_id(data.get("user_id"))
+        note = data.get("note")
+        with database.SessionLocal() as session:
+            return config_api.adjust_member(session, user_id, int(data.get("days_delta", 0)),
+                                            float(data.get("balance_delta", 0)), float(data.get("cash_delta", 0)),
+                                            note=str(note)[:255] if note is not None else None)
+
+    try:
+        result = await run_in_threadpool(adjust)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "result": result}
+
+
+@app.post("/api/image/membership/add")
+async def image_membership_add_api(request: Request):
+    from starlette.concurrency import run_in_threadpool
+
+    data = await _admin_json_payload(request)
+    try:
+        result = await run_in_threadpool(vip_membership.add_image_membership_days, data.get("user_id"),
+                                         data.get("days"), "网页:独立后台", data.get("request_id"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **result}
+
+
+@app.post("/api/image/credits/adjust")
+async def image_credits_adjust_api(request: Request):
+    from starlette.concurrency import run_in_threadpool
+
+    data = await _admin_json_payload(request)
+    try:
+        user_id = image_zip_billing.parse_user_id(data.get("user_id"))
+        note, request_id = data.get("note", ""), data.get("request_id", "")
+        if not isinstance(note, str) or not isinstance(request_id, str):
+            raise ValueError("调整参数格式错误。")
+        credits = await run_in_threadpool(image_zip_billing.adjust_credits, user_id, data.get("delta"),
+                                          "网页:独立后台", note, request_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "user_id": str(user_id), "credits": credits}
 
 
 # ---------------- 页面 ----------------
