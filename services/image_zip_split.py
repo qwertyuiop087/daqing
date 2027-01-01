@@ -1,9 +1,11 @@
 """Split a ZIP at an image, using the entry order stored in the archive."""
+import os
 import re
 import shutil
 import stat
+import subprocess
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from services.phone_subtract import detect_text_encoding
 
@@ -138,6 +140,51 @@ def _images(archive, max_expanded):
 def image_names(source, max_expanded):
     with zipfile.ZipFile(source) as archive:
         return [name for name, _ in _images(archive, max_expanded)]
+
+
+def _rar_converter():
+    explicit = os.getenv("IMAGE_RAR_TOOL", "").strip()
+    if explicit:
+        return explicit
+    found = shutil.which("bsdtar")
+    if found:
+        return found
+    if os.name == "nt":
+        found = shutil.which("tar")  # Windows 自带的 bsdtar
+        if found:
+            return found
+    raise ValueError("服务器未安装 RAR 解压组件（libarchive-tools），请联系管理员。")
+
+
+def rar_to_zip(source, output):
+    """Convert RAR to ZIP while keeping the archive entry order and names."""
+    source, output = Path(source), Path(output)
+    temporary = output.with_name(output.name + ".tmp.zip")
+    temporary.unlink(missing_ok=True)
+    tool = _rar_converter()
+    try:
+        result = subprocess.run(
+            [tool, "-a", "-cf", str(temporary), "@" + str(source)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=3600, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        temporary.unlink(missing_ok=True)
+        raise ValueError("RAR 解压超时，请缩小压缩包后重试。") from None
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise ValueError("服务器无法运行 RAR 解压组件，请联系管理员。") from None
+    if result.returncode != 0 or not temporary.is_file():
+        temporary.unlink(missing_ok=True)
+        raise ValueError("RAR 读取失败，请确认压缩包未加密、未损坏，且是完整 RAR。")
+    try:
+        with zipfile.ZipFile(temporary):
+            pass
+    except zipfile.BadZipFile:
+        temporary.unlink(missing_ok=True)
+        raise ValueError("RAR 转换失败，请重试。") from None
+    temporary.replace(output)
+    return output
 
 
 def find_images(names: list[str], query: str) -> list[int]:

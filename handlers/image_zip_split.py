@@ -230,18 +230,18 @@ async def select_image_mode(cq: CallbackQuery, state: FSMContext):
     limit = LOCAL_MAX_UPLOAD if settings.TELEGRAM_LOCAL_API_URL else settings.MAX_ZIP_SIZE
     if mode == "batch":
         await cq.message.answer(
-            f"请上传一个图片 ZIP（最多 {limit // MB:,} MB）。\n"
-            "可以按每包图片张数或文件大小分包，保留 ZIP 内的图片顺序和原文件名。",
+            f"请上传一个图片 ZIP 或 RAR（最多 {limit // MB:,} MB）。\n"
+            "可以按每包图片张数或文件大小分包，保留压缩包内的图片顺序和原文件名。",
             reply_markup=cancel_kb(),
         )
         return
     if mode == "extract":
-        await cq.message.answer(f"请上传一份图片 ZIP（最多 {limit // 1024**2} MB）。\n"
+        await cq.message.answer(f"请上传一份图片 ZIP 或 RAR（最多 {limit // 1024**2} MB）。\n"
                                 "从图片文件名提取姓名和手机号，上传后选择哪一列在前。",
                                 reply_markup=cancel_kb())
         return
     await cq.message.answer(
-        f"🖼 <b>图片拆包</b>\n\n先上传一个图片 ZIP（最多 {limit // 1024**2} MB）。\n"
+        f"🖼 <b>图片拆包</b>\n\n先上传一个图片 ZIP 或 RAR（最多 {limit // 1024**2} MB）。\n"
         "再发手机号、图片文件名或序号定位。前段包含切点图片，后段从下一张开始。\n"
         "每次可再上传一份对应 TXT，按手机号匹配后随图片一起拆。\n"
         "拆包发完会清理文件，上传后闲置 8 分钟也会自动清理。",
@@ -296,38 +296,50 @@ async def check_image_payment(cq: CallbackQuery):
     await cq.message.answer(notice, parse_mode=None, reply_markup=_category_keyboard())
 
 
-@router.message(States.waiting_zip, F.document.file_name.regexp(r"(?is)^.+\.zip$"))
+@router.message(States.waiting_zip, F.document.file_name.regexp(r"(?is)^.+\.(?:zip|rar)$"))
 async def receive_zip(message: Message, state: FSMContext, bot: Bot):
     if not await _require_upload_credit(message):
         return
     document = message.document
     name = sanitize_filename(document.file_name or "图片.zip")
+    is_rar = name.lower().endswith(".rar")
     local = bool(settings.TELEGRAM_LOCAL_API_URL)
     limit = LOCAL_MAX_UPLOAD if local else settings.MAX_ZIP_SIZE
     expanded = LOCAL_MAX_EXPANDED if local else settings.MAX_ZIP_BATCH_TOTAL_SIZE
-    if not name.lower().endswith(".zip") or (document.file_size or 0) > limit:
-        await message.answer(f"请发送一个不超过 {limit // 1024**2} MB 的 ZIP 文件。")
+    if not (name.lower().endswith(".zip") or is_rar) or (document.file_size or 0) > limit:
+        await message.answer(f"请发送一个不超过 {limit // 1024**2} MB 的 ZIP 或 RAR 文件。")
         return
     current = await state.get_data()
     workdir = current.get("workdir")
     if not workdir or await state.get_state() != States.waiting_zip.state:
         return
-    source = Path(workdir) / "source.zip"
+    source = Path(workdir) / ("source.rar" if is_rar else "source.zip")
     await state.set_state(States.receiving)
     try:
-        await message.answer("⏳ 正在接收 ZIP 并读取图片目录，大文件需要一些时间。")
+        await message.answer("⏳ 正在接收 ZIP 或 RAR 并读取图片目录，大文件需要一些时间。")
         if local:
             remote = await asyncio.wait_for(bot.get_file(document.file_id, request_timeout=1800), 1830)
             cached = Path(remote.file_path or "")
             if not cached.is_absolute() or not cached.is_file():
                 raise ValueError("机器人无法读取本地 Bot API 的文件路径，请检查共享目录配置。")
             if cached.stat().st_size > limit:
-                raise ValueError(f"ZIP 超过 {limit // 1024**2} MB。")
+                raise ValueError(f"压缩包超过 {limit // 1024**2} MB。")
             await asyncio.to_thread(_stage_shared_file, cached, source)
         else:
             await bot.download(document, destination=source, timeout=120)
         if source.stat().st_size > limit:
-            raise ValueError(f"ZIP 超过 {limit // 1024**2} MB。")
+            raise ValueError(f"压缩包超过 {limit // 1024**2} MB。")
+        if is_rar:
+            await message.answer("⏳ 正在把 RAR 转成图片 ZIP，大文件需要一些时间。")
+            zip_source = Path(workdir) / "source.zip"
+            await asyncio.to_thread(image_zip_split.rar_to_zip, source, zip_source)
+            if local:
+                release_image_cache(workdir, source.name)
+            try:
+                source.unlink(missing_ok=True)
+            except OSError:
+                pass
+            source = zip_source
         names = await asyncio.to_thread(image_zip_split.image_names, source, expanded)
     except Exception as exc:
         if await _active(state, workdir, States.receiving):
@@ -338,7 +350,7 @@ async def receive_zip(message: Message, state: FSMContext, bot: Bot):
             await state.set_state(States.waiting_zip)
             if not isinstance(exc, (ValueError, zipfile.BadZipFile, TimeoutError)):
                 logger.exception("Could not receive image archive")
-            detail = str(exc) if isinstance(exc, ValueError) else "ZIP 接收或读取失败，请检查压缩包后重试。"
+            detail = str(exc) if isinstance(exc, ValueError) else "ZIP/RAR 接收或读取失败，请检查压缩包后重试。"
             await message.answer(f"⚠️ {detail}", parse_mode=None)
         return
     if await _active(state, workdir, States.receiving):
@@ -370,7 +382,7 @@ async def receive_paired_txt(message: Message, state: FSMContext):
         await message.answer("当前任务状态已改变，这份 TXT 未接收。")
         return
     if data.get("mode") != "split":
-        await message.answer("当前功能只接收图片 ZIP。")
+        await message.answer("当前功能只接收图片 ZIP 或 RAR。")
         return
     if data.get("paired_txt"):
         await message.answer("每次最多上传一份对应 TXT。若要更换，先点「移除对应 TXT」。",
@@ -388,7 +400,7 @@ async def receive_paired_txt(message: Message, state: FSMContext):
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="移除对应 TXT", callback_data="imgzip:drop_txt")],
         ])
-        await message.answer("✅ 已登记对应 TXT，等待图片 ZIP。", reply_markup=keyboard)
+        await message.answer("✅ 已登记对应 TXT，等待图片 ZIP 或 RAR。", reply_markup=keyboard)
 
 
 @router.callback_query(StateFilter(States.waiting_zip, States.receiving, States.choosing), F.data == "imgzip:drop_txt")
@@ -403,7 +415,7 @@ async def drop_paired_txt(cq: CallbackQuery, state: FSMContext):
 @router.message(StateFilter(States.waiting_zip, States.receiving, States.choosing, States.choosing_extract, States.choosing_batch), F.document)
 async def invalid_image_document(message: Message):
     if await _require_upload_credit(message):
-        await message.answer("每次只接收一份图片 ZIP。按切点拆包时可另外发送一份对应 TXT。")
+        await message.answer("每次只接收一份图片 ZIP 或 RAR。按切点拆包时可另外发送一份对应 TXT。")
 
 
 @router.message(States.sending, F.document)

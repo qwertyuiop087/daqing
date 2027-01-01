@@ -36,7 +36,8 @@ def release_image_cache(workdir: str, filename: str | None = None) -> None:
             for local_name, cached_path in files.items():
                 if filename is not None and local_name != filename:
                     continue
-                if local_name != "source.zip" and re.fullmatch(r"paired-[0-9a-f]{12}\.txt", local_name) is None:
+                if (local_name not in ("source.zip", "source.rar")
+                        and re.fullmatch(r"paired-[0-9a-f]{12}\.txt", local_name) is None):
                     continue
                 cached = Path(cached_path).resolve()
                 if cached.is_relative_to(cache):

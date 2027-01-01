@@ -1,7 +1,7 @@
 FROM aiogram/telegram-bot-api:10.3
 
 RUN apk add --no-cache bash ca-certificates python3 py3-pip libpq \
-    libjpeg-turbo zlib freetype libpng libwebp tiff \
+    libjpeg-turbo zlib freetype libpng libwebp tiff libarchive-tools \
     && python3 -m venv /opt/bot
 ENV PATH="/opt/bot/bin:$PATH" PYTHONUNBUFFERED=1
 WORKDIR /app
