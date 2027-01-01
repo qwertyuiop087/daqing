@@ -1446,9 +1446,10 @@ async def wash_create_order(cq: CallbackQuery):
 async def wash_check_order(cq: CallbackQuery, state: FSMContext):
     order_id = cq.data.split(":")[2]
     from services.image_zip_payment import is_image_order
+    from services.letter_payment import is_letter_order
     from services.vip_membership import is_vip_order
 
-    if is_image_order(order_id) or is_vip_order(order_id):
+    if is_image_order(order_id) or is_letter_order(order_id) or is_vip_order(order_id):
         await cq.answer("请使用原订单里的查询按钮。", show_alert=True)
         return
 

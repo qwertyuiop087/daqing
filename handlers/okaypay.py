@@ -26,6 +26,7 @@ from database import (
 )
 from states import OkayPayStates, WashStates
 from services.image_zip_payment import is_image_order
+from services.letter_payment import is_letter_order
 from services.vip_membership import is_vip_order
 from utils import okaypay_client as okpay
 from utils.helpers import cleanup_state
@@ -234,7 +235,7 @@ async def okpay_buy(cq: CallbackQuery):
 @router.callback_query(F.data.startswith("okpay:check:"))
 async def okpay_check(cq: CallbackQuery, bot: Bot, state: FSMContext):
     order_id = cq.data.split(":")[2]
-    if is_image_order(order_id) or is_vip_order(order_id):
+    if is_image_order(order_id) or is_letter_order(order_id) or is_vip_order(order_id):
         await cq.answer("请使用原订单里的查询按钮。", show_alert=True)
         return
     shop_id, token, _cb = okpay.get_config_values()

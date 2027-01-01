@@ -303,6 +303,7 @@ def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
         ("绑定洗数据群", "admin:bind_wash"),
         ("洗数据定价", "admin:edit_wash_prices"),
         ("VIP 月卡定价", "admin:vip_price"),
+        ("定制图单次收费", "admin:letter_price"),
         ("用户图片次数", "admin:image_credits"),
         ("增加图片会员时间", "admin:image_member_add"),
         ("洗数据用量统计", "admin:wash_usage"),

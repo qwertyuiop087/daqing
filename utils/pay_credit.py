@@ -19,7 +19,9 @@ def credit_order(session, order, amount_usdt: float, rate: float, txid: str = ""
     if order is None or order.status == "paid":
         return None
 
-    from services import image_zip_payment, vip_membership
+    from services import image_zip_payment, letter_payment, vip_membership
+    if letter_payment.is_letter_order(order.order_id):
+        return letter_payment.credit_order(session, order, amount_usdt, txid)
     if image_zip_payment.is_image_order(order.order_id):
         return image_zip_payment.credit_payment(session, order, amount_usdt, txid)
     if vip_membership.is_vip_order(order.order_id):

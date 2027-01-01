@@ -18,10 +18,11 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 import letter_service
 from config import settings
 from database import to_beijing, utcnow
-from services import image_zip_billing as billing
+from services import letter_payment
 from states import ImageZipMergeStates, ImageZipSplitStates, LetterStates
 from utils.helpers import cleanup_state, get_workdir
 from utils.keyboards import cancel_kb
+from utils.payment_wake import wake_payment_loop
 
 router = Router(name="image_letter")
 router.message.filter(F.chat.type == "private")
@@ -42,18 +43,27 @@ BUSY_STATES = {
 }
 
 
-def _paywall_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="开通 VIP 月卡", callback_data="vip:quote:full"),
-         InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine")],
-        [InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")],
-    ])
-
-
 def _done_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="继续生成", callback_data="imgzip:letter:new"),
-         InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine")],
+         InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")],
+    ])
+
+
+def _letter_payment_keyboard(price, available_channels, quote):
+    rows = []
+    for channel, label in letter_payment.CHANNEL_NAMES.items():
+        if channel in available_channels:
+            rows.append([InlineKeyboardButton(
+                text=f"{label}支付 · {letter_payment.format_price(price)} USDT",
+                callback_data=f"letter:pay:{channel}:{quote}",
+            )])
+    rows.append([InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _letter_return_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")],
     ])
 
@@ -117,9 +127,11 @@ async def _ask_order(message: Message, state: FSMContext, urls: list[str]):
     await message.answer("请选择名单里姓名和手机号的顺序：", reply_markup=_order_keyboard(token))
 
 
-async def _can_use(user_id: int) -> bool:
-    credits, expiry = await asyncio.to_thread(billing.access, user_id)
-    return credits > 0 or bool(expiry and expiry > utcnow())
+async def _letter_access(user_id: int):
+    price = await asyncio.to_thread(letter_payment.get_price)
+    if price <= 0:
+        return price, True
+    return price, await asyncio.to_thread(letter_payment.has_ticket, user_id)
 
 
 def _today_bj() -> date:
@@ -144,20 +156,27 @@ async def start_letter(cq: CallbackQuery, state: FSMContext):
     if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
         await cq.answer("请在机器人私聊中使用。", show_alert=True)
         return
-    if await state.get_state() in BUSY_STATES:
-        await cq.answer("当前任务正在处理。", show_alert=True)
-        return
-    if not await _can_use(cq.from_user.id):
-        await cq.answer("图片会员未生效且无剩余次数。", show_alert=True)
-        await cq.message.answer("请先开通 VIP 月卡，然后再使用定制图。", reply_markup=_paywall_keyboard())
-        return
-    if await state.get_state() in BUSY_STATES:
-        await cq.answer("当前任务正在处理。", show_alert=True)
+    price, has_ticket = await _letter_access(cq.from_user.id)
+    if price > 0 and not has_ticket:
+        available = await asyncio.to_thread(letter_payment.channels)
+        await cq.answer()
+        await cq.message.answer(
+            f"💰 定制图 · 单次 {letter_payment.format_price(price)} USDT\n\n"
+            "当前没有可用的定制图次数，请先支付一次。\n"
+            "图片会员/VIP 月卡不包含定制图，需要单独购买次数。\n"
+            "支付成功后返回图片工具，重新点击「定制图」即可继续。"
+            + ("" if available else "\n收款渠道暂未配置，请联系管理员。"),
+            reply_markup=_letter_payment_keyboard(price, available, token_hex(12)),
+            parse_mode=None,
+        )
         return
     await cleanup_state(state)
     await state.set_data({"workdir": get_workdir(cq.from_user.id)})
     await state.set_state(LetterStates.waiting_file)
     await cq.answer()
+    price_line = ("当前定制图免费（后台设置 0）。" if price <= 0 else
+                  f"定制图单次：{letter_payment.format_price(price)} USDT。图片会员/VIP 月卡不包含定制图。"
+                  "已检测到已支付次数，本次生成扣 1 次；发送失败会自动退回。")
     await cq.message.answer(
         "📄 定制图\n\n"
         f"请上传 .csv / .xlsx / .txt 名单，每批最多 {letter_service.MAX_ROWS:,} 条，文件最多 {letter_service.MAX_UPLOAD_BYTES // 1024**2} MB。\n"
@@ -166,15 +185,98 @@ async def start_letter(cq: CallbackQuery, state: FSMContext):
         "没有表头也可以。Excel 的身份证号和银行卡号须从原始数据按文本导入。\n"
         "生成前可选择姓名/手机号顺序并输入自定义名称（用于压缩包和名单文件名）。\n"
         "生成带律所抬头、联系单位、地址、信用代码和盖章的律师函；大批量结果会按包陆续发送。\n"
-        "图片会员不限次数，使用已有次数时整批扣 1 次。",
+        + price_line,
         reply_markup=cancel_kb(),
     )
 
 
+@router.callback_query(F.data.regexp(r"^letter:pay:(dali|okpay):[a-f0-9]{24}$"))
+async def letter_pay(cq: CallbackQuery, state: FSMContext):
+    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊中使用。", show_alert=True)
+        return
+    if await state.get_state() in BUSY_STATES:
+        await cq.answer("当前任务正在处理。", show_alert=True)
+        return
+    _, _, channel, quote = cq.data.split(":")
+    await cq.answer("正在创建支付订单…")
+    try:
+        order = await asyncio.to_thread(letter_payment.start_order, cq.from_user.id, channel, quote)
+    except ValueError as exc:
+        await cq.message.answer(str(exc), reply_markup=_letter_return_keyboard())
+        return
+    except Exception:
+        logger.exception("Could not create letter payment order")
+        await cq.message.answer("创建支付订单失败，请稍后重试。", reply_markup=_letter_return_keyboard())
+        return
+    if order.status in ("paid", "used"):
+        await cq.answer("订单已支付，可返回图片工具重新打开定制图。", show_alert=True)
+        return
+    if not order.pay_url:
+        await cq.message.answer("已有支付订单正在生成，请稍后再试。", reply_markup=_letter_return_keyboard())
+        return
+    wake_payment_loop()
+    wallet_name = letter_payment.CHANNEL_NAMES["okpay" if order.coin == "okpay" else "dali"]
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="去支付", url=order.pay_url)],
+        [InlineKeyboardButton(text="我已支付，查询状态", callback_data=f"letter:check:{order.order_id}")],
+        [InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")],
+    ])
+    await cq.message.answer(
+        f"定制图订单 · {wallet_name}\n"
+        f"应付：{order.amount} USDT\n"
+        f"订单号：{order.order_id}\n"
+        "付款后自动到账；返回图片工具 → 定制图 即可继续。",
+        reply_markup=keyboard, parse_mode=None,
+    )
+
+
+@router.callback_query(F.data.regexp(r"^letter:check:letterpay_[a-f0-9]{24}$"))
+async def letter_check_payment(cq: CallbackQuery):
+    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
+        await cq.answer("请在机器人私聊中查询订单。", show_alert=True)
+        return
+    order_id = cq.data.rsplit(":", 1)[-1]
+    order = await asyncio.to_thread(letter_payment.find_order, cq.from_user.id, order_id)
+    if order is None:
+        await cq.answer("订单不存在。", show_alert=True)
+        return
+    if order.status == "used":
+        await cq.answer("这次定制图次数已使用。", show_alert=True)
+        return
+    if order.status == "paid":
+        await cq.answer("已支付，可返回图片工具重新打开定制图。", show_alert=True)
+        return
+    if order.status == "link_failed":
+        await cq.answer("支付链接生成失败，请返回重新下单。", show_alert=True)
+        return
+    await cq.answer("正在查询支付状态…")
+    try:
+        paid, amount, txid = await asyncio.to_thread(letter_payment.query_payment, order)
+        if paid:
+            notice = await asyncio.to_thread(letter_payment.confirm_order, order.order_id, amount, txid)
+            if not notice:
+                await cq.message.answer("订单已支付，可返回图片工具重新打开定制图。",
+                                        reply_markup=_letter_return_keyboard())
+            else:
+                await cq.message.answer(notice, parse_mode="HTML", reply_markup=_letter_return_keyboard())
+            return
+        if order.status == "timeout":
+            await cq.message.answer("订单已超时。若已付款，请联系管理员核对。",
+                                    reply_markup=_letter_return_keyboard())
+        else:
+            await cq.message.answer("暂未查到付款，请完成支付后再查询。")
+    except Exception:
+        logger.exception("Could not check letter payment order")
+        await cq.message.answer("暂时无法查询订单，请稍后再试。")
+
+
 @router.message(LetterStates.waiting_file, F.document)
 async def letter_upload(message: Message, state: FSMContext, bot: Bot):
-    if not await _can_use(message.from_user.id):
-        await message.answer("图片会员未生效且无剩余次数。请先开通 VIP 月卡。", reply_markup=_paywall_keyboard())
+    price, has_ticket = await _letter_access(message.from_user.id)
+    if price > 0 and not has_ticket:
+        await message.answer("定制图需要先支付一次，请返回图片工具重新打开定制图。",
+                             reply_markup=_letter_return_keyboard())
         return
     doc = message.document
     name = doc.file_name or ""
@@ -470,7 +572,8 @@ async def _send_letter_part(bot, user_id, part, state, workdir):
 
 async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: Bot, order: str, data):
     workdir = data["workdir"]
-    reservation = None
+    letter_order_id = None
+    price = 0
     delivered = uncertain = False
     parts = rows = progress_task = None
     stopped = Event()
@@ -479,11 +582,12 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
     try:
         if not await _is_active(state, workdir, LetterStates.generating):
             return
+        price = await asyncio.to_thread(letter_payment.get_price)
+        if price > 0:
+            letter_order_id = await asyncio.to_thread(letter_payment.reserve_ticket, user_id)
         status = await message.answer(f"⏳ 定制图已开始处理，共 {total:,} 条。完成一包就发送一包。")
         if not await _is_active(state, workdir, LetterStates.generating):
             return
-        reservation = await asyncio.to_thread(billing.reserve_processing, user_id, "letter")
-        billing.track_active_use(reservation)
         rows = _iter_saved_rows(Path(data["rows_path"]))
         max_output = 250 * 1024**2 if settings.TELEGRAM_LOCAL_API_URL else letter_service.MAX_ZIP_OUTPUT
         batch_name = data.get("batch_name") or "律师函"
@@ -543,20 +647,16 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
                 rows.close()
         settled = True
         try:
-            if reservation is not None:
-                settled = await asyncio.to_thread(billing.settle_use, reservation, delivered)
-            elif delivered:
-                await asyncio.to_thread(billing.record_unlimited_use, user_id, "letter")
+            if letter_order_id is not None:
+                settled = await asyncio.to_thread(letter_payment.settle_ticket, letter_order_id, delivered)
         except Exception:
             settled = False
-            logger.exception("Could not settle letter generation")
-        finally:
-            billing.release_active_use(reservation)
+            logger.exception("Could not settle letter payment ticket")
         if await _is_active(state, workdir, LetterStates.generating):
             if delivered:
                 await cleanup_state(state)
-                detail = ("图片会员权益，本次不扣次数。" if reservation is None else
-                          "已扣 1 次。" if settled else "次数结算暂不可确认，请查看次数余额。")
+                detail = ("本次免费。" if price <= 0 else
+                          "已扣 1 次定制图次数。" if settled else "定制图次数结算暂不可确认，请查看订单。")
                 await message.answer(
                     f"✅ 文件已发送。共 {stats['sent_rows']:,} 张、{stats['sent_parts']:,} 包。{detail}",
                     reply_markup=_done_keyboard(),
@@ -564,8 +664,8 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
             else:
                 if uncertain:
                     await cleanup_state(state)
-                if reservation is not None:
-                    await message.answer("本批未完整送达，已退回 1 次。" if settled
-                                         else "退回暂未确认，系统会回收超时的次数预留。")
+                if letter_order_id is not None:
+                    await message.answer("本批未完整送达，已退回定制图次数。" if settled
+                                         else "退回暂未确认，请在订单记录中核对。")
                 if not uncertain:
                     await _ask_order(message, state, data.get("urls", []))

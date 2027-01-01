@@ -127,6 +127,7 @@ class AdminStates(StatesGroup):
     edit_welcome = State()      # 等待输入新的欢迎语
     edit_plans = State()        # 等待输入新的套餐配置
     vip_price = State()
+    letter_price = State()      # 等待输入定制图单次收费
     image_credit_lookup = State()
     image_credit_amount = State()
     image_credit_confirm = State()

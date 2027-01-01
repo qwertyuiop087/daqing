@@ -19,7 +19,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, InlineK
 
 from config import settings
 from database import SessionLocal, beijing_str, utcnow
-from services import image_zip_billing as billing, image_zip_payment, image_zip_split
+from services import image_zip_billing as billing, image_zip_payment, image_zip_split, letter_payment
 from services.file_ops import sanitize_filename
 from states import ImageZipMergeStates, ImageZipSplitStates as States, LetterStates
 from utils.helpers import cleanup_state, get_workdir, release_image_cache
@@ -207,8 +207,10 @@ async def menu_image_zip(cq: CallbackQuery, state: FSMContext):
     await state.set_state(States.paywall)
     await cq.answer()
     status = f"{beijing_str(expiry)} 到期 · 不限次数" if expiry and expiry > utcnow() else "未开通 / 已到期"
+    letter_price = await asyncio.to_thread(letter_payment.get_price)
     await cq.message.answer(f"🖼 图片工具\n图片会员：{status}\n剩余次数：{credits:,} 次\n"
-                            "图片会员有效期内使用不扣次数，已有次数也可继续使用。",
+                            "图片会员有效期内使用不扣次数，已有次数也可继续使用。\n"
+                            f"定制图单次：{letter_payment.format_price(letter_price)} USDT（VIP 月卡也不含；0 为免费）。",
                             reply_markup=_category_keyboard())
 
 
@@ -258,7 +260,8 @@ async def image_paywall_document(message: Message):
 @router.callback_query(F.data.regexp(r"^imgzip:(?:shop$|(?:plan|buy|pay):)"))
 async def retired_image_purchase(cq: CallbackQuery):
     await cq.answer("图片次数已停售，已有次数仍可使用。", show_alert=True)
-    await cq.message.answer("开通 VIP 月卡可不限次数使用图片工具。", reply_markup=_buy_keyboard())
+    await cq.message.answer("开通 VIP 月卡可不限次数使用图片拆包、分包和提取功能（定制图单次计费）。",
+                            reply_markup=_buy_keyboard())
 
 
 @router.callback_query(F.data.regexp(r"^imgzip:check:imgpay_[a-f0-9]{24}$"))

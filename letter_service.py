@@ -8,7 +8,7 @@
   * 无表头：按内容自动识别（16-19 位银行卡、18/15 位身份证、11 位手机号、数字金额、姓名）
   * 出现其它列/字段：抛 ValueError，提示删除后重新上传
 - 模板目录：letter_templates/（图片；同名 .json 可覆盖落款默认值）
-- 输出：zip（PNG + 名单 TXT，名单 TXT 只含 姓名/手机号，顺序可选；文件名可自定义，分包时每包各一份）
+- 输出：zip 只含 PNG；每包对应的名单 TXT 单独返回给聊天流程发送（只含 姓名/手机号，顺序可选），不放进 zip
 """
 from __future__ import annotations
 
@@ -487,8 +487,7 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
     first = 1
     written = 0
     part_number = 0
-    roster_hint = f"{base}-0000.txt" if split else f"{base}.txt"
-    zip_overhead = zipfile.sizeEndCentDir + _entry_size(roster_hint, 0)
+    zip_overhead = zipfile.sizeEndCentDir
     content_size = zip_overhead
     roster = bytearray()
 
@@ -496,11 +495,10 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
         nonlocal archive, path
         suffix = f"-{part_number:03d}" if split else ""
         roster_name = f"{base}{suffix}.txt"
-        archive.writestr(roster_name, roster)
         archive.close()
         archive = None
         summary = (f"定制图 · {kind} · 第 {part_number:,} 包\n第 {first:,}–{last:,} 条，共 {row_count:,} 条\n"
-                   f"版式：{tpl['label']}｜名单：{roster_name}")
+                   f"版式：{tpl['label']}｜名单（单独发送）：{roster_name}")
         completed = LetterPart(path, first, last, summary, roster_name, bytes(roster))
         path = None
         return completed
@@ -518,7 +516,7 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
             with renderer.render(prepared) as image, io.BytesIO() as png:
                 image.save(png, format="PNG", dpi=(dpi, dpi))
                 content = png.getvalue()
-            cost = _entry_size(filename, len(content)) + len(line)
+            cost = _entry_size(filename, len(content))
             if cost + zip_overhead > max_output or (not split and content_size + cost > max_output):
                 raise ValueError("成品 ZIP 超出发送大小上限，请减少名单条数后重试。")
             if archive is not None and (content_size + cost > max_output or (split and index - first >= 10_000)):

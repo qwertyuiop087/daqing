@@ -36,7 +36,7 @@ from database import (
     utcnow,
 )
 from handlers import register_all_routers
-from services import image_zip_payment, vip_membership
+from services import image_zip_payment, letter_payment, vip_membership
 from utils.dali_client import get_client
 from utils.file_sessions import FileSessionCleanup
 from utils.pay_credit import credit_order
@@ -317,7 +317,9 @@ async def _sweep_payments(bot) -> int:
                 continue
             _last_checked[order.order_id] = now
 
-        direct = image_zip_payment.is_image_order(order.order_id) or vip_membership.is_vip_order(order.order_id)
+        direct = (image_zip_payment.is_image_order(order.order_id)
+                  or letter_payment.is_letter_order(order.order_id)
+                  or vip_membership.is_vip_order(order.order_id))
         if direct:
             try:
                 paid, amount, txid = await asyncio.to_thread(image_zip_payment.query_payment, order)

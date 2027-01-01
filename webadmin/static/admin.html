@@ -489,13 +489,19 @@ table{min-width:100%}
     <section id="p-member" class="page" style="display:none">
       <div class="page-head">
         <h1>会员设置</h1>
-        <p>套餐与欢迎语，保存后立即生效</p>
+        <p>套餐、定制图价格与欢迎语，保存后立即生效</p>
       </div>
       <div class="card">
         <div class="card-head"><h2>会员套餐</h2></div>
         <div class="hint">格式 <code>天数:价格(USDT)</code>，逗号分隔。示例 <code>7:1,30:3,90:8,365:25</code></div>
         <textarea id="plans"></textarea>
         <div class="row"><button onclick="save('plans')">保存</button><button class="ghost" onclick="reset('plans')">重置默认</button></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>定制图单次收费</h2></div>
+        <div class="hint">单位 USDT；填 0 即免费。支付后一次定制图扣 1 次，失败自动退回。</div>
+        <input id="letter_price_usdt" type="text" placeholder="25">
+        <div class="row"><button onclick="save('letter_price_usdt')">保存</button><button class="ghost" onclick="reset('letter_price_usdt')">重置默认</button></div>
       </div>
       <div class="card">
         <div class="card-head"><h2>欢迎语</h2></div>
@@ -938,6 +944,7 @@ const KEY_TO_EL={
   im_prewash:'im_prewash',
   im_autosave:'im_autosave',
   usdt_rate:'usdt_rate',
+  letter_price_usdt:'letter_price_usdt',
   okpay_shop_id:'okpay_shop_id',
   okpay_token:'okpay_token',
   okpay_callback_url:'okpay_callback_url',

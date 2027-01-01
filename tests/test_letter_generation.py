@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -24,10 +25,10 @@ from openpyxl import Workbook
 from PIL import Image, ImageDraw
 
 import letter_service as letters
-from database import SessionLocal, User, engine, init_db
+from database import PaymentOrder, SessionLocal, User, engine, init_db
 from handlers import register_all_routers
 from handlers import image_letter
-from services import image_zip_billing as billing
+from services import image_zip_billing as billing, letter_payment
 from utils.file_sessions import FileSessionCleanup
 
 atexit.register(engine.dispose)
@@ -76,8 +77,9 @@ class TestLetterData(unittest.TestCase):
                 self.assertLessEqual(part.path.stat().st_size, limit)
                 self.assertEqual(list(folder.glob("*.zip")), [part.path])
                 with ZipFile(part.path) as archive:
+                    self.assertEqual(len(archive.namelist()), 1)
                     self.assertTrue(archive.namelist()[0].startswith(f"{number}_"))
-                    self.assertEqual(archive.read(part.roster_name).decode(), f"{row['手机号']}\t{row['姓名']}\n")
+                self.assertEqual(part.roster, f"{row['手机号']}\t{row['姓名']}\n".encode())
                 part.path.unlink()
             self.assertIsNone(next(parts, None))
 
@@ -121,8 +123,7 @@ class TestLetterData(unittest.TestCase):
                 with ZipFile(result) as archive:
                     self.assertTrue(archive.namelist()[0].startswith("1_"))
                     self.assertTrue(archive.namelist()[1].startswith("2_"))
-                    txt_name = [name for name in archive.namelist() if name.endswith(".txt")][0]
-                    self.assertEqual(archive.read(txt_name).decode().splitlines(), [f"{PHONE}\t合成测试"] * 2)
+                    self.assertFalse(any(name.endswith(".txt") for name in archive.namelist()))
                     with Image.open(io.BytesIO(archive.read(archive.namelist()[0]))) as png:
                         png.verify()
                 result.unlink()
@@ -170,7 +171,7 @@ class TestLetterData(unittest.TestCase):
 class FakeBot(Bot):
     def __init__(self):
         super().__init__("123456:TEST-TOKEN")
-        self.messages, self.documents, self.photos = [], [], []
+        self.messages, self.documents, self.rosters, self.photos = [], [], [], []
         self.downloads = 0
         self.fail = False
 
@@ -191,11 +192,12 @@ class FakeBot(Bot):
     async def send_document(self, chat_id, document, **kwargs):
         if self.fail:
             raise TimeoutError("test timeout")
-        if Path(document.path).suffix.lower() != ".zip":
-            return
-        with ZipFile(document.path) as archive:
-            txt_name = [name for name in archive.namelist() if name.endswith(".txt")][0]
-            self.documents.append((chat_id, archive.read(txt_name).decode()))
+        path = Path(document.path)
+        if path.suffix.lower() == ".zip":
+            with ZipFile(path) as archive:
+                self.documents.append((chat_id, archive.namelist()))
+        elif path.suffix.lower() == ".txt":
+            self.rosters.append((chat_id, path.read_text(encoding="utf-8")))
 
 
 class TestLetterDispatcher(unittest.TestCase):
@@ -216,11 +218,32 @@ class TestLetterDispatcher(unittest.TestCase):
         finally:
             billing.release_active_use(key)
 
+    def test_letter_price_and_paid_ticket(self):
+        init_db()
+        user_id = USER + 20
+        self.assertEqual(letter_payment.save_price("25"), Decimal("25.00"))
+        self.assertEqual(letter_payment.get_price(), Decimal("25.00"))
+        self.assertFalse(letter_payment.has_ticket(user_id))
+        with SessionLocal.begin() as session:
+            session.add(PaymentOrder(order_id="letterpay_" + "a" * 24, user_id=user_id, days=0,
+                                     amount="25.00", coin="usdt", status="paid"))
+        self.assertTrue(letter_payment.has_ticket(user_id))
+        ticket = letter_payment.reserve_ticket(user_id)
+        self.assertEqual(ticket, "letterpay_" + "a" * 24)
+        self.assertFalse(letter_payment.has_ticket(user_id))
+        self.assertTrue(letter_payment.settle_ticket(ticket, False))
+        self.assertTrue(letter_payment.has_ticket(user_id))
+        self.assertEqual(letter_payment.save_price("0"), Decimal("0.00"))
+        self.assertEqual(letter_payment.get_price(), Decimal("0.00"))
+        with self.assertRaises(ValueError):
+            letter_payment.parse_price("-1")
+        with self.assertRaises(ValueError):
+            letter_payment.parse_price("25.001")
+
     def test_duplicate_clicks_and_send_timeout(self):
         init_db()
+        letter_payment.save_price("0")
         billing.account(USER, "", "Test")
-        with SessionLocal.begin() as session:
-            session.get(User, USER).image_zip_credits = 2
         with tempfile.TemporaryDirectory() as folder:
             sample, _ = letters.generate_zip([ROW], letters.scan_templates()[0], folder,
                                              "测试 & 合成 <机构>", DATE, ["cuoluoyu.com"], dpi=110)
@@ -288,14 +311,14 @@ class TestLetterDispatcher(unittest.TestCase):
             workdir, choice = await prepare(2)
             await asyncio.gather(feed(8, data=choice), feed(9, data=choice))
             await feed(10, text="测试批次")
-            self.assertEqual(bot.documents, [(USER, f"合成测试\t{PHONE}\n")] * 2)
-            self.assertEqual(billing.access(USER)[0], 1)
+            self.assertEqual(len(bot.documents), 2)
+            self.assertTrue(all(len(names) == 1 and names[0].endswith(".png") for _, names in bot.documents))
+            self.assertEqual(bot.rosters, [(USER, f"合成测试\t{PHONE}\n")] * 2)
             self.assertFalse(workdir.exists())
             workdir, choice = await prepare(11)
             bot.fail = True
             await feed(16, data=choice)
             await feed(17, text="默认")
-            self.assertEqual(billing.access(USER)[0], 1)
             self.assertFalse(workdir.exists())
             self.assertTrue(any("发送结果未确认" in method.text for method in bot.messages))
         finally:

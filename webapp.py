@@ -724,7 +724,7 @@ async def okpay_callback(request: web.Request):
     """
     from utils import okaypay_client as okpay
     from utils.pay_credit import credit_order
-    from services import image_zip_payment, vip_membership
+    from services import image_zip_payment, letter_payment, vip_membership
 
     shop_id, token, _cb = okpay.get_config_values()
     if not (shop_id and token):
@@ -763,7 +763,9 @@ async def okpay_callback(request: web.Request):
         if order is None:
             # 不是本系统的订单：返回 200，避免平台反复重试
             return web.json_response({"ok": True, "unknown_order": order_id})
-        direct = image_zip_payment.is_image_order(order_id) or vip_membership.is_vip_order(order_id)
+        direct = (image_zip_payment.is_image_order(order_id)
+                  or letter_payment.is_letter_order(order_id)
+                  or vip_membership.is_vip_order(order_id))
         if direct and (order.coin != "okpay" or str(data.get("coin", "")).upper() != "USDT"):
             return web.json_response({"ok": True, "ignored": True})
         if direct and order.status != "paid" and image_zip_payment.received_amount(data.get("amount")) is None:

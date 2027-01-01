@@ -17,7 +17,7 @@ from database import (
     get_or_create_user,
     get_plans,
 )
-from services import image_zip_payment as wallet, vip_membership as vip
+from services import image_zip_payment as wallet, letter_payment, vip_membership as vip
 from states import AdminStates, ImageZipSplitStates
 from utils.dali_client import get_client
 from utils.helpers import cleanup_state
@@ -71,7 +71,7 @@ async def show_plans(cq: CallbackQuery):
     await cq.answer()
     await cq.message.edit_text(
         "💎 <b>购买会员</b>\n\n"
-        "普通会员套餐可使用普通会员功能。VIP 月卡含 30 天普通会员及 30 天图片会员。\n"
+        "普通会员套餐可使用普通会员功能。VIP 月卡含 30 天普通会员及 30 天图片会员（不含定制图，定制图按次收费）。\n"
         "普通月卡付款后 72 小时内可补差价升级。\n\n"
         "支付方式：@dlqb 钱包 USDT\n",
         reply_markup=plans_kb(plans, vip_price),
@@ -166,7 +166,7 @@ async def create_order(cq: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("buy:check:"))
 async def check_order(cq: CallbackQuery, state: FSMContext):
     order_id = cq.data.split(":")[2]
-    if wallet.is_image_order(order_id) or vip.is_vip_order(order_id):
+    if wallet.is_image_order(order_id) or letter_payment.is_letter_order(order_id) or vip.is_vip_order(order_id):
         await cq.answer("请使用原订单里的查询按钮。", show_alert=True)
         return
     client = get_client()
@@ -254,7 +254,7 @@ async def vip_quote(cq: CallbackQuery):
     kb.button(text="返回购买会员", callback_data="buy:plans")
     detail = (f"普通月卡原价：{Decimal(source.amount):g} USDT。\n"
               "补差价后，图片会员从升级到账起开通 30 天，普通会员到期时间照常。"
-              if source else "含 30 天普通会员和 30 天图片会员，图片工具不限次数。")
+              if source else "含 30 天普通会员和 30 天图片会员，图片拆包/分包/提取不限次数；不含定制图，定制图按次收费。")
     await cq.message.answer(f"{'普通月卡升级 VIP' if source else 'VIP 月卡'} · {amount:.2f} USDT\n{detail}"
                             + ("" if channels else "\n收款渠道未配置，请联系管理员。"),
                             reply_markup=kb.adjust(1).as_markup())
@@ -346,3 +346,36 @@ async def save_vip_price(message: Message, state: FSMContext):
         return
     await state.clear()
     await message.answer(f"VIP 月卡价格已保存：{amount:.2f} USDT。" if amount is not None else "VIP 月卡已暂停出售。")
+
+
+@router.callback_query(F.data == "admin:letter_price")
+async def edit_letter_price(cq: CallbackQuery, state: FSMContext):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("没有权限。", show_alert=True)
+        return
+    if await state.get_state() in {ImageZipSplitStates.receiving.state, ImageZipSplitStates.sending.state}:
+        await cq.answer("图片正在处理，请稍后再试。", show_alert=True)
+        return
+    price = await asyncio.to_thread(letter_payment.get_price)
+    await cleanup_state(state)
+    await state.set_state(AdminStates.letter_price)
+    await cq.answer()
+    await cq.message.answer(
+        f"定制图单次收费当前为：{letter_payment.format_price(price)} USDT。\n"
+        "发送新的 USDT 价格；发送 0 表示免费。",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.message(AdminStates.letter_price, F.text, ~F.text.startswith("/"))
+async def save_letter_price(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        price = await asyncio.to_thread(letter_payment.save_price, message.text)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.clear()
+    await message.answer(f"定制图单次收费已保存：{letter_payment.format_price(price)} USDT"
+                         + ("（免费）。" if price == 0 else "。"))

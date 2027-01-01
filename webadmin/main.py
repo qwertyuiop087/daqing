@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import database  # noqa: E402  （机器人同款 ORM 与配置读写，保证两边格式一致）
-from services import image_zip_billing, vip_membership  # noqa: E402
+from services import image_zip_billing, letter_payment, vip_membership  # noqa: E402
 from utils import config_api  # noqa: E402
 from utils.lottery import parse_prizes_input, parse_redeem_input  # noqa: E402
 
@@ -265,6 +265,7 @@ def get_config_api(request: Request):
             "im_prewash": database.get_config(session, "im_prewash", "1") or "1",
             "im_autosave": database.get_config(session, "im_autosave", "1") or "1",
             "usdt_rate": database.get_config(session, "usdt_rate", ""),
+            "letter_price_usdt": f"{letter_payment.get_price(session):.2f}",
             "welcome_text": database.get_config(session, "welcome_text", database.DEFAULT_WELCOME_TEXT),
             "lottery_notify_template": database.get_lottery_notify_template(session),
         }
@@ -331,6 +332,12 @@ async def save_config(key: str, request: Request):
                 database.set_usdt_rate(session, rate)
             else:
                 database.set_config(session, "usdt_rate", "")
+        elif key == "letter_price_usdt":
+            try:
+                price = letter_payment.parse_price(value)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            database.set_config(session, "letter_price_usdt", f"{price:.2f}")
         elif key == "welcome_text":
             database.set_config(session, "welcome_text", value)
             # 网页编辑不带消息实体（emoji/加粗），清掉 entities，机器人会按 HTML 渲染
@@ -368,6 +375,8 @@ def reset_config(key: str, request: Request):
             database.set_config(session, "im_autosave", "")
         elif key == "usdt_rate":
             database.set_config(session, "usdt_rate", "")
+        elif key == "letter_price_usdt":
+            database.set_config(session, "letter_price_usdt", "")
         elif key == "welcome_text":
             database.set_config(session, "welcome_text", "")
             database.set_config(session, "welcome_entities", "")
