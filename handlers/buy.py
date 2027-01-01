@@ -34,7 +34,7 @@ def plans_kb(plans: list[dict], vip_price=None):
     b = InlineKeyboardBuilder()
     for p in plans:
         b.button(
-            text=(f"普通月卡 - {p['price']} USDT" if p["days"] == 30 else f"{p['days']}天 - {p['price']} USDT"),
+            text=(f"普通月卡 - {p['price']} USDT" if p["days"] == 30 else f"普通{p['days']}天 - {p['price']} USDT"),
             callback_data=f"buy:plan:{p['days']}:{p['price']}",
         )
     # OKPay 收款入口（配了商户号才显示）

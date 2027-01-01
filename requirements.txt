@@ -8,3 +8,4 @@ xlrd>=2.0.1
 requests>=2.31.0
 telethon>=1.36,<2.0
 segno>=1.6.1
+pillow>=10.0.0

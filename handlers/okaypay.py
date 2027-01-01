@@ -171,7 +171,7 @@ async def okpay_plans(cq: CallbackQuery):
     kb = InlineKeyboardBuilder()
     for p in plans:
         kb.button(
-            text=(f"普通月卡 - {p['price']} USDT" if p["days"] == 30 else f"{p['days']}天 - {p['price']} USDT"),
+            text=(f"普通月卡 - {p['price']} USDT" if p["days"] == 30 else f"普通{p['days']}天 - {p['price']} USDT"),
             callback_data=f"okpay:buy:{p['days']}:{p['price']}",
         )
     kb.button(text="VIP 月卡", callback_data="vip:quote:full")

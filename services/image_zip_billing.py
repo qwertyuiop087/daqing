@@ -18,7 +18,8 @@ USE_PREFIX = "image_zip_use:"
 RESERVATION_SECONDS = 2 * 60 * 60
 RECORD_TYPES = {"buy": "image_zip", "use": "image_zip_use", "adjust": "image_zip_adj"}
 DIRECT_PURCHASE = "image_zip_usdt"
-USAGE_NAMES = {"split": "图片拆包", "extract": "提取姓名和手机号", "batch": "图片 ZIP 分包"}
+USAGE_NAMES = {"split": "图片拆包", "extract": "提取姓名和手机号", "batch": "图片 ZIP 分包",
+               "letter": "律师函生成"}
 MAX_ADJUSTMENT = 100_000
 
 

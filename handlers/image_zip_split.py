@@ -21,7 +21,7 @@ from config import settings
 from database import SessionLocal, beijing_str, utcnow
 from services import image_zip_billing as billing, image_zip_payment, image_zip_split
 from services.file_ops import sanitize_filename
-from states import ImageZipSplitStates as States
+from states import ImageZipSplitStates as States, LetterStates
 from utils.helpers import cleanup_state, get_workdir, release_image_cache
 from utils.keyboards import cancel_kb
 
@@ -32,7 +32,7 @@ MB = 1024**2
 LOCAL_MAX_UPLOAD = 2 * 1024**3
 LOCAL_MAX_OUTPUT = 1000 * MB
 LOCAL_MAX_EXPANDED = 4 * 1024**3
-BUSY = {States.receiving.state, States.sending.state}
+BUSY = {States.receiving.state, States.sending.state, LetterStates.receiving.state, LetterStates.generating.state}
 
 
 def _keyboard(token=None, before=0, after=0):
@@ -62,6 +62,7 @@ def _category_keyboard():
         [InlineKeyboardButton(text="图片拆包", callback_data="imgzip:mode:split")],
         [InlineKeyboardButton(text="图片 ZIP 分包", callback_data="imgzip:mode:batch")],
         [InlineKeyboardButton(text="提取姓名手机号", callback_data="imgzip:mode:extract")],
+        [InlineKeyboardButton(text="律师函生成", callback_data="imgzip:letter:new")],
         [InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine"),
          InlineKeyboardButton(text="VIP 月卡", callback_data="vip:quote:full")],
         [InlineKeyboardButton(text="返回主菜单", callback_data="menu:home")],

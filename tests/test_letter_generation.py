@@ -1,0 +1,209 @@
+"""Regression coverage for the Telegram letter generator."""
+import asyncio
+import atexit
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_TEMP = tempfile.TemporaryDirectory()
+os.environ["DATABASE_URL"] = f"sqlite:///{(Path(_TEMP.name) / 'letter.db').as_posix()}"
+os.environ.pop("LETTER_SIGNING_CONFIG", None)
+
+from aiogram import Bot, Dispatcher
+from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.types import Update
+from openpyxl import Workbook
+from PIL import Image, ImageDraw
+
+import letter_service as letters
+from database import SessionLocal, User, engine, init_db
+from handlers import register_all_routers
+from handlers import image_letter
+from services import image_zip_billing as billing
+from utils.file_sessions import FileSessionCleanup
+
+atexit.register(engine.dispose)
+USER = 10187
+CARD = "0123456789012345678"
+ID = "12345619900101123X"
+PHONE = "13800000001"
+HEADER = ["银行卡", "姓名", "身份证", "金额", "手机号"]
+DATE = "2026 年 12 月 29 日"
+ROW = {"银行卡号": CARD, "姓名": "合成测试", "身份证号": ID, "借款本金": "3150.70", "手机号": PHONE}
+
+
+class TestLetterData(unittest.TestCase):
+    def test_text_identifiers_and_xlsx_numeric_rejection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            path = folder / "list.xlsx"
+            book = Workbook()
+            book.active.append(HEADER)
+            book.active.append([CARD, ROW["姓名"], ID, 3150.70, int(PHONE)])
+            book.save(path)
+            row, = letters.load_upload_rows(path)
+            self.assertEqual((row["银行卡号"], row["身份证号"]), (CARD, ID))
+            book.active["A2"] = int(CARD)
+            book.save(path)
+            with self.assertRaisesRegex(ValueError, "第 2 行.*文本") as error:
+                letters.load_upload_rows(path)
+            self.assertNotIn(CARD, str(error.exception))
+
+            txt = folder / "list.txt"
+            txt.write_text(f"{CARD} 合成测试 {ID} 3,150.70 {PHONE}", encoding="utf-16")
+            self.assertEqual(letters.load_upload_rows(txt), [ROW])
+            invalid = "1234561990010112345"
+            txt.write_text("\t".join(HEADER) + f"\n{CARD}\t合成测试\t{invalid}\t3150.70\t{PHONE}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "身份证号格式不对") as error:
+                letters.load_upload_rows(txt)
+            self.assertNotIn(invalid, str(error.exception))
+            txt.write_text(f"123456199001011234 合成测试 123456198001011234 3150.70 {PHONE}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "无法唯一识别"):
+                letters.load_upload_rows(txt)
+
+    def test_styles_roster_and_size_cap(self):
+        templates = letters.scan_templates()
+        self.assertEqual(len(templates), 4)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            for template in templates:
+                result, _ = letters.generate_zip([ROW, ROW], template, folder, "测试机构" * 24, DATE, [],
+                                                 order="phone_first")
+                self.assertIn("草稿", result.name)
+                with ZipFile(result) as archive:
+                    self.assertTrue(archive.namelist()[0].startswith("1_"))
+                    self.assertTrue(archive.namelist()[1].startswith("2_"))
+                    self.assertEqual(archive.read("名单.txt").decode().splitlines(), [f"{PHONE}\t合成测试"] * 2)
+                    with Image.open(io.BytesIO(archive.read(archive.namelist()[0]))) as png:
+                        png.verify()
+                result.unlink()
+            with self.assertRaisesRegex(ValueError, "超出发送大小"):
+                letters.generate_zip([ROW], templates[0], folder, "测试机构", DATE, [], dpi=110, max_output=1000)
+            self.assertFalse(list(folder.glob("*.zip")))
+
+    def test_signing_is_scoped_to_operator_creditor_and_exact_urls(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            config = folder / "signing.json"
+            stamp = Image.new("RGBA", (160, 160))
+            ImageDraw.Draw(stamp).rectangle((20, 20, 140, 140), outline=(225, 0, 180, 255), width=12)
+            stamp.save(folder / "local.png")
+            config.write_text(json.dumps({
+                "issuer": "合成出具单位", "creditor": "合成委托人", "allowed_user_ids": [USER],
+                "seal_png": "local.png", "contact_urls": ["https://example.org/contact"],
+            }, ensure_ascii=False), encoding="utf-8")
+            with patch.dict(os.environ, LETTER_SIGNING_CONFIG=str(config)):
+                tpl = letters.scan_templates()[0]
+                signed, summary = letters.generate_zip([ROW], tpl, folder, "合成委托人", DATE,
+                                                       ["example.org/contact"], user_id=USER, dpi=110)
+                self.assertIn("律师函", summary)
+                with ZipFile(signed) as archive:
+                    png = Image.open(io.BytesIO(archive.read(archive.namelist()[0])))
+                    crop = png.crop((650, 1070, 890, 1287))
+                    colors = {color for _, color in crop.getcolors(maxcolors=crop.width * crop.height)}
+                    self.assertIn((225, 0, 180), colors)
+                draft, summary = letters.generate_zip([ROW], tpl, folder, "合成委托人", DATE, [],
+                                                      user_id=USER + 1, dpi=110)
+                self.assertIn("草稿", draft.name)
+                with self.assertRaisesRegex(ValueError, "完全匹配"):
+                    letters.generate_zip([ROW], tpl, folder, "其它机构", DATE, ["example.org/contact"],
+                                         user_id=USER, dpi=110)
+
+
+class FakeBot(Bot):
+    def __init__(self):
+        super().__init__("123456:TEST-TOKEN")
+        self.messages, self.documents = [], []
+        self.downloads = 0
+        self.fail = False
+
+    async def __call__(self, method, request_timeout=None):
+        if isinstance(method, SendMessage):
+            self.messages.append(method)
+        elif isinstance(method, AnswerCallbackQuery):
+            await asyncio.sleep(.01)
+        return True
+
+    async def download(self, document, destination=None, **kwargs):
+        self.downloads += 1
+        Path(destination).write_text(",".join(HEADER) + f"\n{CARD},合成测试,{ID},3150.70,{PHONE}", encoding="utf-8")
+
+    async def send_document(self, chat_id, document, **kwargs):
+        if self.fail:
+            raise TimeoutError("test timeout")
+        with ZipFile(document.path) as archive:
+            self.documents.append((chat_id, archive.read("名单.txt").decode()))
+
+
+class TestLetterDispatcher(unittest.TestCase):
+    def test_duplicate_clicks_and_send_timeout(self):
+        init_db()
+        billing.account(USER, "", "Test")
+        with SessionLocal.begin() as session:
+            session.get(User, USER).image_zip_credits = 2
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(image_letter, "get_workdir", side_effect=lambda _: tempfile.mkdtemp(dir=folder)), \
+             patch.object(image_letter, "LETTER_DPI", 110):
+            asyncio.run(self._dispatch())
+
+    async def _dispatch(self):
+        bot, dp = FakeBot(), Dispatcher()
+        dp.update.outer_middleware(FileSessionCleanup(dp.fsm.storage, 7200, bot=bot))
+        register_all_routers(dp)
+        state = dp.fsm.get_context(bot=bot, chat_id=USER, user_id=USER)
+        user = {"id": USER, "is_bot": False, "first_name": "Test"}
+
+        async def feed(n, *, data=None, text=None, group=False):
+            body = {"message_id": n, "date": 0,
+                    "chat": {"id": -10001 if group else USER, "type": "group" if group else "private"}}
+            if data is not None:
+                payload = {"callback_query": {"id": str(n), "from": user, "chat_instance": "1", "data": data,
+                                              "message": {**body, "text": "menu"}}}
+            else:
+                content = ({"text": text} if text is not None else
+                           {"document": {"file_id": "csv", "file_unique_id": "csv", "file_name": "data.csv"}})
+                payload = {"message": {**body, "from": user, **content}}
+            await dp.feed_update(bot, Update.model_validate({"update_id": n, **payload}))
+
+        async def prepare(n):
+            await feed(n, data="imgzip:letter:new")
+            await feed(n + 1)
+            workdir = Path((await state.get_data())["workdir"])
+            self.assertFalse((workdir / "upload.csv").exists())
+            template = bot.messages[-1].reply_markup.inline_keyboard[0][0].callback_data
+            await feed(n + 2, data=template)
+            await feed(n + 3, text="测试 & 合成 <机构>")
+            self.assertIsNone(bot.messages[-1].parse_mode)
+            await feed(n + 4, text="2026-12-29")
+            await feed(n + 5, text="跳过")
+            return workdir, bot.messages[-1].reply_markup.inline_keyboard[0][0].callback_data
+
+        try:
+            await feed(1, data="imgzip:letter:new", group=True)
+            await feed(100, group=True)
+            self.assertEqual(bot.downloads, 0)
+            workdir, choice = await prepare(2)
+            await asyncio.gather(feed(8, data=choice), feed(9, data=choice))
+            await feed(10, data=choice)
+            self.assertEqual(bot.documents, [(USER, f"合成测试\t{PHONE}\n")])
+            self.assertEqual(billing.access(USER)[0], 1)
+            self.assertFalse(workdir.exists())
+            workdir, choice = await prepare(11)
+            bot.fail = True
+            await feed(17, data=choice)
+            self.assertEqual(billing.access(USER)[0], 1)
+            self.assertFalse(workdir.exists())
+            self.assertTrue(any("发送结果未确认" in method.text for method in bot.messages))
+        finally:
+            await bot.session.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

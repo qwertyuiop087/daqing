@@ -26,6 +26,18 @@ class ImageZipSplitStates(StatesGroup):
     sending = State()
 
 
+class LetterStates(StatesGroup):
+    """图片工具 → 律师函生成。"""
+    waiting_file = State()          # 等待上传名单（csv/xlsx/txt）
+    receiving = State()
+    choosing_template = State()     # 选择模板
+    waiting_creditor = State()      # 输入债权机构
+    waiting_date = State()          # 日期：今天 / 自定义
+    waiting_urls = State()          # 1~2 个网址，空格分隔
+    choosing_order = State()        # 名单.txt 姓名/手机号顺序
+    generating = State()            # 生成/发送中
+
+
 class CutByPhoneStates(StatesGroup):
     """号码拆包：按手机号在文件里的位置切成前段/后段。"""
     waiting_file = State()      # 等待上传名单

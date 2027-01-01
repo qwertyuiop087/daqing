@@ -17,6 +17,7 @@ from states import (
     DoubleRowStates,
     ExtractStates,
     ImageZipSplitStates,
+    LetterStates,
     MergeStates,
     PhoneCheckStates,
     PhoneSubtractStates,
@@ -34,7 +35,7 @@ FILE_STATES = frozenset(
     state
     for group in (
         AddAreaCodeStates, ClassifyStates, CutByPhoneStates, DedupStates,
-        DoubleRowStates, ExtractStates, ImageZipSplitStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
+        DoubleRowStates, ExtractStates, ImageZipSplitStates, LetterStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
         RenameStates, SortStates, SplitStates, VcfStates, XlsxStates, ZipStates,
     )
     for state in group.__all_states_names__
@@ -44,7 +45,7 @@ FILE_STATES = frozenset(
     AdminStates.imdb_apple_delete_confirm.state,
     AdminStates.imdb_apple_delete_running.state,
 ))
-IMAGE_STATES = frozenset(ImageZipSplitStates.__all_states_names__)
+IMAGE_STATES = frozenset(ImageZipSplitStates.__all_states_names__) | frozenset(LetterStates.__all_states_names__)
 IMAGE_IDLE_SECONDS = 8 * 60
 
 
@@ -101,17 +102,20 @@ class FileSessionCleanup(BaseMiddleware):
                 continue
             if workdir := record.data.get("workdir"):
                 workdirs.append(workdir)
-            if self.bot and record.state in IMAGE_STATES and (record.data.get("source") or record.data.get("paired_txt")):
-                notices.append(key)
+            if self.bot and record.state in IMAGE_STATES and (
+                record.data.get("source") or record.data.get("paired_txt") or record.data.get("rows_path")
+            ):
+                notices.append((key, record.state in LetterStates.__all_states_names__))
             # Remove the FSM data before yielding. New uploads get their own workdir.
             del self.storage.storage[key]
             expired += 1
         if workdirs:
             await asyncio.to_thread(_remove_workdirs, workdirs)
-        for key in notices:
+        for key, letter in notices:
             try:
                 await asyncio.wait_for(self.bot.send_message(
-                    key.chat_id, "图片工具已闲置 8 分钟，文件已清理，本次未扣次数。请重新打开「图片工具」、选择功能并上传 ZIP。",
+                    key.chat_id, "已闲置 8 分钟，文件已清理，本次未扣次数。"
+                    + ("请重新打开「律师函生成」并上传名单。" if letter else "请重新打开「图片工具」并上传 ZIP。"),
                     message_thread_id=key.thread_id,
                 ), timeout=5)
             except Exception:

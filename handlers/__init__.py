@@ -11,6 +11,7 @@ from handlers import (
     double_row,
     extract,
     image_credit_admin,
+    image_letter,
     image_zip_split,
     lottery,
     membership,
@@ -43,6 +44,7 @@ def register_all_routers(dp: Dispatcher) -> None:
     dp.include_router(cut_by_phone.router)
     dp.include_router(image_credit_admin.router)
     dp.include_router(image_zip_split.router)
+    dp.include_router(image_letter.router)
     dp.include_router(split.router)
     dp.include_router(zip_extract.router)
     dp.include_router(rename.router)
