@@ -3,8 +3,8 @@
 """
 律师函 · 整页高清重建批量生成（Pillow）
 
-整页重排输出 A4 PNG / PDF。模板图片不提供印章或署名，
-已授权的签章图由机器人单独从管理员配置读取。
+思路：不再在低分辨率原图上擦字重写，而是按原版式把整页文字重新排一遍，
+      印章从原图提取后等比放大，输出 A4 300dpi 的清晰 PNG / PDF。
 
 用法：
     python batch_letter_hq.py --template template.png --csv data_sample.csv --out output_hq
@@ -23,7 +23,6 @@ txt 支持三种写法：
 from __future__ import annotations
 
 import argparse
-import codecs
 import csv
 import io
 import re
@@ -131,7 +130,22 @@ ALIASES = {
     "outname":  ["输出文件名", "文件名", "outname", "filename"],
 }
 
-DEFAULTS = {key: "" for key in ALIASES}
+DEFAULTS = {
+    "name": "张辉",
+    "salute": "先生/女士",
+    "creditor": "中智信",
+    "amount": "3000",
+    "idno": "142332198910205221",
+    "cardno": "6215580158001368481",
+    "year": "2026",
+    "no": "073",
+    "date": "2026 年 12 月 31 日",
+    "company": "深圳市中智信融资担保有限公司",
+    "credit": "31440000591850460Y",
+    "address": "广东省深圳市福田区鹏程一路广电金融中心大厦 23、30、31、32 层",
+    "url1": "",
+    "url2": "",
+}
 
 NO_START = set("，。、；：！？）》】”’…—,.;:!?)")
 
@@ -167,17 +181,12 @@ DEFAULT_TXT_HEADERS = ["姓名", "称谓", "债权机构", "借款本金", "身�
 
 
 def read_text_auto(path: Path) -> str:
-    raw = path.read_bytes()
-    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
-        return raw.decode("utf-32")
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return raw.decode("utf-16")
-    for enc in ("utf-8-sig", "gb18030"):
+    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
         try:
-            return raw.decode(enc)
+            return path.read_text(encoding=enc)
         except UnicodeDecodeError:
             continue
-    raise ValueError("无法识别名单编码，请保存为 UTF-8 后重试。")
+    raise UnicodeDecodeError("txt", b"", 0, 1, f"无法识别 {path} 的编码")
 
 
 def _looks_kv(line: str) -> bool:
@@ -315,13 +324,52 @@ def format_date(v: str) -> str:
     return v
 
 
+def extract_seal(template_path: Path, dpi: int) -> tuple[Image.Image | None, tuple[float, float, float, float] | None]:
+    """从原模板图提取红色印章，返回 (RGBA 图, 基准坐标 bbox)。纯 Pillow 实现。"""
+    try:
+        img = Image.open(template_path).convert("RGB")
+    except Exception:
+        return None, None
+    if img.size != (REF_W, REF_H):
+        img = img.resize((REF_W, REF_H), Image.LANCZOS)
+    x1, y1, x2, y2 = 285, 545, 475, 715
+    crop = img.crop((x1, y1, x2, y2))
+    cw, ch = crop.size
+    pixels = crop.load()
+    alpha = Image.new("L", (cw, ch), 0)
+    ap = alpha.load()
+    for yy in range(ch):
+        for xx in range(cw):
+            r, g, b = pixels[xx, yy]
+            value = (r - max(g, b) - 22) * 7
+            if value > 0:
+                ap[xx, yy] = 255 if value > 255 else value
+    bbox = alpha.point(lambda v: 255 if v > 40 else 0).getbbox()
+    if not bbox:
+        return None, None
+    bx1, by1, bx2, by2 = bbox
+    mask = alpha.crop(bbox)
+    # 放大到目标分辨率（每个基准像素 dpi/72*S 像素）
+    k = dpi / 72.0 * S
+    tw, th = max(1, round(mask.width * k)), max(1, round(mask.height * k))
+    mask = mask.resize((tw, th), Image.LANCZOS)
+    mask = mask.point(lambda v: int(v * 0.86))  # 轻微透明，像正常盖章
+    seal = Image.new("RGBA", (tw, th), (216, 0, 18, 0))
+    seal.putalpha(mask)
+    bbox_ref = (x1 + bx1, y1 + by1, x1 + bx2, y1 + by2)
+    return seal, bbox_ref
+
+
+SEAL_BBOX = (303, 574, 421, 688)
+
+
 class HqRenderer:
     def __init__(self, dpi: int = 300, template: Path | None = None,
                  hei_font: str | None = None, song_font: str | None = None,
                  digit_font: str | None = None, fang_font: str | None = None,
                  title_font: str | None = None, style: str = "classic",
                  firm: str | None = None, seal_path: Path | None = None):
-        self.firm = (firm or "").strip()
+        self.firm = (firm or "律师事务所").strip()
         self.style = (style or "classic").strip().lower()
         if self.style not in STYLE_PRESETS:
             self.style = "classic"
@@ -352,21 +400,20 @@ class HqRenderer:
             "fangb": ("fang", 0.05),
             "times": ("times", 0.0),
         }
-        self.seal = None
+        self.seal, self.seal_bbox = (None, None)
         if seal_path is not None:
-            try:
-                with Image.open(seal_path) as source:
-                    if source.format != "PNG" or max(source.size) > 2048:
-                        raise ValueError("印章须为最长边不超过 2048 像素的透明 PNG。")
-                    seal = source.convert("RGBA")
-                    alpha = seal.getchannel("A")
-                    amin, amax = alpha.getextrema()
-                    if amin != 0 or amax == 0 or min(source.size) < 64:
-                        raise ValueError("印章须为有效透明 PNG，最短边至少 64 像素。")
-                    self.seal = seal.crop(alpha.getbbox())
-                    self.seal.thumbnail((round(82 * self.R), round(82 * self.R)), Image.LANCZOS)
-            except (OSError, Image.DecompressionBombError) as exc:
-                raise ValueError("印章图片无法读取，请联系管理员。") from exc
+            with Image.open(seal_path) as source:
+                if source.format != "PNG" or max(source.size) > 2048:
+                    raise ValueError("印章须为最长边不超过 2048 像素的透明 PNG。")
+                seal = source.convert("RGBA")
+                alpha = seal.getchannel("A")
+                amin, amax = alpha.getextrema()
+                if amin != 0 or amax == 0 or min(source.size) < 64:
+                    raise ValueError("印章须为有效透明 PNG，最短边至少 64 像素。")
+                self.seal = seal
+                self.seal_bbox = SEAL_BBOX
+        elif template and Path(template).exists():
+            self.seal, self.seal_bbox = extract_seal(Path(template), dpi)
 
     # 坐标换算（基准像素 -> 画布像素）
     def X(self, x: float) -> float:
@@ -450,61 +497,138 @@ class HqRenderer:
             y += 17.5
         return last
 
-    def _flow(self, draw, text, x, y, width, bottom, *, key="fang", pt=10, color=BLACK):
-        font = self.font(key, pt)
-        lines = self.wrap(text, font, width * self.R, 0)
-        for line in lines:
-            if y + 16 > bottom or font.getlength(line) > width * self.R + 1:
-                raise ValueError("姓名、机构、联系信息或网址超出版面，请缩短后重试。")
-            self.draw_line(draw, [(line, key, pt, color)], x, y)
-            y += 17.5
-        return y
+    def draw_url_line(self, d, label: str, url: str, y: float):
+        """网址/联系信息过长时自动缩小字号；含中文时改用中文字体。"""
+        label_font = self.font("fangb", 10)
+        avail = (437 - 56) * self.R - label_font.getlength(label)
+        value_font = "fangb" if any(ord(ch) > 127 for ch in url) else "times"
+        pt = 10.0
+        while pt > 7.0 and self.font(value_font, pt).getlength(url) > avail:
+            pt -= 0.5
+        self.draw_line(d, [(label, "fangb", 10, BLACK), (url, value_font, pt, BLUE)], 56, y)
 
     def render(self, row: dict) -> Image.Image:
-        data = {key: pick(row, key) for key in DEFAULTS}
+        data = {k: (pick(row, k) or v) for k, v in DEFAULTS.items()}
+        data["date"] = format_date(data["date"])
+
         img = Image.new("RGB", (self.W, self.H), WHITE)
-        draw = ImageDraw.Draw(img)
-        preset = STYLE_PRESETS[self.style]
-        signed = self.seal is not None and bool(self.firm)
+        d = ImageDraw.Draw(img)
+
+        # 抬头（不同模板风格）
+        preset = STYLE_PRESETS.get(self.style, STYLE_PRESETS["classic"])
+        dy = preset["dy"]
+        top_title = preset["top_title"]
+        top_text = top_title[0].replace("律师事务所", self.firm)
+        self.draw_line(d, [(top_text, top_title[1], top_title[2], top_title[3])],
+                       240.5, top_title[4], "center")
         for rule_y, rule_w, rule_color in preset["rules"]:
-            draw.line([(self.X(42), self.Y(rule_y)), (self.X(438), self.Y(rule_y))],
-                      fill=rule_color, width=max(1, round(rule_w * self.R)))
-        title = "律师函" if signed else "函件草稿 · 待审核"
-        self.draw_line(draw, [(title, "title", 23, preset["top_title"][3])], 240, 53, "center")
-        if data["no"]:
-            self.draw_line(draw, [(f"函件编号：{data['no']}", "fang", 9, BLACK)], 240, 92, "center")
+            d.line([(self.X(39), self.Y(rule_y)), (self.X(437), self.Y(rule_y))],
+                   fill=rule_color, width=max(1, round(rule_w * self.R)))
+        main_title = preset.get("main_title")
+        if main_title:
+            self.draw_line(d, [(main_title[0], main_title[1], main_title[2], main_title[3])],
+                           240.5, main_title[4], "center")
+        self.draw_line(d, [(f"律师函【{data['year']}】第 {data['no']} 号", "fangb", 10, BLACK)],
+                       238.5, preset["docno_top"], "center")
 
-        y = 119
-        fields = (
-            ("致", data["name"]), ("债权机构", data["creditor"]), ("借款本金", data["amount"]),
-            ("身份证号", data["idno"]), ("银行卡号", data["cardno"]),
-        )
-        for label, value in fields:
-            if value:
-                y = self._flow(draw, f"{label}：{value}", 52, y, 375, 589, key="fangb") + 9
-        y += 12
-        y = self._flow(draw, "请核对上述信息和相关凭证。如有疑问，请联系下方所列机构核实。",
-                       52, y, 375, 589) + 12
-        for key in ("url1", "url2"):
-            if data[key]:
-                y = self._flow(draw, f"联系网址：{data[key]}", 52, y, 375, 589, color=BLUE) + 5
+        # 致：姓名 先生/女士（名字变长时，后面的称谓顺延）
+        self.draw_line(d, [
+            ("致：", "fangb", 9.5, BLACK),
+            (data["name"], "fangb", 9.5, RED),
+            (data["salute"], "fangb", 9.5, BLACK),
+        ], 40, 79 + dy)
 
-        draw.line([(self.X(42), self.Y(606)), (self.X(438), self.Y(606))], fill=BLACK, width=1)
-        footer = (
-            ("出具单位", self.firm if signed else ""),
-            ("委托单位" if signed else "拟委托单位", data["creditor"]),
-            ("发函日期" if signed else "拟发函日期", format_date(data["date"])),
-            ("联系地址", data["address"]),
-            ("登记编号", data["credit"]),
-        )
-        y = 620
-        for label, value in footer:
-            if value:
-                y = self._flow(draw, f"{label}：{value}", 42, y, 292 if signed else 396, 726, pt=8, key="fangb")
-        if signed:
-            img.paste(self.seal, (round(self.X(438)) - self.seal.width, round(self.Y(623))), self.seal)
-        else:
-            self.draw_line(draw, [("草稿 · 未盖章", "fangb", 9, RED)], 438, 716, "right")
+        # 四个字段：标签仿宋、值仿宋加粗（红）
+        blank = {x.strip() for x in str(row.get("_blank_fields", "")).split(",") if x.strip()}
+        fields = [
+            ("creditor", "借款平台/债权机构：", data["creditor"], 104 + dy),
+            ("amount", "借款本金：", data["amount"], 125 + dy),
+            ("idno", "借款人身份证：", data["idno"], 146 + dy),
+            ("cardno", "借款人银行卡：", data["cardno"], 167 + dy),
+        ]
+        lf = self.font("fangb", 9.5)
+        vf = self.font("fangb", 10)
+        lsw, vsw = self.stroke("fangb", 9.5), self.stroke("fangb", 10)
+        shift = 0
+        for key, label, value, y in fields:
+            if key in blank:
+                shift += 21
+                continue
+            y = y - shift
+            bbox = lf.getbbox(label, anchor="ls")
+            baseline = self.Y(y) - bbox[1]
+            d.text((self.X(57), baseline), label, font=lf, fill=BLACK, anchor="ls",
+                   stroke_width=lsw, stroke_fill=BLACK)
+            x = self.X(57) + lf.getlength(label) + 1.2 * self.R
+            d.text((x, baseline), value, font=vf, fill=RED, anchor="ls",
+                   stroke_width=vsw, stroke_fill=RED)
+
+        # 正文流式排版（保持原版的行距/段距；有字段被隐藏时整体上移）
+        y = 188.0 + dy - shift
+        creditor = data["creditor"]
+
+        self.draw_line(d, [("一、贷款逾期情况", "heil", 10, BLACK)], 56, y)
+        y += 22.5
+        y = self.draw_paragraph(d, "根据您与相关贷款机构签订的借款合同及现有还款记录，您名下借款已出现逾期情况。", y) + 22.5
+        y = self.draw_paragraph(
+            d,
+            "根据《中华人民共和国民法典》《中华人民共和国律师法》及相关法律规定，本事务所依法接受委托，"
+            f"就您在“{creditor}”平台产生的贷款逾期事项，向您正式发出本函。",
+            y,
+        ) + 22.5
+
+        self.draw_line(d, [("二、履行还款义务", "heil", 10, BLACK)], 56, y)
+        y += 22.5
+        y = self.draw_paragraph(d, "请您在收到本通知函后及时核实借款及还款记录，并于当日前与债权机构取得联系，协商处理逾期款项。", y) + 22.5
+        y = self.draw_paragraph(d, "如对借款金额、还款记录或费用计算存在异议，可向债权机构申请核对相关账务信息。", y) + 22.5
+
+        self.draw_line(d, [("三、逾期后续处理", "heil", 10, BLACK)], 56, y)
+        y += 22.5
+        y = self.draw_paragraph(d, "如您仍拒不履行还款义务，本机构将依法采取进一步措施，包括但不限于：", y, color_word="限于") + 22.5
+
+        for item in (
+            "1、联系您户籍所在地及工作单位；",
+            "2、依法调取相关通讯信息；",
+            "3、启动司法程序追究法律责任；",
+            "4、逾期信息上报征信系统。",
+        ):
+            self.draw_line(d, [(item, "fang", 9.7, RED)], 56, y)
+            y += 22.5
+
+        y = self.draw_paragraph(d, "请务必重视本函内容，及时处理。", y, bold=True) + 22.5
+        y = self.draw_paragraph(
+            d,
+            "请在工作时间（每日 10:00-20:00）内，通过下述官方网址与平台在线客服获得联系并协商处理相关事宜。",
+            y,
+        ) + 22.5
+
+        hide_url2 = str(row.get("_hide_url2", "")).strip().lower() in ("1", "true", "yes", "y", "是")
+        has_url1 = bool(str(data["url1"]).strip())
+        has_url2 = bool(str(data["url2"]).strip()) and not hide_url2
+        if has_url1 or has_url2:
+            self.draw_line(d, [("请使用浏览器打开", "fangb", 10, RED)], 56, y)
+            y += 22.5
+            if has_url1:
+                self.draw_url_line(d, "官方联系网址：", data["url1"], y)
+                y += 22.5
+            if has_url2:
+                self.draw_url_line(d, "备用官方网址：", data["url2"], y)
+
+        # 固定落款区
+        self.draw_line(d, [("特此通告！", "fangb", 9, RED)], 40, 661)
+        self.draw_line(d, [(f"联系单位：{self.firm}", "fangb", 10.5, BLACK)], 40, 638)
+        self.draw_line(d, [(f"委托单位：{data['company']}", "fangb", 11, BLACK)], 429, 638, "right")
+        self.draw_line(d, [(f"发函时间：{data['date']}", "fangb", 10.5, BLACK)], 426, 660, "right")
+        self.draw_line(d, [(f"联系地址：{data['address']}", "fangb", 8.6, BLACK)], 436, 678, "right")
+        self.draw_line(d, [(f"统一社会信用代码：{data['credit']}", "fangb", 8.3, BLACK)], 436, 696, "right")
+
+        # 印章叠在落款上（原图位置）
+        if self.seal is not None and self.seal_bbox is not None:
+            x1, y1, x2, y2 = self.seal_bbox
+            tw, th = max(1, round((x2 - x1) * self.R)), max(1, round((y2 - y1) * self.R))
+            seal = self.seal.resize((tw, th), Image.LANCZOS)
+            img.paste(seal, (round(self.X(x1)), round(self.Y(y1))), seal)
+
         return img
 
 

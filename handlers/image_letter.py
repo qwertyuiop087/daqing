@@ -134,8 +134,8 @@ def _date_text(d: date) -> str:
 def _urls_prompt(date_text: str) -> str:
     return (
         f"发函日期：{date_text}\n"
-        "请输入联系网址，最多两个，用空格隔开。例如 example.com 或 https://example.com/contact。\n"
-        "无需网址可回复“跳过”。"
+        "请输入联系网址或联系信息，最多两个，用空格隔开；内容不限，直接发送即可。\n"
+        "无需填写可回复“跳过”。"
     )
 
 
@@ -164,7 +164,7 @@ async def start_letter(cq: CallbackQuery, state: FSMContext):
         "名单必须包含：银行卡、姓名、身份证、金额、手机号（五列缺一不可）。\n"
         "缺少字段或有多余列会提示你修改后重新上传。\n"
         "没有表头也可以。Excel 的身份证号和银行卡号须从原始数据按文本导入。\n"
-        "默认生成未盖章草稿，大批量结果会按包陆续发送。\n"
+        "生成带律所抬头、联系单位、地址、信用代码和盖章的律师函；大批量结果会按包陆续发送。\n"
         "图片会员不限次数，使用已有次数时整批扣 1 次。",
         reply_markup=cancel_kb(),
     )
@@ -359,14 +359,8 @@ async def letter_urls_text(message: Message, state: FSMContext, bot: Bot):
         urls: list[str] = []
     else:
         tokens = [t for t in re.split(r"\s+", text) if t]
-        if len(tokens) > 2:
-            await message.answer("最多两个网址，请用空格隔开重新发送。")
-            return
-        try:
-            urls = letter_service.validate_contact_urls(tokens)
-        except ValueError as exc:
-            await message.answer(str(exc), parse_mode=None)
-            return
+        urls = [" ".join(tokens)] if len(tokens) > 2 else tokens
+        urls = letter_service.validate_contact_urls(urls)
     await _ask_order(message, state, urls)
 
 

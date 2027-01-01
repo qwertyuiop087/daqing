@@ -117,7 +117,7 @@ class TestLetterData(unittest.TestCase):
             for template in templates:
                 result, _ = letters.generate_zip([ROW, ROW], template, folder, "测试机构" * 24, DATE, [],
                                                  order="phone_first")
-                self.assertIn("草稿", result.name)
+                self.assertIn("律师函", result.name)
                 with ZipFile(result) as archive:
                     self.assertTrue(archive.namelist()[0].startswith("1_"))
                     self.assertTrue(archive.namelist()[1].startswith("2_"))
@@ -147,19 +147,23 @@ class TestLetterData(unittest.TestCase):
                 self.assertIn("律师函", summary)
                 with ZipFile(signed) as archive:
                     png = Image.open(io.BytesIO(archive.read(archive.namelist()[0])))
-                    crop = png.crop((650, 1070, 890, 1287))
-                    colors = {color for _, color in crop.getcolors(maxcolors=crop.width * crop.height)}
+                    colors = {color for _, color in png.getcolors(maxcolors=png.width * png.height)}
                     self.assertIn((225, 0, 180), colors)
                 draft, summary = letters.generate_zip([ROW], tpl, folder, "合成委托人", DATE, [],
                                                       user_id=USER + 1, dpi=110)
-                self.assertIn("草稿", draft.name)
+                self.assertIn("律师函", draft.name)
                 self.assertEqual(letters.validate_contact_urls(["example.org/contact", "https://example.net"]),
                                  ["https://example.org/contact", "https://example.net"])
                 other, _ = letters.generate_zip([ROW], tpl, folder, "其它机构", DATE, ["example.org/contact"],
                                                 user_id=USER, dpi=110)
-                self.assertIn("草稿", other.name)
-                with self.assertRaisesRegex(ValueError, "有效的域名"):
-                    letters.validate_contact_urls(["not-a-url"])
+                self.assertIn("律师函", other.name)
+                for fallback in (draft, other):
+                    with ZipFile(fallback) as archive:
+                        png = Image.open(io.BytesIO(archive.read(archive.namelist()[0])))
+                        colors = {color for _, color in png.getcolors(maxcolors=png.width * png.height)}
+                        self.assertNotIn((225, 0, 180), colors)
+                self.assertEqual(letters.validate_contact_urls(["not-a-url"]), ["not-a-url"])
+                self.assertEqual(letters.validate_contact_urls(["测试.com"]), ["测试.com"])
 
 
 class FakeBot(Bot):

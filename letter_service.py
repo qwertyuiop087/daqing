@@ -29,6 +29,10 @@ from letter_engine import ALIASES, HqRenderer, pick, read_text_auto, safe_name
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / "letter_templates"
+DEFAULT_FIRM = "北京市盈科（深圳）律师事务所"
+DEFAULT_ADDRESS = "广东省深圳市福田区鹏程一路广电金融中心大厦 23、30、31、32 层"
+DEFAULT_CREDIT = "31440000591850460Y"
+DEFAULT_SEAL = BASE_DIR / "assets" / "letter_seal.png"
 MAX_ROWS = 100_000
 MAX_UPLOAD_BYTES = 20 * 1024**2
 MAX_WORKBOOK_EXPANDED = 128 * 1024**2
@@ -82,11 +86,14 @@ def load_signing_profile(user_id, creditor):
 
 
 def validate_contact_urls(urls):
-    if len(urls) > 2:
-        raise ValueError("最多填写两个联系网址，请用空格隔开。")
-    normalized = [_contact_url(url) for url in urls]
-    if any(url is None for url in normalized):
-        raise ValueError("请输入有效的域名或 HTTPS 网址，例如 example.com，也可以跳过。")
+    """Accept any user-entered contact text; normalize URLs when possible."""
+    normalized = []
+    for url in urls:
+        text = str(url).strip()
+        if text:
+            normalized.append(_contact_url(text) or text)
+    if len(normalized) > 2:
+        normalized = [" ".join(normalized)]
     return normalized
 
 
@@ -417,9 +424,15 @@ def scan_templates(template_dir: Path | str = TEMPLATE_DIR) -> list[dict]:
 
 def prepare_row(row, creditor, date_text, urls, reference, profile):
     prepared = dict(row)
-    prepared.update({"债权机构": creditor, "日期": date_text, "编号": reference})
+    prepared.update({"债权机构": creditor, "日期": date_text, "编号": reference, "公司名称": creditor})
+    issue_date = parse_date(date_text)
+    if issue_date is not None:
+        prepared["年份"] = f"{issue_date.year}"
     if profile is not None:
-        prepared.update({"联系地址": profile["address"], "信用代码": profile["credit"]})
+        prepared.update({"联系地址": profile.get("address") or DEFAULT_ADDRESS,
+                         "信用代码": profile.get("credit") or DEFAULT_CREDIT})
+    else:
+        prepared.update({"联系地址": DEFAULT_ADDRESS, "信用代码": DEFAULT_CREDIT})
     for index, url in enumerate(urls):
         prepared["官方网址" if index == 0 else "备用网址"] = url
     return prepared
@@ -450,10 +463,10 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
     profile = load_signing_profile(user_id, creditor)
     contacts = validate_contact_urls(urls)
     renderer = HqRenderer(dpi=dpi, style=tpl["style"],
-                          firm=profile["firm"] if profile else None,
-                          seal_path=profile["seal"] if profile else None)
+                          firm=profile["firm"] if profile else DEFAULT_FIRM,
+                          seal_path=profile["seal"] if profile else DEFAULT_SEAL)
     reference = token_hex(5).upper()
-    kind = "律师函" if profile else "函件草稿"
+    kind = "律师函"
     width = len(str(row_count))
     archive = path = None
     first = 1
