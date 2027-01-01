@@ -8,7 +8,7 @@
   * 无表头：按内容自动识别（16-19 位银行卡、18/15 位身份证、11 位手机号、数字金额、姓名）
   * 出现其它列/字段：抛 ValueError，提示删除后重新上传
 - 模板目录：letter_templates/（图片；同名 .json 可覆盖落款默认值）
-- 输出：zip（PNG + 名单.txt，名单.txt 只含 姓名/手机号，顺序可选）
+- 输出：zip（PNG + 名单 TXT，名单 TXT 只含 姓名/手机号，顺序可选；文件名可自定义，分包时每包各一份）
 """
 from __future__ import annotations
 
@@ -95,6 +95,18 @@ def validate_contact_urls(urls):
     if len(normalized) > 2:
         normalized = [" ".join(normalized)]
     return normalized
+
+
+def clean_batch_name(value, default="律师函"):
+    name = str(value or "").strip()
+    if name.lower() in ("", "默认", "default", "skip", "跳过", "不填"):
+        name = default
+    name = safe_name(name, default)
+    for ext in (".zip", ".txt", ".pdf"):
+        if name.lower().endswith(ext):
+            name = name[:-len(ext)]
+    name = name.strip(" .")[:60].strip()
+    return name or default
 
 
 def parse_date(text: str) -> date | None:
@@ -444,6 +456,8 @@ class LetterPart:
     first: int
     last: int
     summary: str
+    roster_name: str = ""
+    roster: bytes = b""
 
 
 def _entry_size(name, content_size):
@@ -451,8 +465,8 @@ def _entry_size(name, content_size):
 
 
 def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, dpi=200, order="name_first",
-                      *, user_id=None, max_output=MAX_ZIP_OUTPUT, cancelled=lambda: False,
-                      progress=lambda count: None, split=True):
+                      batch_name="律师函", *, user_id=None, max_output=MAX_ZIP_OUTPUT,
+                      cancelled=lambda: False, progress=lambda count: None, split=True):
     """Keep one result ZIP on disk and keep at most one pending PNG in memory."""
     if not 1 <= row_count <= MAX_ROWS:
         raise ValueError(f"每批须包含 1–{MAX_ROWS:,} 条名单。")
@@ -467,24 +481,27 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
                           seal_path=profile["seal"] if profile else DEFAULT_SEAL)
     reference = token_hex(5).upper()
     kind = "律师函"
+    base = clean_batch_name(batch_name)
     width = len(str(row_count))
     archive = path = None
     first = 1
     written = 0
     part_number = 0
-    roster_name = "名单.txt"
-    zip_overhead = zipfile.sizeEndCentDir + _entry_size(roster_name, 0)
+    roster_hint = f"{base}-0000.txt" if split else f"{base}.txt"
+    zip_overhead = zipfile.sizeEndCentDir + _entry_size(roster_hint, 0)
     content_size = zip_overhead
     roster = bytearray()
 
     def finish(last):
         nonlocal archive, path
+        suffix = f"-{part_number:03d}" if split else ""
+        roster_name = f"{base}{suffix}.txt"
         archive.writestr(roster_name, roster)
         archive.close()
         archive = None
         summary = (f"定制图 · {kind} · 第 {part_number:,} 包\n第 {first:,}–{last:,} 条，共 {row_count:,} 条\n"
-                   f"版式：{tpl['label']}｜名单包含本包对应记录")
-        completed = LetterPart(path, first, last, summary)
+                   f"版式：{tpl['label']}｜名单：{roster_name}")
+        completed = LetterPart(path, first, last, summary, roster_name, bytes(roster))
         path = None
         return completed
 
@@ -512,7 +529,7 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
             if archive is None:
                 part_number += 1
                 suffix = f"-{part_number:03d}" if split else ""
-                path = Path(workdir) / f"{kind}_{reference}{suffix}.zip"
+                path = Path(workdir) / f"{base}{suffix}.zip"
                 archive = zipfile.ZipFile(path, "x", compression=zipfile.ZIP_STORED, allowZip64=False)
             archive.writestr(filename, content)
             roster.extend(line)

@@ -77,7 +77,7 @@ class TestLetterData(unittest.TestCase):
                 self.assertEqual(list(folder.glob("*.zip")), [part.path])
                 with ZipFile(part.path) as archive:
                     self.assertTrue(archive.namelist()[0].startswith(f"{number}_"))
-                    self.assertEqual(archive.read("名单.txt").decode(), f"{row['手机号']}\t{row['姓名']}\n")
+                    self.assertEqual(archive.read(part.roster_name).decode(), f"{row['手机号']}\t{row['姓名']}\n")
                 part.path.unlink()
             self.assertIsNone(next(parts, None))
 
@@ -121,7 +121,8 @@ class TestLetterData(unittest.TestCase):
                 with ZipFile(result) as archive:
                     self.assertTrue(archive.namelist()[0].startswith("1_"))
                     self.assertTrue(archive.namelist()[1].startswith("2_"))
-                    self.assertEqual(archive.read("名单.txt").decode().splitlines(), [f"{PHONE}\t合成测试"] * 2)
+                    txt_name = [name for name in archive.namelist() if name.endswith(".txt")][0]
+                    self.assertEqual(archive.read(txt_name).decode().splitlines(), [f"{PHONE}\t合成测试"] * 2)
                     with Image.open(io.BytesIO(archive.read(archive.namelist()[0]))) as png:
                         png.verify()
                 result.unlink()
@@ -190,8 +191,11 @@ class FakeBot(Bot):
     async def send_document(self, chat_id, document, **kwargs):
         if self.fail:
             raise TimeoutError("test timeout")
+        if Path(document.path).suffix.lower() != ".zip":
+            return
         with ZipFile(document.path) as archive:
-            self.documents.append((chat_id, archive.read("名单.txt").decode()))
+            txt_name = [name for name in archive.namelist() if name.endswith(".txt")][0]
+            self.documents.append((chat_id, archive.read(txt_name).decode()))
 
 
 class TestLetterDispatcher(unittest.TestCase):
@@ -283,13 +287,14 @@ class TestLetterDispatcher(unittest.TestCase):
             self.assertEqual(bot.downloads, 0)
             workdir, choice = await prepare(2)
             await asyncio.gather(feed(8, data=choice), feed(9, data=choice))
-            await feed(10, data=choice)
+            await feed(10, text="测试批次")
             self.assertEqual(bot.documents, [(USER, f"合成测试\t{PHONE}\n")] * 2)
             self.assertEqual(billing.access(USER)[0], 1)
             self.assertFalse(workdir.exists())
             workdir, choice = await prepare(11)
             bot.fail = True
-            await feed(17, data=choice)
+            await feed(16, data=choice)
+            await feed(17, text="默认")
             self.assertEqual(billing.access(USER)[0], 1)
             self.assertFalse(workdir.exists())
             self.assertTrue(any("发送结果未确认" in method.text for method in bot.messages))

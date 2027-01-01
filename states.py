@@ -36,6 +36,7 @@ class LetterStates(StatesGroup):
     waiting_date = State()          # 日期：今天 / 自定义
     waiting_urls = State()          # 1~2 个网址，空格分隔
     choosing_order = State()        # 名单.txt 姓名/手机号顺序
+    waiting_name = State()          # 输入压缩包和名单的自定义名称
     generating = State()            # 生成/发送中
 
 

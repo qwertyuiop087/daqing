@@ -114,7 +114,7 @@ async def _ask_order(message: Message, state: FSMContext, urls: list[str]):
     token = token_hex(8)
     await state.update_data(urls=urls, order_token=token)
     await state.set_state(LetterStates.choosing_order)
-    await message.answer("请选择名单.txt 的姓名和手机号列顺序：", reply_markup=_order_keyboard(token))
+    await message.answer("请选择名单里姓名和手机号的顺序：", reply_markup=_order_keyboard(token))
 
 
 async def _can_use(user_id: int) -> bool:
@@ -164,6 +164,7 @@ async def start_letter(cq: CallbackQuery, state: FSMContext):
         "名单必须包含：银行卡、姓名、身份证、金额、手机号（五列缺一不可）。\n"
         "缺少字段或有多余列会提示你修改后重新上传。\n"
         "没有表头也可以。Excel 的身份证号和银行卡号须从原始数据按文本导入。\n"
+        "生成前可选择姓名/手机号顺序并输入自定义名称（用于压缩包和名单文件名）。\n"
         "生成带律所抬头、联系单位、地址、信用代码和盖章的律师函；大批量结果会按包陆续发送。\n"
         "图片会员不限次数，使用已有次数时整批扣 1 次。",
         reply_markup=cancel_kb(),
@@ -331,7 +332,7 @@ async def letter_urls_skip(cq: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data.regexp(r"^letter:order:[a-f0-9]{16}:(name|phone)$"))
-async def letter_order(cq: CallbackQuery, state: FSMContext, bot: Bot):
+async def letter_order(cq: CallbackQuery, state: FSMContext):
     if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
         await cq.answer("请在机器人私聊中使用。", show_alert=True)
         return
@@ -342,14 +343,37 @@ async def letter_order(cq: CallbackQuery, state: FSMContext, bot: Bot):
         await cq.answer("该任务正在处理或已结束。", show_alert=True)
         return
     # MemoryStorage updates synchronously here, before the first network await.
-    await state.set_state(LetterStates.generating)
-    await state.update_data(order_token=None)
+    await state.update_data(order_token=None,
+                            order="phone_first" if choice == "phone" else "name_first")
+    await state.set_state(LetterStates.waiting_name)
     try:
         await cq.answer()
     except TelegramAPIError:
         logger.warning("Could not acknowledge letter callback")
-    await _generate_job(cq.message, cq.from_user.id, state, bot,
-                        "phone_first" if choice == "phone" else "name_first", data)
+    await cq.message.answer(
+        "请输入自定义名称（用于压缩包和名单文件名），例如：大晴。\n"
+        "直接发送名称即可，回复“默认”使用“律师函”。",
+        reply_markup=cancel_kb(),
+    )
+
+
+@router.message(LetterStates.waiting_name, F.text, ~F.text.startswith("/"))
+async def letter_batch_name(message: Message, state: FSMContext, bot: Bot):
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    workdir = data.get("workdir")
+    if not workdir or not await _is_active(state, workdir, LetterStates.waiting_name):
+        await message.answer("该任务已经结束，请重新开始。", parse_mode=None)
+        return
+    if not text:
+        await message.answer("名称不能为空，请重新发送，或回复“默认”。", reply_markup=cancel_kb())
+        return
+    order = data.get("order") or "name_first"
+    batch_name = letter_service.clean_batch_name(text)
+    await state.update_data(batch_name=batch_name, order=None)
+    await state.set_state(LetterStates.generating)
+    data = await state.get_data()
+    await _generate_job(message, message.from_user.id, state, bot, order, data)
 
 
 @router.message(LetterStates.waiting_urls, F.text, ~F.text.startswith("/"))
@@ -408,6 +432,25 @@ async def _letter_progress(status, state, workdir, stats, total, stopped):
             pass
 
 
+async def _send_part_roster(bot, user_id, part, workdir):
+    if not part.roster_name:
+        return
+    path = Path(workdir) / part.roster_name
+    try:
+        path.write_bytes(part.roster)
+        await asyncio.wait_for(bot.send_document(
+            chat_id=user_id, document=FSInputFile(path, filename=part.roster_name),
+            caption=f"名单 · 第 {part.first}–{part.last} 条",
+            parse_mode=None, request_timeout=900,
+        ), 930)
+    except (TimeoutError, TelegramNetworkError):
+        logger.warning("Could not send part roster")
+    except Exception:
+        logger.exception("Could not send part roster")
+    finally:
+        path.unlink(missing_ok=True)
+
+
 async def _send_letter_part(bot, user_id, part, state, workdir):
     for attempt in range(3):
         if not await _is_active(state, workdir, LetterStates.generating):
@@ -417,6 +460,7 @@ async def _send_letter_part(bot, user_id, part, state, workdir):
                 chat_id=user_id, document=FSInputFile(part.path, filename=part.path.name),
                 caption=part.summary, parse_mode=None, request_timeout=900,
             ), 930)
+            await _send_part_roster(bot, user_id, part, workdir)
             return True
         except TelegramRetryAfter as exc:
             if attempt == 2:
@@ -442,9 +486,11 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
         billing.track_active_use(reservation)
         rows = _iter_saved_rows(Path(data["rows_path"]))
         max_output = 250 * 1024**2 if settings.TELEGRAM_LOCAL_API_URL else letter_service.MAX_ZIP_OUTPUT
+        batch_name = data.get("batch_name") or "律师函"
         parts = letter_service.iter_letter_parts(
             rows, total, data["template"], Path(workdir), data.get("creditor", ""), data.get("date_text", ""),
-            data.get("urls", []), dpi=LETTER_DPI, order=order, user_id=user_id, max_output=max_output,
+            data.get("urls", []), dpi=LETTER_DPI, order=order, batch_name=batch_name,
+            user_id=user_id, max_output=max_output,
             cancelled=lambda: stopped.is_set() or not Path(workdir).is_dir(),
             progress=lambda count: stats.update(generated=count),
         )
