@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-律师函生成服务（不依赖 Telegram，供 handlers/image_letter.py 调用）。
+定制图生成服务（不依赖 Telegram）。
 
 - 上传名单：必须包含 银行卡、姓名、身份证、金额、手机号（缺一不可）
   * 有表头：列名自动识别（银行卡/姓名/身份证/金额/手机号 的常见写法）
@@ -20,17 +20,18 @@ import re
 from secrets import token_hex
 import zipfile
 from datetime import date
+from dataclasses import dataclass
 from pathlib import Path
-from itertools import permutations
+from itertools import product
 from urllib.parse import urlsplit
 
 from letter_engine import ALIASES, HqRenderer, pick, read_text_auto, safe_name
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / "letter_templates"
-MAX_ROWS = 100
-MAX_UPLOAD_BYTES = 2 * 1024**2
-MAX_WORKBOOK_EXPANDED = 64 * 1024**2
+MAX_ROWS = 100_000
+MAX_UPLOAD_BYTES = 20 * 1024**2
+MAX_WORKBOOK_EXPANDED = 128 * 1024**2
 MAX_ZIP_OUTPUT = 48 * 1024**2
 
 URL_RE = re.compile(
@@ -203,7 +204,7 @@ def _looks_like_kv(line: str) -> bool:
     return bool(m and m.group(1).strip().lower() in ALIAS_MAP)
 
 
-def _read_table_rows(path: Path) -> list[list[str]]:
+def _read_table_rows(path: Path, text: str | None = None) -> list[list[str]]:
     suffix = path.suffix.lower()
     if suffix in (".xlsx", ".xlsm"):
         from openpyxl import load_workbook
@@ -243,7 +244,8 @@ def _read_table_rows(path: Path) -> list[list[str]]:
             wb.close()
         return out
 
-    text = read_text_auto(path)
+    if text is None:
+        text = read_text_auto(path)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     sample = lines[:20]
     delimiter = next((cand for cand in ("\t", ";", "|")
@@ -280,6 +282,8 @@ def _records_from_table(rows: list[list[str]]) -> list[dict]:
     if not rows:
         return []
     h_idx, h_map = _find_header(rows)
+    if len(rows) - (1 if h_map is not None else 0) > MAX_ROWS:
+        raise ValueError(f"每批最多 {MAX_ROWS:,} 条名单，请分批上传。")
     out: list[dict] = []
 
     if h_idx is not None:
@@ -325,22 +329,27 @@ def _records_from_table(rows: list[list[str]]) -> list[dict]:
         cells = [str(cell).strip() for cell in row if str(cell).strip()]
         if len(cells) != 5:
             raise ValueError(f"第 {pos} 条记录须有五个字段。格式不明确时请加表头。")
-        matches = []
-        for card, name, idno, amount, phone in permutations(cells):
-            if not any(char.isalpha() for char in name) or not _looks_id(idno) or not CARD_RE.fullmatch(card):
-                continue
-            if not PHONE_RE.fullmatch(phone):
-                continue
+        cards, names, ids, amounts, phones = [], [], [], [], []
+        for index, value in enumerate(cells):
+            if CARD_RE.fullmatch(value):
+                cards.append(index)
+            if any(char.isalpha() for char in value):
+                names.append(index)
+            if _looks_id(value):
+                ids.append(index)
+            if PHONE_RE.fullmatch(value):
+                phones.append(index)
             try:
-                _norm_amount(amount)
+                _norm_amount(value)
             except ValueError:
-                continue
-            matches.append(dict(zip(REQUIRED_KEYS, (card, name, idno, amount, phone))))
-            if len(matches) > 1:
-                break
+                pass
+            else:
+                amounts.append(index)
+        matches = [assignment for assignment in product(cards, names, ids, amounts, phones)
+                   if len(set(assignment)) == len(REQUIRED_KEYS)]
         if len(matches) != 1:
             raise ValueError(f"第 {pos} 条记录无法唯一识别姓名、手机号、身份证、银行卡和金额，请加表头。")
-        out.append(_normalize_values(matches[0], pos))
+        out.append(_normalize_values(dict(zip(REQUIRED_KEYS, (cells[index] for index in matches[0]))), pos))
     return out
 
 
@@ -372,17 +381,17 @@ def load_upload_rows(path: Path | str) -> list[dict]:
     """读取上传名单并严格校验；出错抛 ValueError（消息可直接回复用户）。"""
     path = Path(path)
     if path.stat().st_size > MAX_UPLOAD_BYTES:
-        raise ValueError("名单超过 2 MB，请拆分后重试。")
+        raise ValueError(f"名单超过 {MAX_UPLOAD_BYTES // 1024**2} MB，请拆分后重试。")
     if path.suffix.lower() == ".txt":
         text = read_text_auto(path)
-        lines = [ln.strip() for ln in text.splitlines()
-                 if ln.strip() and not ln.lstrip().startswith("#")]
-        if not lines:
+        first_line = next((line.strip() for line in io.StringIO(text)
+                           if line.strip() and not line.lstrip().startswith("#")), "")
+        if not first_line:
             raise ValueError("名单为空。请上传包含 银行卡、姓名、身份证、金额、手机号 的 TXT。")
-        if _looks_like_kv(lines[0]):
+        if _looks_like_kv(first_line):
             records = _records_from_key_values(text)
         else:
-            records = _records_from_table(_read_table_rows(path))
+            records = _records_from_table(_read_table_rows(path, text))
     else:
         records = _records_from_table(_read_table_rows(path))
     if not records:
@@ -418,28 +427,24 @@ def prepare_row(row, creditor, date_text, urls, reference, profile):
     return prepared
 
 
-def _roster_lines(rows: list[dict], order: str) -> tuple[list[str], int]:
-    lines: list[str] = []
-    missing_phone = 0
-    for row in rows:
-        name = pick(row, "name")
-        phone = pick(row, "phone")
-        if not phone:
-            missing_phone += 1
-            lines.append(f"{name}\n")
-        elif order == "phone_first":
-            lines.append(f"{phone}\t{name}\n")
-        else:
-            lines.append(f"{name}\t{phone}\n")
-    return lines, missing_phone
+@dataclass(frozen=True)
+class LetterPart:
+    path: Path
+    first: int
+    last: int
+    summary: str
 
 
-def generate_zip(rows: list[dict], tpl: dict, workdir: Path | str, creditor: str,
-                 date_text: str, urls: list[str], dpi: int = 200, order: str = "name_first",
-                 *, user_id=None, max_output=MAX_ZIP_OUTPUT, cancelled=lambda: False) -> tuple[Path, str]:
-    """Render one PNG at a time and write a bounded ZIP directly."""
-    if not 1 <= len(rows) <= MAX_ROWS:
-        raise ValueError(f"每批须包含 1–{MAX_ROWS} 条名单。")
+def _entry_size(name, content_size):
+    return content_size + zipfile.sizeFileHeader + zipfile.sizeCentralDir + 2 * len(name.encode("utf-8"))
+
+
+def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, dpi=200, order="name_first",
+                      *, user_id=None, max_output=MAX_ZIP_OUTPUT, cancelled=lambda: False,
+                      progress=lambda count: None, split=True):
+    """Keep one result ZIP on disk and keep at most one pending PNG in memory."""
+    if not 1 <= row_count <= MAX_ROWS:
+        raise ValueError(f"每批须包含 1–{MAX_ROWS:,} 条名单。")
     if not creditor.strip() or len(creditor) > 100 or any(ord(ch) < 32 for ch in creditor):
         raise ValueError("债权机构名称须为 1–100 字，且不能含换行或制表符。")
     if parse_date(date_text) is None:
@@ -451,34 +456,74 @@ def generate_zip(rows: list[dict], tpl: dict, workdir: Path | str, creditor: str
                           seal_path=profile["seal"] if profile else None)
     reference = token_hex(5).upper()
     kind = "律师函" if profile else "函件草稿"
-    zip_path = Path(workdir) / f"{kind}_{reference}.zip"
-    width = len(str(len(rows)))
+    width = len(str(row_count))
+    archive = path = None
+    first = 1
+    written = 0
+    part_number = 0
+    roster_name = "名单.txt"
+    zip_overhead = zipfile.sizeEndCentDir + _entry_size(roster_name, 0)
+    content_size = zip_overhead
+    roster = bytearray()
+
+    def finish(last):
+        nonlocal archive, path
+        archive.writestr(roster_name, roster)
+        archive.close()
+        archive = None
+        summary = (f"定制图 · {kind} · 第 {part_number:,} 包\n第 {first:,}–{last:,} 条，共 {row_count:,} 条\n"
+                   f"版式：{tpl['label']}｜名单包含本包对应记录")
+        completed = LetterPart(path, first, last, summary)
+        path = None
+        return completed
+
     try:
-        with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
-            output_size = zipfile.sizeEndCentDir
+        for index, row in enumerate(rows, 1):
+            if cancelled():
+                raise ValueError("本次任务已取消。")
+            if index > row_count:
+                raise ValueError("名单条数发生变化，请重新上传。")
+            name, phone = pick(row, "name"), pick(row, "phone")
+            filename = f"{index:0{width}d}_{safe_name(name, '未命名')[:60]}_{phone}.png"
+            line = (f"{phone}\t{name}\n" if order == "phone_first" else f"{name}\t{phone}\n").encode("utf-8")
+            prepared = prepare_row(row, creditor, date_text, contacts, f"{reference}-{index:0{width}d}", profile)
+            with renderer.render(prepared) as image, io.BytesIO() as png:
+                image.save(png, format="PNG", dpi=(dpi, dpi))
+                content = png.getvalue()
+            cost = _entry_size(filename, len(content)) + len(line)
+            if cost + zip_overhead > max_output or (not split and content_size + cost > max_output):
+                raise ValueError("成品 ZIP 超出发送大小上限，请减少名单条数后重试。")
+            if archive is not None and (content_size + cost > max_output or (split and index - first >= 10_000)):
+                yield finish(index - 1)
+                roster.clear()
+                content_size = zip_overhead
+                first = index
+            if archive is None:
+                part_number += 1
+                suffix = f"-{part_number:03d}" if split else ""
+                path = Path(workdir) / f"{kind}_{reference}{suffix}.zip"
+                archive = zipfile.ZipFile(path, "x", compression=zipfile.ZIP_STORED, allowZip64=False)
+            archive.writestr(filename, content)
+            roster.extend(line)
+            content_size += cost
+            written = index
+            progress(written)
+        if written != row_count:
+            raise ValueError("名单条数发生变化，请重新上传。")
+        yield finish(written)
+    finally:
+        if archive is not None:
+            archive.close()
+        if path is not None:
+            path.unlink(missing_ok=True)
 
-            def add(filename, content):
-                nonlocal output_size
-                output_size += (len(content) + zipfile.sizeFileHeader + zipfile.sizeCentralDir
-                                + 2 * len(filename.encode("utf-8")))
-                if output_size > max_output:
-                    raise ValueError("成品 ZIP 超出发送大小上限，请减少名单条数后重试。")
-                archive.writestr(filename, content)
 
-            for index, row in enumerate(rows, 1):
-                if cancelled():
-                    raise ValueError("本次任务已取消。")
-                prepared = prepare_row(row, creditor, date_text, contacts, f"{reference}-{index:0{width}d}", profile)
-                with renderer.render(prepared) as image, io.BytesIO() as png:
-                    image.save(png, format="PNG", dpi=(dpi, dpi))
-                    name = safe_name(pick(row, "name"), "未命名")[:60]
-                    phone = pick(row, "phone")
-                    add(f"{index:0{width}d}_{name}_{phone}.png", png.getvalue())
-            roster, _ = _roster_lines(rows, order)
-            add("名单.txt", "".join(roster).encode("utf-8"))
-    except Exception:
-        zip_path.unlink(missing_ok=True)
-        raise
-
-    order_text = "手机号在前" if order == "phone_first" else "姓名在前"
-    return zip_path, f"{kind}已生成\n数量：{len(rows)} 张\n版式：{tpl['label']}\n名单.txt：{order_text}"
+def generate_zip(rows, tpl, workdir, creditor, date_text, urls, dpi=200, order="name_first", **kwargs):
+    """Single ZIP helper for callers that explicitly require one archive."""
+    parts = iter_letter_parts(rows, len(rows), tpl, workdir, creditor, date_text, urls, dpi, order,
+                              split=False, **kwargs)
+    try:
+        part = next(parts)
+    finally:
+        parts.close()
+    return part.path, part.summary

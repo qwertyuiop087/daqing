@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -40,6 +41,46 @@ ROW = {"银行卡号": CARD, "姓名": "合成测试", "身份证号": ID, "借�
 
 
 class TestLetterData(unittest.TestCase):
+    def test_100000_row_upload_and_20_mb_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "list.txt"
+            row = f"{CARD} 合成测试 {ID} 3150.70 {PHONE}\n"
+            with path.open("w", encoding="utf-8") as out:
+                out.write(" ".join(HEADER) + "\n")
+                for _ in range(100_000):
+                    out.write(row)
+            rows = letters.load_upload_rows(path)
+            self.assertEqual((len(rows), rows[-1]), (100_000, ROW))
+            with path.open("a", encoding="utf-8") as out:
+                out.write(row)
+            with self.assertRaisesRegex(ValueError, "100,000|100000"):
+                letters.load_upload_rows(path)
+            with path.open("ab") as out:
+                out.truncate(20 * 1024**2 + 1)
+            with self.assertRaisesRegex(ValueError, "20 MB"):
+                letters.load_upload_rows(path)
+
+    def test_parts_match_global_order_and_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            tpl = letters.scan_templates()[0]
+            second = {**ROW, "姓名": "第二行", "手机号": "13800000002"}
+            first_zip, _ = letters.generate_zip([ROW], tpl, folder, "测试机构", DATE, [], dpi=110)
+            limit = first_zip.stat().st_size + 4000
+            first_zip.unlink()
+            parts = letters.iter_letter_parts(iter((ROW, second)), 2, tpl, folder, "测试机构", DATE, [],
+                                               dpi=110, max_output=limit, order="phone_first")
+            for number, row in enumerate((ROW, second), 1):
+                part = next(parts)
+                self.assertEqual((part.first, part.last), (number, number))
+                self.assertLessEqual(part.path.stat().st_size, limit)
+                self.assertEqual(list(folder.glob("*.zip")), [part.path])
+                with ZipFile(part.path) as archive:
+                    self.assertTrue(archive.namelist()[0].startswith(f"{number}_"))
+                    self.assertEqual(archive.read("名单.txt").decode(), f"{row['手机号']}\t{row['姓名']}\n")
+                part.path.unlink()
+            self.assertIsNone(next(parts, None))
+
     def test_text_identifiers_and_xlsx_numeric_rejection(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -133,7 +174,8 @@ class FakeBot(Bot):
 
     async def download(self, document, destination=None, **kwargs):
         self.downloads += 1
-        Path(destination).write_text(",".join(HEADER) + f"\n{CARD},合成测试,{ID},3150.70,{PHONE}", encoding="utf-8")
+        row = f"{CARD},合成测试,{ID},3150.70,{PHONE}\n"
+        Path(destination).write_text(",".join(HEADER) + "\n" + row * 2, encoding="utf-8")
 
     async def send_document(self, chat_id, document, **kwargs):
         if self.fail:
@@ -143,15 +185,37 @@ class FakeBot(Bot):
 
 
 class TestLetterDispatcher(unittest.TestCase):
+    def test_long_running_credit_is_not_reclaimed_while_active(self):
+        init_db()
+        user_id = USER + 10
+        billing.account(user_id, "", "Test")
+        with SessionLocal.begin() as session:
+            session.get(User, user_id).image_zip_credits = 1
+        key = billing.reserve_processing(user_id, "letter")
+        billing.track_letter_use(key)
+        try:
+            with patch.object(billing.time, "time", return_value=time.time() + 3 * 3600):
+                self.assertEqual(billing.refund_abandoned_uses(), 0)
+            self.assertEqual(billing.access(user_id)[0], 0)
+            self.assertTrue(billing.settle_use(key, True))
+            self.assertEqual(billing.credit_history(user_id, "use")["records"][0]["detail"], "定制图")
+        finally:
+            billing.release_letter_use(key)
+
     def test_duplicate_clicks_and_send_timeout(self):
         init_db()
         billing.account(USER, "", "Test")
         with SessionLocal.begin() as session:
             session.get(User, USER).image_zip_credits = 2
-        with tempfile.TemporaryDirectory() as folder, \
-             patch.object(image_letter, "get_workdir", side_effect=lambda _: tempfile.mkdtemp(dir=folder)), \
-             patch.object(image_letter, "LETTER_DPI", 110):
-            asyncio.run(self._dispatch())
+        with tempfile.TemporaryDirectory() as folder:
+            sample, _ = letters.generate_zip([ROW], letters.scan_templates()[0], folder,
+                                             "测试 & 合成 <机构>", DATE, [], dpi=110)
+            limit = sample.stat().st_size + 4000
+            with (patch.object(image_letter, "get_workdir", side_effect=lambda _: tempfile.mkdtemp(dir=folder)),
+                  patch.object(image_letter, "LETTER_DPI", 110),
+                  patch.object(letters, "MAX_ZIP_OUTPUT", limit),
+                  patch.object(image_letter.settings, "TELEGRAM_LOCAL_API_URL", "")):
+                asyncio.run(self._dispatch())
 
     async def _dispatch(self):
         bot, dp = FakeBot(), Dispatcher()
@@ -160,7 +224,7 @@ class TestLetterDispatcher(unittest.TestCase):
         state = dp.fsm.get_context(bot=bot, chat_id=USER, user_id=USER)
         user = {"id": USER, "is_bot": False, "first_name": "Test"}
 
-        async def feed(n, *, data=None, text=None, group=False):
+        async def feed(n, *, data=None, text=None, group=False, size=20 * 1024**2):
             body = {"message_id": n, "date": 0,
                     "chat": {"id": -10001 if group else USER, "type": "group" if group else "private"}}
             if data is not None:
@@ -168,12 +232,18 @@ class TestLetterDispatcher(unittest.TestCase):
                                               "message": {**body, "text": "menu"}}}
             else:
                 content = ({"text": text} if text is not None else
-                           {"document": {"file_id": "csv", "file_unique_id": "csv", "file_name": "data.csv"}})
+                           {"document": {"file_id": "csv", "file_unique_id": "csv", "file_name": "data.csv",
+                                         "file_size": size}})
                 payload = {"message": {**body, "from": user, **content}}
             await dp.feed_update(bot, Update.model_validate({"update_id": n, **payload}))
 
         async def prepare(n):
             await feed(n, data="imgzip:letter:new")
+            self.assertIn("定制图", bot.messages[-1].text)
+            self.assertIn("100,000 条", bot.messages[-1].text)
+            previous_downloads = bot.downloads
+            await feed(n + 500, size=20 * 1024**2 + 1)
+            self.assertEqual(bot.downloads, previous_downloads)
             await feed(n + 1)
             workdir = Path((await state.get_data())["workdir"])
             self.assertFalse((workdir / "upload.csv").exists())
@@ -192,7 +262,7 @@ class TestLetterDispatcher(unittest.TestCase):
             workdir, choice = await prepare(2)
             await asyncio.gather(feed(8, data=choice), feed(9, data=choice))
             await feed(10, data=choice)
-            self.assertEqual(bot.documents, [(USER, f"合成测试\t{PHONE}\n")])
+            self.assertEqual(bot.documents, [(USER, f"合成测试\t{PHONE}\n")] * 2)
             self.assertEqual(billing.access(USER)[0], 1)
             self.assertFalse(workdir.exists())
             workdir, choice = await prepare(11)

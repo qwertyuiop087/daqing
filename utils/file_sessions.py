@@ -115,7 +115,7 @@ class FileSessionCleanup(BaseMiddleware):
             try:
                 await asyncio.wait_for(self.bot.send_message(
                     key.chat_id, "已闲置 8 分钟，文件已清理，本次未扣次数。"
-                    + ("请重新打开「律师函生成」并上传名单。" if letter else "请重新打开「图片工具」并上传 ZIP。"),
+                    + ("请重新打开「定制图」并上传名单。" if letter else "请重新打开「图片工具」并上传 ZIP。"),
                     message_thread_id=key.thread_id,
                 ), timeout=5)
             except Exception:

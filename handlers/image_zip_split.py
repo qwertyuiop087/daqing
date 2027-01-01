@@ -62,7 +62,7 @@ def _category_keyboard():
         [InlineKeyboardButton(text="图片拆包", callback_data="imgzip:mode:split")],
         [InlineKeyboardButton(text="图片 ZIP 分包", callback_data="imgzip:mode:batch")],
         [InlineKeyboardButton(text="提取姓名手机号", callback_data="imgzip:mode:extract")],
-        [InlineKeyboardButton(text="律师函生成", callback_data="imgzip:letter:new")],
+        [InlineKeyboardButton(text="定制图", callback_data="imgzip:letter:new")],
         [InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine"),
          InlineKeyboardButton(text="VIP 月卡", callback_data="vip:quote:full")],
         [InlineKeyboardButton(text="返回主菜单", callback_data="menu:home")],

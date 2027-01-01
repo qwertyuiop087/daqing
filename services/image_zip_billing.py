@@ -19,7 +19,8 @@ RESERVATION_SECONDS = 2 * 60 * 60
 RECORD_TYPES = {"buy": "image_zip", "use": "image_zip_use", "adjust": "image_zip_adj"}
 DIRECT_PURCHASE = "image_zip_usdt"
 USAGE_NAMES = {"split": "图片拆包", "extract": "提取姓名和手机号", "batch": "图片 ZIP 分包",
-               "letter": "律师函生成"}
+               "letter": "定制图"}
+_ACTIVE_LETTER_USES = set()
 MAX_ADJUSTMENT = 100_000
 
 
@@ -218,10 +219,19 @@ def credit_history(user_id, kind="", before=None, limit=20, *, include_adjustmen
                 "next_before": str(rows[limit - 1].id) if len(rows) > limit else None}
 
 
+def track_letter_use(key):
+    if key:
+        _ACTIVE_LETTER_USES.add(key)
+
+
+def release_letter_use(key):
+    _ACTIVE_LETTER_USES.discard(key)
+
+
 def refund_abandoned_uses():
     cutoff = f"{USE_PREFIX}{int(time.time()):010d}:"
     with SessionLocal.begin() as session:
         keys = list(session.scalars(select(AppConfig.key).where(
             AppConfig.key.startswith(USE_PREFIX, autoescape=True), AppConfig.key < cutoff,
         )))
-        return sum(_settle(session, key, False) for key in keys)
+        return sum(_settle(session, key, False) for key in keys if key not in _ACTIVE_LETTER_USES)

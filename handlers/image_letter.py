@@ -1,14 +1,16 @@
-"""图片工具 → 律师函生成（Telegram 对话流程）。"""
+"""图片工具 → 定制图（Telegram 对话流程）。"""
 import asyncio
 import json
 import logging
 import re
+from contextlib import suppress
 from datetime import date
 from pathlib import Path
 from secrets import token_hex
+from threading import Event
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 LETTER_DPI = 200
 RENDER_SLOTS = asyncio.Semaphore(2)
+UPLOAD_SLOTS = asyncio.Semaphore(2)
 ALLOWED_EXT = (".csv", ".xlsx", ".xlsm", ".txt")
 BUSY_STATES = {
     ImageZipSplitStates.receiving.state,
@@ -120,7 +123,7 @@ async def start_letter(cq: CallbackQuery, state: FSMContext):
         return
     if not await _can_use(cq.from_user.id):
         await cq.answer("图片会员未生效且无剩余次数。", show_alert=True)
-        await cq.message.answer("请先开通 VIP 月卡，然后再使用律师函生成。", reply_markup=_paywall_keyboard())
+        await cq.message.answer("请先开通 VIP 月卡，然后再使用定制图。", reply_markup=_paywall_keyboard())
         return
     if await state.get_state() in BUSY_STATES:
         await cq.answer("当前任务正在处理。", show_alert=True)
@@ -130,12 +133,12 @@ async def start_letter(cq: CallbackQuery, state: FSMContext):
     await state.set_state(LetterStates.waiting_file)
     await cq.answer()
     await cq.message.answer(
-        "📄 律师函生成\n\n"
-        f"请上传 .csv / .xlsx / .txt 名单，每批最多 {letter_service.MAX_ROWS} 条，文件最多 2 MB。\n"
+        "📄 定制图\n\n"
+        f"请上传 .csv / .xlsx / .txt 名单，每批最多 {letter_service.MAX_ROWS:,} 条，文件最多 {letter_service.MAX_UPLOAD_BYTES // 1024**2} MB。\n"
         "名单必须包含：银行卡、姓名、身份证、金额、手机号（五列缺一不可）。\n"
         "缺少字段或有多余列会提示你修改后重新上传。\n"
         "没有表头也可以。Excel 的身份证号和银行卡号须从原始数据按文本导入。\n"
-        "默认生成未盖章草稿。\n"
+        "默认生成未盖章草稿，大批量结果会按包陆续发送。\n"
         "图片会员不限次数，使用已有次数时整批扣 1 次。",
         reply_markup=cancel_kb(),
     )
@@ -152,8 +155,9 @@ async def letter_upload(message: Message, state: FSMContext, bot: Bot):
     if suffix not in ALLOWED_EXT:
         await message.answer("请上传 .csv / .xlsx / .txt 名单文件。")
         return
-    if (doc.file_size or 0) > min(settings.MAX_FILE_SIZE, letter_service.MAX_UPLOAD_BYTES):
-        await message.answer("名单文件最大 2 MB。")
+    limit = letter_service.MAX_UPLOAD_BYTES
+    if (doc.file_size or 0) > limit:
+        await message.answer(f"名单文件最大 {limit // 1024**2} MB。")
         return
     data = await state.get_data()
     workdir = data.get("workdir")
@@ -165,15 +169,21 @@ async def letter_upload(message: Message, state: FSMContext, bot: Bot):
     try:
         await message.answer("⏳ 正在读取名单…")
         await bot.download(doc, destination=path, timeout=120)
-        rows = await asyncio.to_thread(letter_service.load_upload_rows, path)
+        if path.stat().st_size > limit:
+            raise ValueError(f"名单文件最大 {limit // 1024**2} MB。")
         if not await _is_active(state, workdir, LetterStates.receiving):
             return
         templates = letter_service.scan_templates()
         if not templates:
             raise ValueError("没有可用版式，请联系管理员。")
-        rows_path = Path(workdir) / "rows.json"
-        rows_path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-        await state.update_data(rows_path=str(rows_path), row_count=len(rows), templates=templates)
+        rows_path = Path(workdir) / "rows.jsonl"
+        async with UPLOAD_SLOTS:
+            if not await _is_active(state, workdir, LetterStates.receiving):
+                return
+            row_count = await asyncio.to_thread(_save_upload_rows, path, rows_path)
+        if not await _is_active(state, workdir, LetterStates.receiving):
+            return
+        await state.update_data(rows_path=str(rows_path), row_count=row_count, templates=templates)
         await state.set_state(LetterStates.choosing_template)
         stored = True
     except ValueError as exc:
@@ -190,7 +200,7 @@ async def letter_upload(message: Message, state: FSMContext, bot: Bot):
     if not stored:
         return
     await message.answer(
-        f"✅ 已收到 {len(rows)} 条名单。\n请选择模板：",
+        f"✅ 已收到 {row_count:,} 条名单。\n请选择模板：",
         reply_markup=_template_keyboard(templates),
         parse_mode=None,
     )
@@ -316,41 +326,110 @@ async def _is_active(state, workdir, expected):
     return await state.get_state() == expected.state and (await state.get_data()).get("workdir") == workdir
 
 
+def _save_upload_rows(path, destination):
+    rows = letter_service.load_upload_rows(path)
+    with destination.open("w", encoding="utf-8", newline="\n") as output:
+        for row in rows:
+            output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return len(rows)
+
+
+def _iter_saved_rows(path):
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            yield json.loads(line)
+
+
+async def _next_letter_part(parts, stopped):
+    async with RENDER_SLOTS:
+        task = asyncio.create_task(asyncio.to_thread(next, parts, None))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            stopped.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, letter_service.LetterPart):
+                result.path.unlink(missing_ok=True)
+            raise
+
+
+async def _letter_progress(status, state, workdir, stats, total, stopped):
+    while True:
+        await asyncio.sleep(15)
+        if not await _is_active(state, workdir, LetterStates.generating):
+            stopped.set()
+            return
+        try:
+            await status.edit_text(f"定制图 · 已生成 {stats['generated']:,}/{total:,} 张\n"
+                                   f"已发送 {stats['sent_rows']:,} 张 · {stats['sent_parts']:,} 包。")
+        except TelegramAPIError:
+            pass
+
+
+async def _send_letter_part(bot, user_id, part, state, workdir):
+    for attempt in range(3):
+        if not await _is_active(state, workdir, LetterStates.generating):
+            return False
+        try:
+            await asyncio.wait_for(bot.send_document(
+                chat_id=user_id, document=FSInputFile(part.path, filename=part.path.name),
+                caption=part.summary, parse_mode=None, request_timeout=900,
+            ), 930)
+            return True
+        except TelegramRetryAfter as exc:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(exc.retry_after + 1)
+
+
 async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: Bot, order: str, data):
     workdir = data["workdir"]
     reservation = None
     delivered = uncertain = False
-    zip_path = None
+    parts = rows = progress_task = None
+    stopped = Event()
+    stats = {"generated": 0, "sent_rows": 0, "sent_parts": 0}
+    total = data["row_count"]
     try:
         if not await _is_active(state, workdir, LetterStates.generating):
             return
-        await message.answer("⏳ 正在处理，按顺序生成文件…")
-        async with RENDER_SLOTS:
-            if not await _is_active(state, workdir, LetterStates.generating):
-                return
-            reservation = await asyncio.to_thread(billing.reserve_processing, user_id, "letter")
-            rows = await asyncio.to_thread(_read_saved_rows, Path(data["rows_path"]))
-            max_output = 1000 * 1024**2 if settings.TELEGRAM_LOCAL_API_URL else letter_service.MAX_ZIP_OUTPUT
-            zip_path, summary = await asyncio.to_thread(
-                letter_service.generate_zip, rows, data["template"], Path(workdir),
-                data.get("creditor", ""), data.get("date_text", ""), data.get("urls", []),
-                dpi=LETTER_DPI, order=order, user_id=user_id, max_output=max_output,
-                cancelled=lambda: not Path(workdir).is_dir(),
-            )
+        status = await message.answer(f"⏳ 定制图已开始处理，共 {total:,} 条。完成一包就发送一包。")
         if not await _is_active(state, workdir, LetterStates.generating):
             return
-        await message.answer("⏳ 正在发送压缩包…")
-        if not await _is_active(state, workdir, LetterStates.generating):
-            return
-        try:
-            await asyncio.wait_for(bot.send_document(
-                chat_id=user_id, document=FSInputFile(zip_path, filename=zip_path.name),
-                caption=summary, parse_mode=None, request_timeout=900,
-            ), 930)
-        except (TimeoutError, TelegramNetworkError):
-            uncertain = True
-            raise ValueError("发送结果未确认，请先查看聊天记录。此次任务已结束。") from None
-        delivered = True
+        reservation = await asyncio.to_thread(billing.reserve_processing, user_id, "letter")
+        billing.track_letter_use(reservation)
+        rows = _iter_saved_rows(Path(data["rows_path"]))
+        max_output = 250 * 1024**2 if settings.TELEGRAM_LOCAL_API_URL else letter_service.MAX_ZIP_OUTPUT
+        parts = letter_service.iter_letter_parts(
+            rows, total, data["template"], Path(workdir), data.get("creditor", ""), data.get("date_text", ""),
+            data.get("urls", []), dpi=LETTER_DPI, order=order, user_id=user_id, max_output=max_output,
+            cancelled=lambda: stopped.is_set() or not Path(workdir).is_dir(),
+            progress=lambda count: stats.update(generated=count),
+        )
+        if isinstance(status, Message):
+            progress_task = asyncio.create_task(_letter_progress(status, state, workdir, stats, total, stopped))
+        while await _is_active(state, workdir, LetterStates.generating):
+            part = await _next_letter_part(parts, stopped)
+            if part is None:
+                delivered = stats["sent_rows"] == total
+                break
+            try:
+                if not await _is_active(state, workdir, LetterStates.generating):
+                    return
+                if not await _send_letter_part(bot, user_id, part, state, workdir):
+                    return
+                stats.update(sent_rows=part.last, sent_parts=stats["sent_parts"] + 1)
+                if part.last == total:
+                    delivered = True
+                    break
+            except (TimeoutError, TelegramNetworkError):
+                uncertain = True
+                raise ValueError("本包发送结果未确认，请先查看聊天记录。此次任务已结束。") from None
+            finally:
+                try:
+                    part.path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove a temporary letter ZIP")
     except Exception as exc:
         if await _is_active(state, workdir, LetterStates.generating):
             if isinstance(exc, ValueError):
@@ -358,13 +437,22 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
             else:
                 logger.exception("Letter generation failed")
                 detail = "生成或发送失败，请重试。"
-            await message.answer(f"⚠️ {detail}", parse_mode=None)
+            sent = f"已确认发送 {stats['sent_rows']:,} 条、{stats['sent_parts']:,} 包。" if stats["sent_parts"] else ""
+            await message.answer(f"⚠️ {sent}{detail}", parse_mode=None)
     finally:
-        if zip_path is not None:
-            try:
-                zip_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Could not remove a temporary letter ZIP")
+        stopped.set()
+        if progress_task:
+            progress_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await progress_task
+        try:
+            if parts is not None:
+                parts.close()
+        except OSError:
+            logger.warning("Could not remove a partial letter ZIP")
+        finally:
+            if rows is not None:
+                rows.close()
         settled = True
         try:
             if reservation is not None:
@@ -374,21 +462,22 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
         except Exception:
             settled = False
             logger.exception("Could not settle letter generation")
+        finally:
+            billing.release_letter_use(reservation)
         if await _is_active(state, workdir, LetterStates.generating):
             if delivered:
                 await cleanup_state(state)
                 detail = ("图片会员权益，本次不扣次数。" if reservation is None else
                           "已扣 1 次。" if settled else "次数结算暂不可确认，请查看次数余额。")
-                await message.answer(f"✅ 文件已发送。{detail}", reply_markup=_done_keyboard())
+                await message.answer(
+                    f"✅ 文件已发送。共 {stats['sent_rows']:,} 张、{stats['sent_parts']:,} 包。{detail}",
+                    reply_markup=_done_keyboard(),
+                )
             else:
                 if uncertain:
                     await cleanup_state(state)
                 if reservation is not None:
-                    await message.answer("本次未确认送达，已退回 1 次。" if settled
+                    await message.answer("本批未完整送达，已退回 1 次。" if settled
                                          else "退回暂未确认，系统会回收超时的次数预留。")
                 if not uncertain:
                     await _ask_order(message, state, data.get("urls", []))
-
-
-def _read_saved_rows(path):
-    return json.loads(path.read_text(encoding="utf-8"))
