@@ -18,7 +18,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{(Path(_TEMP.name) / 'letter.db').as_po
 os.environ.pop("LETTER_SIGNING_CONFIG", None)
 
 from aiogram import Bot, Dispatcher
-from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
 from aiogram.types import Update
 from openpyxl import Workbook
 from PIL import Image, ImageDraw
@@ -129,7 +129,7 @@ class TestLetterData(unittest.TestCase):
                 letters.generate_zip([ROW], templates[0], folder, "测试机构", DATE, [], dpi=110, max_output=1000)
             self.assertFalse(list(folder.glob("*.zip")))
 
-    def test_signing_is_scoped_to_operator_creditor_and_exact_urls(self):
+    def test_signing_stays_scoped_with_user_entered_contact_urls(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             config = folder / "signing.json"
@@ -138,7 +138,7 @@ class TestLetterData(unittest.TestCase):
             stamp.save(folder / "local.png")
             config.write_text(json.dumps({
                 "issuer": "合成出具单位", "creditor": "合成委托人", "allowed_user_ids": [USER],
-                "seal_png": "local.png", "contact_urls": ["https://example.org/contact"],
+                "seal_png": "local.png",
             }, ensure_ascii=False), encoding="utf-8")
             with patch.dict(os.environ, LETTER_SIGNING_CONFIG=str(config)):
                 tpl = letters.scan_templates()[0]
@@ -153,21 +153,27 @@ class TestLetterData(unittest.TestCase):
                 draft, summary = letters.generate_zip([ROW], tpl, folder, "合成委托人", DATE, [],
                                                       user_id=USER + 1, dpi=110)
                 self.assertIn("草稿", draft.name)
-                with self.assertRaisesRegex(ValueError, "完全匹配"):
-                    letters.generate_zip([ROW], tpl, folder, "其它机构", DATE, ["example.org/contact"],
-                                         user_id=USER, dpi=110)
+                self.assertEqual(letters.validate_contact_urls(["example.org/contact", "https://example.net"]),
+                                 ["https://example.org/contact", "https://example.net"])
+                other, _ = letters.generate_zip([ROW], tpl, folder, "其它机构", DATE, ["example.org/contact"],
+                                                user_id=USER, dpi=110)
+                self.assertIn("草稿", other.name)
+                with self.assertRaisesRegex(ValueError, "有效的域名"):
+                    letters.validate_contact_urls(["not-a-url"])
 
 
 class FakeBot(Bot):
     def __init__(self):
         super().__init__("123456:TEST-TOKEN")
-        self.messages, self.documents = [], []
+        self.messages, self.documents, self.photos = [], [], []
         self.downloads = 0
         self.fail = False
 
     async def __call__(self, method, request_timeout=None):
         if isinstance(method, SendMessage):
             self.messages.append(method)
+        elif isinstance(method, SendPhoto):
+            self.photos.append(method)
         elif isinstance(method, AnswerCallbackQuery):
             await asyncio.sleep(.01)
         return True
@@ -192,7 +198,7 @@ class TestLetterDispatcher(unittest.TestCase):
         with SessionLocal.begin() as session:
             session.get(User, user_id).image_zip_credits = 1
         key = billing.reserve_processing(user_id, "letter")
-        billing.track_letter_use(key)
+        billing.track_active_use(key)
         try:
             with patch.object(billing.time, "time", return_value=time.time() + 3 * 3600):
                 self.assertEqual(billing.refund_abandoned_uses(), 0)
@@ -200,7 +206,7 @@ class TestLetterDispatcher(unittest.TestCase):
             self.assertTrue(billing.settle_use(key, True))
             self.assertEqual(billing.credit_history(user_id, "use")["records"][0]["detail"], "定制图")
         finally:
-            billing.release_letter_use(key)
+            billing.release_active_use(key)
 
     def test_duplicate_clicks_and_send_timeout(self):
         init_db()
@@ -209,7 +215,7 @@ class TestLetterDispatcher(unittest.TestCase):
             session.get(User, USER).image_zip_credits = 2
         with tempfile.TemporaryDirectory() as folder:
             sample, _ = letters.generate_zip([ROW], letters.scan_templates()[0], folder,
-                                             "测试 & 合成 <机构>", DATE, [], dpi=110)
+                                             "测试 & 合成 <机构>", DATE, ["cuoluoyu.com"], dpi=110)
             limit = sample.stat().st_size + 4000
             with (patch.object(image_letter, "get_workdir", side_effect=lambda _: tempfile.mkdtemp(dir=folder)),
                   patch.object(image_letter, "LETTER_DPI", 110),
@@ -247,12 +253,24 @@ class TestLetterDispatcher(unittest.TestCase):
             await feed(n + 1)
             workdir = Path((await state.get_data())["workdir"])
             self.assertFalse((workdir / "upload.csv").exists())
-            template = bot.messages[-1].reply_markup.inline_keyboard[0][0].callback_data
+            self.assertEqual(Path(bot.photos[-1].photo.path).name, "overview.jpg")
+            template = bot.photos[-1].reply_markup.inline_keyboard[0][0].callback_data
             await feed(n + 2, data=template)
+            preview = bot.photos[-1]
+            self.assertEqual(Path(preview.photo.path).name, "classic.jpg")
+            _use, back, _cancel = [row[0].callback_data for row in preview.reply_markup.inline_keyboard]
+            await feed(n + 200, data=back)
+            self.assertEqual(Path(bot.photos[-1].photo.path).name, "overview.jpg")
+            before = len(bot.photos)
+            await feed(n + 201, data=template)
+            self.assertEqual(len(bot.photos), before)
+            await feed(n + 202, data=bot.photos[-1].reply_markup.inline_keyboard[0][0].callback_data)
+            await feed(n + 203, data=bot.photos[-1].reply_markup.inline_keyboard[0][0].callback_data)
             await feed(n + 3, text="测试 & 合成 <机构>")
             self.assertIsNone(bot.messages[-1].parse_mode)
             await feed(n + 4, text="2026-12-29")
-            await feed(n + 5, text="跳过")
+            await feed(n + 5, text="cuoluoyu.com")
+            self.assertEqual((await state.get_data())["urls"], ["https://cuoluoyu.com"])
             return workdir, bot.messages[-1].reply_markup.inline_keyboard[0][0].callback_data
 
         try:

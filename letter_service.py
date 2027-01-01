@@ -73,22 +73,20 @@ def load_signing_profile(user_id, creditor):
             return None
         firm = config["issuer"].strip()
         seal = (location.parent / config["seal_png"]).resolve()
-        contacts = [_contact_url(url) for url in config.get("contact_urls", [])]
-        if (not firm or len(firm) > 100 or not seal.is_file() or seal.suffix.lower() != ".png"
-                or len(contacts) > 2 or any(url is None for url in contacts)):
+        if not firm or len(firm) > 100 or not seal.is_file() or seal.suffix.lower() != ".png":
             raise ValueError
-        return {"firm": firm, "seal": seal, "urls": contacts,
+        return {"firm": firm, "seal": seal,
                 "address": config.get("address", ""), "credit": config.get("registration", "")}
     except (AttributeError, OSError, ValueError, TypeError, KeyError):
         raise ValueError("签章配置有误，请联系管理员。") from None
 
 
-def approved_urls(user_id, creditor, urls):
-    profile = load_signing_profile(user_id, creditor)
-    approved = profile["urls"] if profile else []
+def validate_contact_urls(urls):
+    if len(urls) > 2:
+        raise ValueError("最多填写两个联系网址，请用空格隔开。")
     normalized = [_contact_url(url) for url in urls]
-    if len(normalized) > 2 or any(url is None or url not in approved for url in normalized):
-        raise ValueError("网址需与管理员登记的 HTTPS 网址完全匹配，也可以跳过。")
+    if any(url is None for url in normalized):
+        raise ValueError("请输入有效的域名或 HTTPS 网址，例如 example.com，也可以跳过。")
     return normalized
 
 
@@ -450,7 +448,7 @@ def iter_letter_parts(rows, row_count, tpl, workdir, creditor, date_text, urls, 
     if parse_date(date_text) is None:
         raise ValueError("发函日期格式不正确。")
     profile = load_signing_profile(user_id, creditor)
-    contacts = approved_urls(user_id, creditor, urls)
+    contacts = validate_contact_urls(urls)
     renderer = HqRenderer(dpi=dpi, style=tpl["style"],
                           firm=profile["firm"] if profile else None,
                           seal_path=profile["seal"] if profile else None)

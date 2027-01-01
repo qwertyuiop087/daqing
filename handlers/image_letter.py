@@ -19,7 +19,7 @@ import letter_service
 from config import settings
 from database import to_beijing, utcnow
 from services import image_zip_billing as billing
-from states import ImageZipSplitStates, LetterStates
+from states import ImageZipMergeStates, ImageZipSplitStates, LetterStates
 from utils.helpers import cleanup_state, get_workdir
 from utils.keyboards import cancel_kb
 
@@ -28,12 +28,15 @@ router.message.filter(F.chat.type == "private")
 logger = logging.getLogger(__name__)
 
 LETTER_DPI = 200
+PREVIEW_DIR = Path(__file__).resolve().parents[1] / "letter_previews"
+PREVIEW_LABELS = {"classic": "律师函模板", "redhead": "红头文件版", "double": "双红线版", "minimal": "简约公文版"}
 RENDER_SLOTS = asyncio.Semaphore(2)
 UPLOAD_SLOTS = asyncio.Semaphore(2)
 ALLOWED_EXT = (".csv", ".xlsx", ".xlsm", ".txt")
 BUSY_STATES = {
     ImageZipSplitStates.receiving.state,
     ImageZipSplitStates.sending.state,
+    ImageZipMergeStates.running.state,
     LetterStates.receiving.state,
     LetterStates.generating.state,
 }
@@ -55,11 +58,34 @@ def _done_keyboard():
     ])
 
 
-def _template_keyboard(templates):
-    rows = [[InlineKeyboardButton(text=t["label"], callback_data=f"letter:tpl:{i}")]
+def _template_keyboard(templates, token):
+    rows = [[InlineKeyboardButton(text=t["label"], callback_data=f"letter:tpl:{token}:{i}")]
             for i, t in enumerate(templates)]
     rows.append([InlineKeyboardButton(text="❌ 取消", callback_data="cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _send_preview(message, path, caption, keyboard):
+    if path and path.is_file():
+        try:
+            await message.answer_photo(FSInputFile(path), caption=caption, reply_markup=keyboard, parse_mode=None)
+            return
+        except TelegramAPIError:
+            logger.warning("Could not send letter template preview")
+        caption += "\n预览图暂不可用，仍可使用下方按钮。"
+    await message.answer(caption, reply_markup=keyboard, parse_mode=None)
+
+
+async def _show_templates(message, state, data):
+    templates = data["templates"]
+    token = token_hex(8)
+    await state.update_data(template_token=token, template=None)
+    await state.set_state(LetterStates.choosing_template)
+    builtins = (len(templates) == len(PREVIEW_LABELS)
+                and {tpl["style"]: tpl["label"] for tpl in templates} == PREVIEW_LABELS)
+    caption = f"✅ 已收到 {data['row_count']:,} 条名单。点版式看大图。"
+    path = PREVIEW_DIR / "overview.jpg" if builtins else None
+    await _send_preview(message, path, caption, _template_keyboard(templates, token))
 
 
 def _date_keyboard():
@@ -108,7 +134,7 @@ def _date_text(d: date) -> str:
 def _urls_prompt(date_text: str) -> str:
     return (
         f"发函日期：{date_text}\n"
-        "如需添加联系网址，请发送管理员已登记的网址，最多两个，用空格隔开。\n"
+        "请输入联系网址，最多两个，用空格隔开。例如 example.com 或 https://example.com/contact。\n"
         "无需网址可回复“跳过”。"
     )
 
@@ -199,11 +225,7 @@ async def letter_upload(message: Message, state: FSMContext, bot: Bot):
             await state.set_state(LetterStates.waiting_file)
     if not stored:
         return
-    await message.answer(
-        f"✅ 已收到 {row_count:,} 条名单。\n请选择模板：",
-        reply_markup=_template_keyboard(templates),
-        parse_mode=None,
-    )
+    await _show_templates(message, state, await state.get_data())
 
 
 @router.message(LetterStates.waiting_file, F.text, ~F.text.startswith("/"))
@@ -211,23 +233,50 @@ async def letter_wait_file_text(message: Message):
     await message.answer("请上传名单文件（.csv / .xlsx / .txt）。", reply_markup=cancel_kb())
 
 
-@router.callback_query(F.data.regexp(r"^letter:tpl:\d+$"), StateFilter(LetterStates.choosing_template))
+@router.callback_query(F.data.regexp(r"^letter:tpl:[a-f0-9]{16}:[0-9]{1,4}$"))
 async def letter_pick_template(cq: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    if not data.get("rows_path"):
+    _, _, token, index = cq.data.split(":")
+    if (not data.get("rows_path") or data.get("template_token") != token
+            or await state.get_state() != LetterStates.choosing_template.state):
         await cq.answer("任务已过期，请重新开始。", show_alert=True)
         return
     templates = data.get("templates", [])
-    idx = int(cq.data.rsplit(":", 1)[-1])
+    idx = int(index)
     if idx >= len(templates):
         await cq.answer("模板已变化，请重新上传名单。", show_alert=True)
         return
     tpl = templates[idx]
-    await state.update_data(template=tpl)
+    token = token_hex(8)
+    await state.update_data(template=tpl, template_token=token)
+    await state.set_state(LetterStates.previewing_template)
+    await cq.answer()
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="使用这个模板", callback_data=f"letter:preview:use:{token}")],
+        [InlineKeyboardButton(text="返回模板列表", callback_data=f"letter:preview:back:{token}")],
+        [InlineKeyboardButton(text="取消", callback_data="cancel")],
+    ])
+    await _send_preview(cq.message, PREVIEW_DIR / f"{tpl['style']}.jpg",
+                        f"{tpl['label']} · 示例预览", keyboard)
+
+
+@router.callback_query(F.data.regexp(r"^letter:preview:(use|back):[a-f0-9]{16}$"))
+async def letter_confirm_template(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    _, _, action, token = cq.data.split(":")
+    if (not data.get("template") or data.get("template_token") != token
+            or await state.get_state() != LetterStates.previewing_template.state):
+        await cq.answer("这张预览已过期，请使用最新的选项。", show_alert=True)
+        return
+    if action == "back":
+        await state.set_state(LetterStates.choosing_template)
+        await cq.answer()
+        await _show_templates(cq.message, state, data)
+        return
     await state.set_state(LetterStates.waiting_creditor)
     await cq.answer()
     await cq.message.answer(
-        f"已选择模板：{tpl['label']}。\n请输入债权机构名称（本批所有函件统一使用）：",
+        f"已选择模板：{data['template']['label']}。\n请输入债权机构名称（本批所有函件统一使用）：",
         reply_markup=cancel_kb(),
         parse_mode=None,
     )
@@ -313,9 +362,8 @@ async def letter_urls_text(message: Message, state: FSMContext, bot: Bot):
         if len(tokens) > 2:
             await message.answer("最多两个网址，请用空格隔开重新发送。")
             return
-        data = await state.get_data()
         try:
-            urls = letter_service.approved_urls(message.from_user.id, data.get("creditor", ""), tokens)
+            urls = letter_service.validate_contact_urls(tokens)
         except ValueError as exc:
             await message.answer(str(exc), parse_mode=None)
             return
@@ -397,7 +445,7 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
         if not await _is_active(state, workdir, LetterStates.generating):
             return
         reservation = await asyncio.to_thread(billing.reserve_processing, user_id, "letter")
-        billing.track_letter_use(reservation)
+        billing.track_active_use(reservation)
         rows = _iter_saved_rows(Path(data["rows_path"]))
         max_output = 250 * 1024**2 if settings.TELEGRAM_LOCAL_API_URL else letter_service.MAX_ZIP_OUTPUT
         parts = letter_service.iter_letter_parts(
@@ -463,7 +511,7 @@ async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: 
             settled = False
             logger.exception("Could not settle letter generation")
         finally:
-            billing.release_letter_use(reservation)
+            billing.release_active_use(reservation)
         if await _is_active(state, workdir, LetterStates.generating):
             if delivered:
                 await cleanup_state(state)

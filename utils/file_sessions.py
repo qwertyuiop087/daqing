@@ -17,6 +17,7 @@ from states import (
     DoubleRowStates,
     ExtractStates,
     ImageZipSplitStates,
+    ImageZipMergeStates,
     LetterStates,
     MergeStates,
     PhoneCheckStates,
@@ -35,7 +36,7 @@ FILE_STATES = frozenset(
     state
     for group in (
         AddAreaCodeStates, ClassifyStates, CutByPhoneStates, DedupStates,
-        DoubleRowStates, ExtractStates, ImageZipSplitStates, LetterStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
+        DoubleRowStates, ExtractStates, ImageZipSplitStates, ImageZipMergeStates, LetterStates, MergeStates, PhoneCheckStates, PhoneSubtractStates, PlateStates,
         RenameStates, SortStates, SplitStates, VcfStates, XlsxStates, ZipStates,
     )
     for state in group.__all_states_names__
@@ -45,7 +46,8 @@ FILE_STATES = frozenset(
     AdminStates.imdb_apple_delete_confirm.state,
     AdminStates.imdb_apple_delete_running.state,
 ))
-IMAGE_STATES = frozenset(ImageZipSplitStates.__all_states_names__) | frozenset(LetterStates.__all_states_names__)
+IMAGE_STATES = frozenset((*ImageZipSplitStates.__all_states_names__, *LetterStates.__all_states_names__,
+                         *ImageZipMergeStates.__all_states_names__))
 IMAGE_IDLE_SECONDS = 8 * 60
 
 
@@ -104,6 +106,7 @@ class FileSessionCleanup(BaseMiddleware):
                 workdirs.append(workdir)
             if self.bot and record.state in IMAGE_STATES and (
                 record.data.get("source") or record.data.get("paired_txt") or record.data.get("rows_path")
+                or record.data.get("zip_sources")
             ):
                 notices.append((key, record.state in LetterStates.__all_states_names__))
             # Remove the FSM data before yielding. New uploads get their own workdir.
