@@ -347,9 +347,9 @@ class HqRenderer:
             "title": ("title", self.title_faux),
             "heil": ("heil", 0.0),
             "song": ("song", 0.0),
-            "songb": ("song", 0.022),
-            "fang": ("fang", 0.018),
-            "fangb": ("fang", 0.04),
+            "songb": ("song", 0.03),
+            "fang": ("fang", 0.04),
+            "fangb": ("fang", 0.05),
             "times": ("times", 0.0),
         }
         self.seal = None
@@ -481,7 +481,7 @@ class HqRenderer:
         )
         for label, value in fields:
             if value:
-                y = self._flow(draw, f"{label}：{value}", 52, y, 375, 589) + 9
+                y = self._flow(draw, f"{label}：{value}", 52, y, 375, 589, key="fangb") + 9
         y += 12
         y = self._flow(draw, "请核对上述信息和相关凭证。如有疑问，请联系下方所列机构核实。",
                        52, y, 375, 589) + 12
@@ -500,7 +500,7 @@ class HqRenderer:
         y = 620
         for label, value in footer:
             if value:
-                y = self._flow(draw, f"{label}：{value}", 42, y, 292 if signed else 396, 726, pt=8)
+                y = self._flow(draw, f"{label}：{value}", 42, y, 292 if signed else 396, 726, pt=8, key="fangb")
         if signed:
             img.paste(self.seal, (round(self.X(438)) - self.seal.width, round(self.Y(623))), self.seal)
         else:
