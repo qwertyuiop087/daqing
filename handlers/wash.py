@@ -1446,9 +1446,10 @@ async def wash_create_order(cq: CallbackQuery):
 async def wash_check_order(cq: CallbackQuery, state: FSMContext):
     order_id = cq.data.split(":")[2]
     from services.image_zip_payment import is_image_order
+    from services.vip_membership import is_vip_order
 
-    if is_image_order(order_id):
-        await cq.answer("请使用图片次数订单里的查询按钮。", show_alert=True)
+    if is_image_order(order_id) or is_vip_order(order_id):
+        await cq.answer("请使用原订单里的查询按钮。", show_alert=True)
         return
 
     client = get_client()
@@ -1460,7 +1461,7 @@ async def wash_check_order(cq: CallbackQuery, state: FSMContext):
         order = session.scalar(
             select(PaymentOrder).where(PaymentOrder.order_id == order_id)
         )
-        if order is None:
+        if order is None or order.days > 0:
             await cq.answer("订单不存在。", show_alert=True)
             return
         if order.user_id != cq.from_user.id:

@@ -26,6 +26,7 @@ from database import (
 )
 from states import OkayPayStates, WashStates
 from services.image_zip_payment import is_image_order
+from services.vip_membership import is_vip_order
 from utils import okaypay_client as okpay
 from utils.helpers import cleanup_state
 from utils.keyboards import cancel_kb, menu_kb
@@ -170,9 +171,11 @@ async def okpay_plans(cq: CallbackQuery):
     kb = InlineKeyboardBuilder()
     for p in plans:
         kb.button(
-            text=f"{p['days']}天 - {p['price']} USDT",
+            text=(f"普通月卡 - {p['price']} USDT" if p["days"] == 30 else f"{p['days']}天 - {p['price']} USDT"),
             callback_data=f"okpay:buy:{p['days']}:{p['price']}",
         )
+    kb.button(text="VIP 月卡", callback_data="vip:quote:full")
+    kb.button(text="普通月卡补差价", callback_data="vip:quote:upgrade")
     kb.button(text="🔙 返回", callback_data="buy:plans")
     kb.adjust(2)
 
@@ -231,8 +234,8 @@ async def okpay_buy(cq: CallbackQuery):
 @router.callback_query(F.data.startswith("okpay:check:"))
 async def okpay_check(cq: CallbackQuery, bot: Bot, state: FSMContext):
     order_id = cq.data.split(":")[2]
-    if is_image_order(order_id):
-        await cq.answer("请使用图片次数订单里的查询按钮。", show_alert=True)
+    if is_image_order(order_id) or is_vip_order(order_id):
+        await cq.answer("请使用原订单里的查询按钮。", show_alert=True)
         return
     shop_id, token, _cb = okpay.get_config_values()
     if not (shop_id and token):

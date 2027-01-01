@@ -3,34 +3,35 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import time
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 from secrets import token_hex
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import settings
-from database import SessionLocal
+from database import SessionLocal, beijing_str, utcnow
 from services import image_zip_billing as billing, image_zip_payment, image_zip_split
 from services.file_ops import sanitize_filename
-from states import AdminStates, ImageZipSplitStates as States
+from states import ImageZipSplitStates as States
 from utils.helpers import cleanup_state, get_workdir, release_image_cache
 from utils.keyboards import cancel_kb
-from utils.payment_wake import wake_payment_loop
-from utils.roles import is_admin
 
 
 router = Router(name="image_zip_split")
 logger = logging.getLogger(__name__)
-LOCAL_MAX_UPLOAD = 800 * 1024**2
-LOCAL_MAX_OUTPUT = 1000 * 1024**2
-LOCAL_MAX_EXPANDED = 2 * 1024**3
+MB = 1024**2
+LOCAL_MAX_UPLOAD = 2 * 1024**3
+LOCAL_MAX_OUTPUT = 1000 * MB
+LOCAL_MAX_EXPANDED = 4 * 1024**3
 BUSY = {States.receiving.state, States.sending.state}
 
 
@@ -58,17 +59,18 @@ def _job_keyboard(data):
 
 def _category_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="图片拆包 · 1 次", callback_data="imgzip:mode:split")],
-        [InlineKeyboardButton(text="提取姓名手机号 · 1 次", callback_data="imgzip:mode:extract")],
+        [InlineKeyboardButton(text="图片拆包", callback_data="imgzip:mode:split")],
+        [InlineKeyboardButton(text="图片 ZIP 分包", callback_data="imgzip:mode:batch")],
+        [InlineKeyboardButton(text="提取姓名手机号", callback_data="imgzip:mode:extract")],
         [InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine"),
-         InlineKeyboardButton(text="购买次数", callback_data="imgzip:shop")],
+         InlineKeyboardButton(text="VIP 月卡", callback_data="vip:quote:full")],
         [InlineKeyboardButton(text="返回主菜单", callback_data="menu:home")],
     ])
 
 
 def _buy_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="购买次数", callback_data="imgzip:shop"),
+        [InlineKeyboardButton(text="开通 VIP 月卡", callback_data="vip:quote:full"),
          InlineKeyboardButton(text="我的次数", callback_data="imgzip:mine")],
         [InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")],
     ])
@@ -93,7 +95,8 @@ async def my_image_credits(cq: CallbackQuery):
     categories = {"all": "全部记录", "buy": "购买记录", "use": "使用记录"}
     lines = ["🎟 我的次数", f"剩余 {result['credits']:,} 次", "", categories[kind]]
     for row in result["records"]:
-        change = f"{row['delta']:+,} 次" if row["delta"] is not None else "次数未知"
+        change = ("不扣次数" if row["type"] == "使用" and row["delta"] == 0 else
+                  f"{row['delta']:+,} 次" if row["delta"] is not None else "次数未知")
         detail = (row["detail"].partition(" · ")[2] or f"¥{row['amount']:.2f}"
                   if row["amount"] is not None else row["detail"])
         lines.append(f"{row['time']} · {row['type']} {change} · {detail}")
@@ -131,12 +134,12 @@ def _extract_keyboard(workdir):
     ])
 
 
-async def _credits(user_id):
-    credits, _ = await asyncio.to_thread(billing.account, user_id)
-    return credits
+async def _can_use(user_id):
+    credits, expiry = await asyncio.to_thread(billing.access, user_id)
+    return credits > 0 or bool(expiry and expiry > utcnow())
 
 
-async def _finish_image_job(cq, state, workdir, reservation, delivered, retry_state):
+async def _finish_image_job(message, state, workdir, reservation, delivered, retry_state, action):
     settled = True
     if reservation:
         try:
@@ -144,23 +147,29 @@ async def _finish_image_job(cq, state, workdir, reservation, delivered, retry_st
         except Exception:
             settled = False
             logger.exception("Could not settle image processing reservation")
+    elif delivered:
+        try:
+            await asyncio.to_thread(billing.record_unlimited_use, state.key.user_id, action)
+        except Exception:
+            logger.exception("Could not record VIP image processing")
     if not await _active(state, workdir, States.sending):
         return
     if delivered:
         await cleanup_state(state)
-        detail = "已扣 1 次。" if settled else "次数结算暂不可确认，请查看次数余额。"
-        await cq.message.answer(f"✅ 处理完成。{detail} 临时文件已清理。", reply_markup=_category_keyboard())
+        detail = ("图片会员权益，本次不扣次数。" if reservation is None else
+                  "已扣 1 次。" if settled else "次数结算暂不可确认，请查看次数余额。")
+        await message.answer(f"✅ 处理完成。{detail} 临时文件已清理。", reply_markup=_category_keyboard())
     else:
         await state.set_state(retry_state)
         if reservation:
             detail = "本次未完成，已退回 1 次。" if settled else "退回暂未确认，系统会回收超时的次数预留。"
-            await cq.message.answer(detail)
+            await message.answer(detail)
 
 
 async def _require_upload_credit(message):
-    if await _credits(message.from_user.id) > 0:
+    if await _can_use(message.from_user.id):
         return True
-    await message.answer("没有剩余次数，本文件未接收。请先购买图片处理次数。", reply_markup=_buy_keyboard())
+    await message.answer("图片会员未生效且无剩余次数，本文件未接收。请开通 VIP 月卡。", reply_markup=_buy_keyboard())
     return False
 
 
@@ -187,27 +196,28 @@ async def menu_image_zip(cq: CallbackQuery, state: FSMContext):
         await cq.answer("当前图片包正在处理。", show_alert=True)
         return
     user = cq.from_user
-    credits, balance = await asyncio.to_thread(billing.account, user.id, user.username or "", user.first_name)
+    credits, expiry = await asyncio.to_thread(billing.access, user.id, user.username or "", user.first_name)
     if await state.get_state() in BUSY:
         await cq.answer("当前图片包正在处理。", show_alert=True)
         return
     await cleanup_state(state)
     await state.set_state(States.paywall)
     await cq.answer()
-    await cq.message.answer(f"🖼 图片工具\n剩余次数：{credits:,} 次｜洗数据余额：¥{balance:.2f}\n"
-                            "图片拆包和姓名手机号提取共用次数，每完成一个功能扣 1 次。",
+    status = f"{beijing_str(expiry)} 到期 · 不限次数" if expiry and expiry > utcnow() else "未开通 / 已到期"
+    await cq.message.answer(f"🖼 图片工具\n图片会员：{status}\n剩余次数：{credits:,} 次\n"
+                            "图片会员有效期内使用不扣次数，已有次数也可继续使用。",
                             reply_markup=_category_keyboard())
 
 
-@router.callback_query(F.data.in_({"imgzip:mode:split", "imgzip:mode:extract"}))
+@router.callback_query(F.data.in_({"imgzip:mode:split", "imgzip:mode:extract", "imgzip:mode:batch"}))
 async def select_image_mode(cq: CallbackQuery, state: FSMContext):
-    credits = await _credits(cq.from_user.id)
+    allowed = await _can_use(cq.from_user.id)
     if await state.get_state() in BUSY:
         await cq.answer("当前图片包正在处理。", show_alert=True)
         return
-    if not credits:
-        await cq.answer("没有剩余次数。", show_alert=True)
-        await cq.message.answer("请先购买次数，然后再上传。", reply_markup=_buy_keyboard())
+    if not allowed:
+        await cq.answer("图片会员未生效且无剩余次数。", show_alert=True)
+        await cq.message.answer("请先开通 VIP 月卡，然后再上传。", reply_markup=_buy_keyboard())
         return
     mode = cq.data.rsplit(":", 1)[-1]
     await cleanup_state(state)
@@ -215,6 +225,13 @@ async def select_image_mode(cq: CallbackQuery, state: FSMContext):
     await state.set_state(States.waiting_zip)
     await cq.answer()
     limit = LOCAL_MAX_UPLOAD if settings.TELEGRAM_LOCAL_API_URL else settings.MAX_ZIP_SIZE
+    if mode == "batch":
+        await cq.message.answer(
+            f"请上传一个图片 ZIP（最多 {limit // MB:,} MB）。\n"
+            "可以按每包图片张数或文件大小分包，保留 ZIP 内的图片顺序和原文件名。",
+            reply_markup=cancel_kb(),
+        )
+        return
     if mode == "extract":
         await cq.message.answer(f"请上传一份图片 ZIP（最多 {limit // 1024**2} MB）。\n"
                                 "从图片文件名提取姓名和手机号，上传后选择哪一列在前。",
@@ -235,111 +252,10 @@ async def image_paywall_document(message: Message):
         await message.answer("请先选择要使用的图片功能。", reply_markup=_category_keyboard())
 
 
-@router.callback_query(F.data == "imgzip:shop")
-async def image_shop(cq: CallbackQuery, state: FSMContext):
-    if await state.get_state() in BUSY:
-        await cq.answer("当前图片包正在处理。", show_alert=True)
-        return
-    user = cq.from_user
-    credits, balance = await asyncio.to_thread(billing.account, user.id, user.username or "", user.first_name)
-    packages = await asyncio.to_thread(billing.get_packages)
-    rows = [[InlineKeyboardButton(text=f"{count} 次 · ¥{cents / 100:.2f}", callback_data=f"imgzip:plan:{count}:{cents}")]
-            for count, cents in sorted(packages.items())]
-    if packages:
-        rows.append([InlineKeyboardButton(text="充值洗数据余额", callback_data="wash:recharge")])
-    rows.append([InlineKeyboardButton(text="返回图片工具", callback_data="menu:image_zip_split")])
-    await cq.answer()
-    detail = "请选择套餐，再选择支付方式。" if packages else "暂未开放购买，请联系管理员。"
-    await cq.message.answer(f"剩余次数：{credits:,} 次｜洗数据余额：¥{balance:.2f}\n{detail}",
-                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-
-
-@router.callback_query(F.data.regexp(r"^imgzip:plan:\d{1,4}:\d{1,7}$"))
-async def quote_image_package(cq: CallbackQuery, state: FSMContext):
-    *_, count, cents = cq.data.split(":")
-    count, cents = int(count), int(cents)
-    packages = await asyncio.to_thread(billing.get_packages)
-    if await state.get_state() in BUSY or packages.get(count) != cents:
-        await cq.answer("套餐已更新或文件正在处理，请稍后重新选择。", show_alert=True)
-        return
-    token = token_hex(12)
-    await state.update_data(image_quote=(token, count, cents, time.monotonic() + 300))
-    await cq.answer()
-    available = image_zip_payment.channels()
-    rows = [[InlineKeyboardButton(text=f"{label}支付 · USDT", callback_data=f"imgzip:pay:{channel}:{token}")]
-            for channel, label in image_zip_payment.CHANNEL_NAMES.items() if channel in available]
-    rows.extend([
-        [InlineKeyboardButton(text="洗数据余额支付", callback_data=f"imgzip:buy:{token}")],
-        [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")],
-    ])
-    await cq.message.answer(f"购买 {count} 次 · ¥{cents / 100:.2f}\n请选择支付方式。",
-                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-
-
-@router.callback_query(F.data.startswith("imgzip:buy:"))
-async def buy_image_package(cq: CallbackQuery, state: FSMContext):
-    quote = (await state.get_data()).get("image_quote")
-    if (not quote or quote[0] != cq.data.rsplit(":", 1)[-1]
-            or quote[3] < time.monotonic() or await state.get_state() in BUSY):
-        await cq.answer("确认已过期或文件正在处理，请重新选择。", show_alert=True)
-        return
-    await cq.answer()
-    try:
-        credits, balance = await asyncio.to_thread(billing.buy_package, cq.from_user.id, quote[1], quote[2], quote[0])
-    except ValueError as exc:
-        await cq.message.answer(str(exc), reply_markup=_buy_keyboard())
-        return
-    await cq.message.answer(f"✅ 已购买 {quote[1]} 次，现有 {credits:,} 次。洗数据余额 ¥{balance:.2f}。",
-                            reply_markup=_category_keyboard())
-
-
-@router.callback_query(F.data.regexp(r"^imgzip:pay:(dali|okpay):[a-f0-9]{24}$"))
-async def pay_image_package(cq: CallbackQuery, state: FSMContext):
-    _, _, channel, token = cq.data.split(":")
-    if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != cq.from_user.id:
-        await cq.answer("请在机器人私聊里付款。", show_alert=True)
-        return
-    quote = (await state.get_data()).get("image_quote")
-    if not quote or quote[0] != token or quote[3] < time.monotonic() or await state.get_state() in BUSY:
-        await cq.answer("选择已过期或文件正在处理，请重新选择。", show_alert=True)
-        return
-    await cq.answer("正在获取汇率并创建订单…")
-    try:
-        order = await asyncio.to_thread(image_zip_payment.start_order, cq.from_user.id, quote[1], quote[2], token, channel)
-    except ValueError as exc:
-        await cq.message.answer(str(exc), reply_markup=_buy_keyboard())
-        return
-    except Exception:
-        logger.exception("Could not create image package payment link")
-        await cq.message.answer("收款渠道暂时无法创建订单。请重新选择套餐，或改用洗数据余额。", reply_markup=_buy_keyboard())
-        return
-    if order.status == "paid":
-        await cq.message.answer("该图片次数订单已到账。", reply_markup=_category_keyboard())
-        return
-    if order.status != "pending":
-        await cq.message.answer(f"订单 {order.order_id} 已结束或需要核对，请查看支付状态。", reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="查询支付状态", callback_data=f"imgzip:check:{order.order_id}")],
-                             [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")]]))
-        return
-    if not order.pay_url:
-        await cq.message.answer("支付订单正在创建，请稍等片刻。")
-        return
-    wake_payment_loop()
-    with SessionLocal() as session:
-        count, cents, rate = image_zip_payment.order_package(session, order.order_id)
-    wallet = image_zip_payment.CHANNEL_NAMES["okpay" if order.coin == "okpay" else "dali"]
-    await cq.message.answer(
-        f"图片次数订单 · {wallet}\n"
-        f"套餐：{count:,} 次 · ¥{cents / 100:.2f}\n"
-        f"下单汇率：1 USDT ≈ ¥{rate}\n"
-        f"应付：{order.amount} USDT\n"
-        f"订单号：{order.order_id}\n\n付款后次数自动到账，也可手动查询。",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="去支付", url=order.pay_url)],
-            [InlineKeyboardButton(text="我已支付，查询状态", callback_data=f"imgzip:check:{order.order_id}")],
-            [InlineKeyboardButton(text="返回套餐", callback_data="imgzip:shop")],
-        ]),
-    )
+@router.callback_query(F.data.regexp(r"^imgzip:(?:shop$|(?:plan|buy|pay):)"))
+async def retired_image_purchase(cq: CallbackQuery):
+    await cq.answer("图片次数已停售，已有次数仍可使用。", show_alert=True)
+    await cq.message.answer("开通 VIP 月卡可不限次数使用图片工具。", reply_markup=_buy_keyboard())
 
 
 @router.callback_query(F.data.regexp(r"^imgzip:check:imgpay_[a-f0-9]{24}$"))
@@ -377,40 +293,6 @@ async def check_image_payment(cq: CallbackQuery):
     await cq.message.answer(notice, parse_mode=None, reply_markup=_category_keyboard())
 
 
-@router.callback_query(F.data == "admin:image_zip_prices")
-async def edit_image_packages(cq: CallbackQuery, state: FSMContext):
-    if not await asyncio.to_thread(is_admin, cq.from_user.id):
-        await cq.answer("没有权限。", show_alert=True)
-        return
-    packages = await asyncio.to_thread(billing.get_packages)
-    if await state.get_state() in BUSY:
-        await cq.answer("当前图片包正在处理。", show_alert=True)
-        return
-    await cleanup_state(state)
-    await state.set_state(AdminStates.image_zip_prices)
-    await cq.answer()
-    current = "\n".join(f"{count} 次 ¥{cents / 100:.2f}" for count, cents in sorted(packages.items())) or "未设置"
-    await cq.message.answer(f"当前套餐\n{current}\n\n每行填「次数 价格（人民币）」，例如：\n5 10\n10 18\n"
-                            "新设置会替换原套餐。发「关闭」暂停购买，已购次数仍可使用。", reply_markup=cancel_kb())
-
-
-@router.message(AdminStates.image_zip_prices, F.text)
-async def save_image_packages(message: Message, state: FSMContext):
-    if not await asyncio.to_thread(is_admin, message.from_user.id):
-        return
-    try:
-        packages = billing.parse_packages(message.text or "")
-    except ValueError as exc:
-        await message.answer(str(exc))
-        return
-    await asyncio.to_thread(billing.save_packages, packages)
-    await state.clear()
-    await message.answer(f"✅ 已保存 {len(packages)} 个图片处理套餐。" if packages else "✅ 已暂停出售图片处理次数。",
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                             [InlineKeyboardButton(text="返回管理面板", callback_data="admin:home")],
-                         ]))
-
-
 @router.message(States.waiting_zip, F.document.file_name.regexp(r"(?is)^.+\.zip$"))
 async def receive_zip(message: Message, state: FSMContext, bot: Bot):
     if not await _require_upload_credit(message):
@@ -432,7 +314,7 @@ async def receive_zip(message: Message, state: FSMContext, bot: Bot):
     try:
         await message.answer("⏳ 正在接收 ZIP 并读取图片目录，大文件需要一些时间。")
         if local:
-            remote = await asyncio.wait_for(bot.get_file(document.file_id, request_timeout=900), 960)
+            remote = await asyncio.wait_for(bot.get_file(document.file_id, request_timeout=1800), 1830)
             cached = Path(remote.file_path or "")
             if not cached.is_absolute() or not cached.is_file():
                 raise ValueError("机器人无法读取本地 Bot API 的文件路径，请检查共享目录配置。")
@@ -463,6 +345,11 @@ async def receive_zip(message: Message, state: FSMContext, bot: Bot):
             await message.answer(f"✅ 已收到 {name}，共 {len(names):,} 张图片。请选择姓名和手机号的列顺序。",
                                  parse_mode=None, reply_markup=_extract_keyboard(workdir))
             return
+        if current.get("mode") == "batch":
+            await state.set_state(States.choosing_batch)
+            await state.update_data(batch_mode="count")
+            await _show_batch_options(message, await state.get_data(), "count")
+            return
         await state.set_state(States.choosing)
         data = await state.get_data()
         paired = "已登记对应 TXT。" if data.get("paired_txt") else "可再上传对应 TXT。"
@@ -480,7 +367,7 @@ async def receive_paired_txt(message: Message, state: FSMContext):
         await message.answer("当前任务状态已改变，这份 TXT 未接收。")
         return
     if data.get("mode") != "split":
-        await message.answer("提取姓名和手机号只接收图片 ZIP。")
+        await message.answer("当前功能只接收图片 ZIP。")
         return
     if data.get("paired_txt"):
         await message.answer("每次最多上传一份对应 TXT。若要更换，先点「移除对应 TXT」。",
@@ -510,15 +397,162 @@ async def drop_paired_txt(cq: CallbackQuery, state: FSMContext):
     await cq.answer("已移除对应 TXT，可以发送新文件。", show_alert=True)
 
 
-@router.message(StateFilter(States.waiting_zip, States.receiving, States.choosing, States.choosing_extract), F.document)
+@router.message(StateFilter(States.waiting_zip, States.receiving, States.choosing, States.choosing_extract, States.choosing_batch), F.document)
 async def invalid_image_document(message: Message):
     if await _require_upload_credit(message):
-        await message.answer("每次只接收一份图片 ZIP。拆包时可另外发送一份对应 TXT。")
+        await message.answer("每次只接收一份图片 ZIP。按切点拆包时可另外发送一份对应 TXT。")
 
 
 @router.message(States.sending, F.document)
 async def image_zip_busy(message: Message):
     await message.answer("当前图片包正在拆包或发送。请等本次完成后再上传新文件。")
+
+
+def _batch_token(data):
+    return Path(data["workdir"]).name.rsplit("_", 1)[-1]
+
+
+def _batch_max_output(data):
+    return LOCAL_MAX_OUTPUT if data["local"] else image_zip_split.MAX_OUTPUT_BYTES
+
+
+async def _show_batch_options(message, data, mode, *, custom=False):
+    token = _batch_token(data)
+
+    def button(label, action):
+        return InlineKeyboardButton(text=label, callback_data=f"imgzip:batch:{token}:{action}")
+
+    max_mb = _batch_max_output(data) // MB
+    if mode == "size":
+        presets = (100, 250, 500, 1000) if data["local"] else (5, 10, 19, 40)
+        shortcuts = [button(f"{n} MB", f"m{n}") for n in presets]
+        rows = [shortcuts[:2], shortcuts[2:], [button("自定义大小", "custom-size")],
+                [button("切回按张数分包", "count")]]
+        detail = (f"请输入大小，例如 10 MB 或 512 KB。单包最多 {max_mb:,} MB。" if custom else
+                  f"请选择每包大小上限（最多 {max_mb:,} MB）。")
+    else:
+        shortcuts = [button(f"{n} 张", f"n{n}") for n in (50, 100, 200, 500)]
+        rows = [shortcuts[:2], shortcuts[2:], [button("自定义张数", "custom-count")],
+                [button("按大小分包", "size")]]
+        detail = ("请输入每包最多多少张，例如 150。" if custom else "请选择每包最多多少张图片。")
+        detail += f" 单包达到 {max_mb:,} MB 上限时会提前分包。"
+    rows.append([InlineKeyboardButton(text="取消", callback_data="cancel")])
+    await message.answer(
+        f"已收到 {data['name']}，共 {len(data['names']):,} 张图片。\n{detail}\n"
+        "图片会员不限次数，使用已有次数时整批扣 1 次。",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode=None,
+    )
+
+
+@router.callback_query(States.choosing_batch, F.data.regexp(
+    r"^imgzip:batch:[a-zA-Z0-9_-]+:(?:count|size|custom-count|custom-size|[nm][0-9]{1,4})$",
+))
+async def image_batch_option(cq: CallbackQuery, state: FSMContext, bot: Bot):
+    _, _, token, action = cq.data.split(":")
+    data = await state.get_data()
+    if not data.get("workdir") or token != _batch_token(data):
+        await cq.answer("按钮已过期，请使用本次上传后的选项。", show_alert=True)
+        return
+    await cq.answer()
+    if action in {"count", "size", "custom-count", "custom-size"}:
+        mode = action.removeprefix("custom-")
+        await state.update_data(batch_mode=mode)
+        await _show_batch_options(cq.message, data, mode, custom=action.startswith("custom-"))
+        return
+    mode = "count" if action[0] == "n" else "size"
+    await _run_image_batch(cq.message, cq.from_user.id, state, bot, data, mode, action[1:])
+
+
+@router.message(States.choosing_batch, F.text, ~F.text.startswith("/"))
+async def image_batch_custom(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await _run_image_batch(message, message.from_user.id, state, bot, data, data.get("batch_mode", "count"), message.text)
+
+
+def _batch_parameters(raw, mode, max_output):
+    raw = raw.strip()
+    if mode == "count":
+        if re.fullmatch(r"[0-9]{1,5}", raw) and 1 <= int(raw) <= image_zip_split.MAX_ENTRIES:
+            return {"count": int(raw)}
+        raise ValueError(f"请输入 1–{image_zip_split.MAX_ENTRIES:,} 之间的图片张数。")
+    match = re.fullmatch(r"([0-9]{1,6}(?:\.[0-9]{1,3})?)\s*(KB|MB|GB)?", raw, re.I)
+    if match:
+        unit = {"KB": 1024, "MB": MB, "GB": 1024 * MB}[match[2].upper() if match[2] else "MB"]
+        size = int(Decimal(match[1]) * unit)
+        if 1024 <= size <= max_output:
+            return {"size": size}
+    raise ValueError(f"请输入 1 KB–{max_output // MB:,} MB 之间的大小，例如 10 MB。")
+
+
+async def _send_image_part(bot, chat_id, path, filename, caption, timeout):
+    for attempt in range(3):
+        try:
+            await asyncio.wait_for(bot.send_document(
+                chat_id, FSInputFile(path, filename=filename), caption=caption, request_timeout=timeout,
+            ), timeout + 30)
+            return
+        except TelegramRetryAfter as exc:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(exc.retry_after + 1)
+
+
+async def _run_image_batch(message, user_id, state, bot, data, mode, value):
+    workdir = data.get("workdir")
+    if not workdir or not await _active(state, workdir, States.choosing_batch):
+        return
+    max_output = _batch_max_output(data)
+    try:
+        limits = _batch_parameters(value, mode, max_output)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.set_state(States.sending)
+    path = Path(workdir) / "image-part.zip"
+    reservation = None
+    delivered = False
+    sent = 0
+    try:
+        if not await _can_use(user_id):
+            raise ValueError("图片会员未生效且无剩余次数。请开通 VIP 月卡。")
+        with await asyncio.to_thread(zipfile.ZipFile, data["source"]) as archive:
+            images, ranges = await asyncio.to_thread(
+                image_zip_split.plan_batches, archive, data["expanded"], max_output, **limits,
+            )
+            if not await _active(state, workdir, States.sending):
+                return
+            reservation = await asyncio.to_thread(billing.reserve_processing, user_id, "batch")
+            await message.answer(f"共 {len(ranges):,} 包，生成一包就发送一包。")
+            stem = Path(data["name"]).stem[:100]
+            width = max(2, len(str(len(ranges))))
+            timeout = 1800 if data["local"] else 180
+            for part, (start, stop) in enumerate(ranges, 1):
+                if not await _active(state, workdir, States.sending):
+                    return
+                try:
+                    await asyncio.to_thread(
+                        image_zip_split.write_image_archive, archive, images[start:stop], path,
+                        limits.get("size", max_output), stored=True,
+                    )
+                    if not await _active(state, workdir, States.sending):
+                        return
+                    filename = f"{stem}-{part:0{width}d}-{stop - start}张.zip"
+                    await _send_image_part(bot, message.chat.id, path, filename,
+                                           f"第 {part:,}/{len(ranges):,} 包，共 {stop - start:,} 张。", timeout)
+                    sent += 1
+                finally:
+                    path.unlink(missing_ok=True)
+            delivered = True
+    except Exception as exc:
+        if await _active(state, workdir, States.sending):
+            if not isinstance(exc, (ValueError, TimeoutError)):
+                logger.exception("Could not batch image ZIP")
+            detail = (str(exc) if isinstance(exc, ValueError) else
+                      "文件处理或发送超时，请重试。" if isinstance(exc, TimeoutError) else
+                      "分包或发送失败，请重试。")
+            await message.answer(f"⚠️ 已发送 {sent:,} 包。{detail}", parse_mode=None)
+    finally:
+        await _finish_image_job(message, state, workdir, reservation, delivered, States.choosing_batch, "batch")
 
 
 @router.callback_query(F.data.regexp(r"^imgzip:contacts:[a-zA-Z0-9_-]+:(phone|name)$"))
@@ -541,7 +575,7 @@ async def export_contacts(cq: CallbackQuery, state: FSMContext, bot: Bot):
             return
         if not count:
             raise ValueError("图片文件名中未找到同时带姓名和手机号的记录，未扣次数。")
-        reservation = await asyncio.to_thread(billing.reserve_use, cq.from_user.id, "extract")
+        reservation = await asyncio.to_thread(billing.reserve_processing, cq.from_user.id, "extract")
         if not await _active(state, workdir, States.sending):
             return
         filename = "图片手机号-姓名.txt" if phone_first else "图片姓名-手机号.txt"
@@ -556,7 +590,7 @@ async def export_contacts(cq: CallbackQuery, state: FSMContext, bot: Bot):
             await cq.message.answer(f"⚠️ {detail}", parse_mode=None,
                                     reply_markup=_extract_keyboard(workdir) if reservation else _buy_keyboard())
     finally:
-        await _finish_image_job(cq, state, workdir, reservation, delivered, States.choosing_extract)
+        await _finish_image_job(cq.message, state, workdir, reservation, delivered, States.choosing_extract, "extract")
 
 
 @router.callback_query(States.choosing, F.data.regexp(r"^imgzip:list:\d{1,4}$"))
@@ -631,8 +665,8 @@ async def send_segments(cq: CallbackQuery, state: FSMContext, bot: Bot):
     delivered = False
     try:
         await cq.answer()
-        if not await _credits(cq.from_user.id):
-            raise ValueError("没有剩余次数，请先购买图片处理次数。")
+        if not await _can_use(cq.from_user.id):
+            raise ValueError("图片会员未生效且无剩余次数。请开通 VIP 月卡。")
         if not await _active(state, workdir, States.sending):
             return
         await cq.message.answer("⏳ 正在按切点打包图片。")
@@ -653,7 +687,7 @@ async def send_segments(cq: CallbackQuery, state: FSMContext, bot: Bot):
         await asyncio.to_thread(image_zip_split.write_segments, data["source"], [p[:3] for p in plans], data["expanded"], max_output)
         if not await _active(state, workdir, States.sending):
             return
-        reservation = await asyncio.to_thread(billing.reserve_use, cq.from_user.id, "split")
+        reservation = await asyncio.to_thread(billing.reserve_processing, cq.from_user.id, "split")
         for index, (path, start, stop, filename) in enumerate(plans):
             if not await _active(state, workdir, States.sending):
                 return
@@ -684,4 +718,4 @@ async def send_segments(cq: CallbackQuery, state: FSMContext, bot: Bot):
             for path in [paired_source, *(p[0] for p in plans), *(p[0] for p in txt_plans)]:
                 path.unlink(missing_ok=True)
         finally:
-            await _finish_image_job(cq, state, workdir, reservation, delivered, States.choosing)
+            await _finish_image_job(cq.message, state, workdir, reservation, delivered, States.choosing, "split")

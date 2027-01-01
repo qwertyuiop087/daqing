@@ -141,7 +141,7 @@ async def ensure_member(event) -> User | None:
     text = (
         "❌ <b>未开通会员</b>\n\n"
         "您还未开通会员或会员已到期。\n"
-        "购买会员后即可使用全部功能（已有卡密可点下方兑换）。"
+        "购买会员后即可使用普通会员功能（已有卡密可点下方兑换）。"
     )
     if isinstance(event, CallbackQuery):
         await event.answer()

@@ -12,6 +12,7 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".ti
                   ".heic", ".heif", ".avif", ".jfif"}
 MAX_ENTRIES = 10_000
 MAX_OUTPUT_BYTES = 48 * 1024 * 1024
+MAX_BATCH_PARTS = 100
 _PHONE = re.compile(r"(?<![0-9])(?:(?:\+|00)?86)?(?P<cn>1[3-9][0-9]{9})(?![0-9])"
                     r"|(?<![0-9])(?:\+|00)(?P<intl>[1-9][0-9]{6,14})(?![0-9])")
 _NAME_DELIMITERS = " \t_+-—·,，;；:：|/()（）[]【】"
@@ -166,6 +167,43 @@ def find_images(names: list[str], query: str) -> list[int]:
     return [index for index, name in enumerate(names, 1) if folded in PurePosixPath(name).stem.casefold()]
 
 
+def plan_batches(archive, max_expanded, max_output, *, count=None, size=None):
+    """Plan bounded ZIPs in entry order, without reading image data."""
+    if (count is None) == (size is None) or (count is not None and count < 1):
+        raise ValueError("请选择每包图片张数或大小。")
+    limit = min(size, max_output) if size is not None else max_output
+    images = _images(archive, max_expanded)
+    ranges = []
+    start = 0
+    end_record = zipfile.sizeEndCentDir
+    current_size = end_record
+    for index, (name, info) in enumerate(images):
+        # Stored entries in a seekable ZIP have fixed headers and no data descriptor.
+        entry_size = info.file_size + zipfile.sizeFileHeader + zipfile.sizeCentralDir + 2 * len(name.encode("utf-8"))
+        if entry_size + end_record > limit:
+            raise ValueError(f"第 {index + 1:,} 张图片单独打包也超过上限，请调大分包大小或移除这张图片。")
+        if index > start and (current_size + entry_size > limit or index - start == count):
+            ranges.append((start, index))
+            start = index
+            current_size = end_record
+        current_size += entry_size
+    ranges.append((start, len(images)))
+    if len(ranges) > MAX_BATCH_PARTS:
+        raise ValueError(f"此次会生成 {len(ranges):,} 包，一次最多发 {MAX_BATCH_PARTS} 包。请调大每包张数或大小。")
+    return images, ranges
+
+
+def write_image_archive(archive, images, output, max_output, *, stored=False):
+    """Write a standalone ZIP of images through a bounded copy buffer."""
+    compression = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(output, "w", compression=compression, compresslevel=1) as packed:
+        for name, info in images:
+            with archive.open(info) as src, packed.open(name, "w") as dst:
+                shutil.copyfileobj(src, dst, length=256 * 1024)
+    if output.stat().st_size > max_output:
+        raise ValueError("生成的 ZIP 超过发送大小限制。")
+
+
 def write_segments(source, plans, max_expanded, max_output=MAX_OUTPUT_BYTES):
     """Copy images through bounded buffers, without unpacking onto the filesystem."""
     with zipfile.ZipFile(source) as archive:
@@ -173,9 +211,4 @@ def write_segments(source, plans, max_expanded, max_output=MAX_OUTPUT_BYTES):
         for output, start, stop in plans:
             if not 0 <= start < stop <= len(images):
                 raise ValueError("切点无效，请重新选择图片。")
-            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as packed:
-                for name, info in images[start:stop]:
-                    with archive.open(info) as src, packed.open(name, "w") as dst:
-                        shutil.copyfileobj(src, dst, length=256 * 1024)
-            if output.stat().st_size > max_output:
-                raise ValueError("生成的 ZIP 超过发送大小限制。")
+            write_image_archive(archive, images[start:stop], output, max_output)

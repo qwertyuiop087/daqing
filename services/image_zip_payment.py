@@ -31,6 +31,22 @@ def find_order(user_id, order_id):
         ))
 
 
+def wallet_pay_url(channel, amount, order_id, order_name):
+    if channel == "okpay":
+        shop_id, token, callback = okpay.get_config_values()
+        data = okpay.pay_link(shop_id, token, str(amount), "USDT", order_id, order_name, callback)
+    else:
+        result = get_client().call("/merchant/payLink", {
+            "amount": float(amount), "coin": "usdt", "userOrder": order_id, "name": order_name,
+        })
+        data = (result.get("data") or {}) if result.get("ok") else {}
+    pay_url = str(data.get("pay_url") or "")
+    parsed = urlsplit(pay_url)
+    if parsed.scheme not in {"https", "http", "tg"} or not parsed.netloc:
+        raise RuntimeError("支付渠道没有返回有效链接")
+    return pay_url
+
+
 def start_order(user_id, count, cents, quote, channel):
     order_id = ORDER_PREFIX + quote
     existing = find_order(user_id, order_id)
@@ -60,19 +76,7 @@ def start_order(user_id, count, cents, quote, channel):
         return existing
 
     try:
-        order_name = f"图片处理套餐（{count} 次）"
-        if channel == "okpay":
-            shop_id, token, callback = okpay.get_config_values()
-            data = okpay.pay_link(shop_id, token, str(amount), "USDT", order_id, order_name, callback)
-        else:
-            result = get_client().call("/merchant/payLink", {
-                "amount": float(amount), "coin": "usdt", "userOrder": order_id, "name": order_name,
-            })
-            data = (result.get("data") or {}) if result.get("ok") else {}
-        pay_url = str(data.get("pay_url") or "")
-        parsed = urlsplit(pay_url)
-        if parsed.scheme not in {"https", "http", "tg"} or not parsed.netloc:
-            raise RuntimeError("支付渠道没有返回有效链接")
+        pay_url = wallet_pay_url(channel, amount, order_id, f"图片处理套餐（{count} 次）")
         with SessionLocal.begin() as session:
             session.execute(update(PaymentOrder).where(PaymentOrder.order_id == order_id).values(pay_url=pay_url))
     except Exception:

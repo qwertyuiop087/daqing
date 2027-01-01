@@ -7,7 +7,10 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
-from database import AppConfig, SessionLocal, User, WashOrder, beijing_str, get_config, get_or_create_user, set_config
+from database import (
+    AppConfig, SessionLocal, User, WashOrder, _lock_membership_user, beijing_str,
+    get_config, get_or_create_user, set_config, utcnow,
+)
 
 
 PRICE_KEY = "image_zip_packages"
@@ -15,6 +18,7 @@ USE_PREFIX = "image_zip_use:"
 RESERVATION_SECONDS = 2 * 60 * 60
 RECORD_TYPES = {"buy": "image_zip", "use": "image_zip_use", "adjust": "image_zip_adj"}
 DIRECT_PURCHASE = "image_zip_usdt"
+USAGE_NAMES = {"split": "图片拆包", "extract": "提取姓名和手机号", "batch": "图片 ZIP 分包"}
 MAX_ADJUSTMENT = 100_000
 
 
@@ -73,6 +77,15 @@ def account(user_id, username=None, first_name=None):
         return (user.image_zip_credits, user.wash_balance) if user else (0, 0.0)
 
 
+def access(user_id, username=None, first_name=None):
+    from services.vip_membership import image_expiry
+
+    with SessionLocal() as session:
+        user = (get_or_create_user(session, user_id, username or "", first_name or "")
+                if username is not None else session.get(User, user_id))
+        return (user.image_zip_credits, image_expiry(session, user_id)) if user else (0, None)
+
+
 def buy_package(user_id, count, cents, quote):
     try:
         with SessionLocal.begin() as session:
@@ -94,20 +107,41 @@ def buy_package(user_id, count, cents, quote):
 
 
 def reserve_use(user_id, action="image"):
+    with SessionLocal.begin() as session:
+        return _reserve_use(session, user_id, action)
+
+
+def reserve_processing(user_id, action):
+    from services.vip_membership import image_expiry
+
+    with SessionLocal.begin() as session:
+        _lock_membership_user(session, user_id)
+        expiry = image_expiry(session, user_id)
+        if expiry and expiry > utcnow():
+            return None
+        return _reserve_use(session, user_id, action)
+
+
+def _reserve_use(session, user_id, action):
     deadline = int(time.time()) + RESERVATION_SECONDS
     key = f"{USE_PREFIX}{deadline:010d}:{uuid4().hex}"
-    with SessionLocal.begin() as session:
-        changed = session.execute(update(User).where(User.id == user_id, User.image_zip_credits > 0)
-                                  .values(image_zip_credits=User.image_zip_credits - 1))
-        if changed.rowcount != 1:
-            raise ValueError("没有剩余次数，请先购买图片处理套餐。")
-        session.add(AppConfig(key=key, value=f"{user_id}:{action}"))
+    changed = session.execute(update(User).where(User.id == user_id, User.image_zip_credits > 0)
+                              .values(image_zip_credits=User.image_zip_credits - 1))
+    if changed.rowcount != 1:
+        raise ValueError("图片会员未生效且无剩余次数。请开通 VIP 月卡。")
+    session.add(AppConfig(key=key, value=f"{user_id}:{action}"))
     return key
 
 
 def settle_use(key, delivered):
     with SessionLocal.begin() as session:
         return _settle(session, key, delivered)
+
+
+def record_unlimited_use(user_id, action):
+    with SessionLocal.begin() as session:
+        session.add(WashOrder(user_id=user_id, filename=USAGE_NAMES[action], row_count=0,
+                              cost=0, type=RECORD_TYPES["use"]))
 
 
 def _settle(session, key, delivered):
@@ -118,7 +152,7 @@ def _settle(session, key, delivered):
     if not delivered:
         session.execute(update(User).where(User.id == int(owner)).values(image_zip_credits=User.image_zip_credits + 1))
     else:
-        name = {"split": "图片拆包", "extract": "提取姓名和手机号"}.get(action, "图片处理")
+        name = USAGE_NAMES.get(action, "图片处理")
         session.add(WashOrder(user_id=int(owner), filename=name, row_count=-1, cost=0, type=RECORD_TYPES["use"]))
     return True
 

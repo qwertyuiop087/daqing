@@ -77,7 +77,8 @@ async def cb_membership(cq: CallbackQuery):
             cq.from_user.username or "",
             cq.from_user.first_name or "",
         )
-        from database import beijing_str, get_cash_balance, get_wash_balance
+        from database import beijing_str, get_cash_balance, get_wash_balance, utcnow
+        from services.vip_membership import image_expiry
 
         wash_balance = get_wash_balance(session, cq.from_user.id)
         cash_balance = get_cash_balance(session, cq.from_user.id)
@@ -85,18 +86,13 @@ async def cb_membership(cq: CallbackQuery):
             f"💰 用户余额：¥{cash_balance:.4f} 元\n"
             f"🧼 洗数据余额：¥{wash_balance:.4f} 元"
         )
-        if is_member(user):
-            status = (
-                f"✅ <b>会员有效</b>\n\n"
-                f"到期时间：{beijing_str(user.membership_expires_at)}（北京时间）\n"
-                f"剩余天数：约 <b>{remaining_days(user)}</b> 天\n\n"
-                f"{balances}"
-            )
-        else:
-            status = (
-                "❌ <b>未开通 / 已到期</b>\n\n兑换卡密后即可使用全部功能。\n\n"
-                f"{balances}"
-            )
+        picture_until = image_expiry(session, user.id)
+        normal = (f"{beijing_str(user.membership_expires_at)} 到期" if is_member(user) else
+                  f"已到期（{beijing_str(user.membership_expires_at)}）" if user.membership_expires_at else "未开通")
+        picture = (f"{beijing_str(picture_until)} 到期 · 不限次数" if picture_until and picture_until > utcnow() else
+                   f"已到期（{beijing_str(picture_until)}）" if picture_until else "未开通")
+        status = (f"普通会员：{normal}\n图片会员：{picture}\n图片工具剩余次数：{user.image_zip_credits:,} 次\n"
+                  f"有效期均为北京时间。\n\n{balances}")
     await cq.answer()
     await cq.message.edit_text(
         f"🎫 <b>会员中心</b>\n\n{status}\n\n"

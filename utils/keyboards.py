@@ -245,8 +245,9 @@ def membership_kb() -> InlineKeyboardMarkup:
     b.button(text="💰 用户余额", callback_data="membership:cash")
     b.button(text="🎫 兑换卡密", callback_data="membership:redeem")
     b.button(text="🎁 邀请返佣", callback_data="membership:referral")
+    b.button(text="💎 购买会员 / 升级 VIP", callback_data="buy:plans")
     b.button(text="🔙 返回主菜单", callback_data="menu:home")
-    b.adjust(2, 2)
+    b.adjust(2, 2, 1)
     return b.as_markup()
 
 
@@ -301,7 +302,7 @@ def admin_kb(is_super: bool = False) -> InlineKeyboardMarkup:
         ("按钮图标设置", "admin:btn_icons"),
         ("绑定洗数据群", "admin:bind_wash"),
         ("洗数据定价", "admin:edit_wash_prices"),
-        ("图片次数套餐", "admin:image_zip_prices"),
+        ("VIP 月卡定价", "admin:vip_price"),
         ("用户图片次数", "admin:image_credits"),
         ("洗数据用量统计", "admin:wash_usage"),
         (switch_text, "admin:im_prewash"),

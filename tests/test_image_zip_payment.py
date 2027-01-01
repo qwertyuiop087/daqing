@@ -122,34 +122,23 @@ class ImagePaymentTests(unittest.TestCase):
         self.assertIn("图片次数已到账", bot.send_message.call_args.args[1])
         self.assertEqual(len(billing.credit_history(self.owner, "buy")["records"]), 2)
 
-    def test_telegram_selects_wallet_and_displays_locked_quote(self):
+    def test_telegram_retires_purchases_and_keeps_existing_order_checks(self):
+        order = self.make_order("okpay")
+
         async def run():
-            cq = Mock(data="imgzip:plan:5:1000", answer=AsyncMock())
+            cq = Mock(data="imgzip:shop", answer=AsyncMock())
             cq.from_user.id = cq.message.chat.id = self.owner
             cq.message.chat.type = "private"
             cq.message.answer = AsyncMock()
-            state = Mock(get_state=AsyncMock(return_value=None), update_data=AsyncMock())
-            config = ("10001", "test-token", "")
-            with patch.object(payment, "get_client", return_value=Mock()), \
-                 patch.object(payment.okpay, "get_config_values", return_value=config), \
-                 patch.object(payment.okpay, "pay_link", return_value={"pay_url": "https://example.com/okpay"}), \
-                 patch.object(payment, "get_usdt_rate", return_value=7):
-                await handler.quote_image_package(cq, state)
-                quote = state.update_data.call_args.kwargs["image_quote"]
-                state.get_data = AsyncMock(return_value={"image_quote": quote})
-                keyboard = cq.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
-                self.assertEqual([row[0].text for row in keyboard][:3],
-                                 ["dali支付 · USDT", "OK 钱包支付 · USDT", "洗数据余额支付"])
-                cq.data = keyboard[1][0].callback_data
-                await handler.pay_image_package(cq, state)
-                self.assertIn("应付：1.43 USDT", cq.message.answer.call_args.args[0])
-                wallet_buttons = cq.message.answer.call_args.kwargs["reply_markup"].inline_keyboard
-                self.assertEqual(wallet_buttons[0][0].url, "https://example.com/okpay")
-                cq.data = wallet_buttons[1][0].callback_data
-                with patch.object(payment.okpay, "check_deposit", return_value={"status": 1, "amount": "1.43"}):
-                    await handler.check_image_payment(cq)
-                self.assertIn("图片次数已到账", cq.message.answer.call_args.args[0])
-                self.assertEqual(billing.account(self.owner), (5, 50.0))
+            await handler.retired_image_purchase(cq)
+            self.assertIn("已停售", cq.answer.await_args.args[0])
+            cq.data = f"imgzip:check:{order.order_id}"
+            with patch.object(payment.okpay, "get_config_values", return_value=("10001", "test-token", "")), \
+                 patch.object(payment.okpay, "check_deposit", return_value={"status": 1, "amount": "1.43"}):
+                await handler.check_image_payment(cq)
+            self.assertIn("图片次数已到账", cq.message.answer.call_args.args[0])
+            self.assertEqual(billing.account(self.owner), (5, 50.0))
+
         asyncio.run(run())
 
 

@@ -22,6 +22,7 @@ class ImageZipSplitStates(StatesGroup):
     receiving = State()
     choosing = State()
     choosing_extract = State()
+    choosing_batch = State()
     sending = State()
 
 
@@ -105,7 +106,7 @@ class AdminStates(StatesGroup):
     broadcast = State()         # 等待输入广播内容
     edit_welcome = State()      # 等待输入新的欢迎语
     edit_plans = State()        # 等待输入新的套餐配置
-    image_zip_prices = State()  # 图片处理次数套餐
+    vip_price = State()
     image_credit_lookup = State()
     image_credit_amount = State()
     image_credit_confirm = State()
