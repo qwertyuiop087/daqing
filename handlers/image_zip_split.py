@@ -22,6 +22,7 @@ from database import SessionLocal, beijing_str, utcnow
 from services import image_zip_billing as billing, image_zip_payment, image_zip_split, letter_payment
 from services.file_ops import sanitize_filename
 from states import ImageZipMergeStates, ImageZipSplitStates as States, LetterStates
+from utils import telegram_retry
 from utils.helpers import cleanup_state, get_workdir, release_image_cache
 from utils.keyboards import cancel_kb
 
@@ -503,16 +504,17 @@ def _batch_parameters(raw, mode, max_output):
 
 
 async def _send_image_part(bot, chat_id, path, filename, caption, timeout):
-    for attempt in range(3):
+    for attempt in range(8):
         try:
             await asyncio.wait_for(bot.send_document(
                 chat_id, FSInputFile(path, filename=filename), caption=caption, request_timeout=timeout,
             ), timeout + 30)
             return
-        except TelegramRetryAfter as exc:
-            if attempt == 2:
+        except (TelegramRetryAfter, TelegramBadRequest) as exc:
+            retry_after = telegram_retry.retry_after_seconds(exc)
+            if retry_after is None or attempt == 7:
                 raise
-            await asyncio.sleep(exc.retry_after + 1)
+            await asyncio.sleep(retry_after + 1)
 
 
 async def _run_image_batch(message, user_id, state, bot, data, mode, value):
@@ -560,12 +562,16 @@ async def _run_image_batch(message, user_id, state, bot, data, mode, value):
                     sent += 1
                 finally:
                     path.unlink(missing_ok=True)
+                if sent < len(ranges):
+                    await asyncio.sleep(2)
             delivered = True
     except Exception as exc:
         if await _active(state, workdir, States.sending):
             if not isinstance(exc, (ValueError, TimeoutError)):
                 logger.exception("Could not batch image ZIP")
-            detail = (str(exc) if isinstance(exc, ValueError) else
+            retry_after = telegram_retry.retry_after_seconds(exc)
+            detail = ("Telegram 发送限流，请稍后再试。" if retry_after is not None else
+                      str(exc) if isinstance(exc, ValueError) else
                       "文件处理或发送超时，请重试。" if isinstance(exc, TimeoutError) else
                       "分包或发送失败，请重试。")
             await message.answer(f"⚠️ 已发送 {sent:,} 包。{detail}", parse_mode=None)

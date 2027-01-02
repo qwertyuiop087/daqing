@@ -10,7 +10,7 @@ from secrets import token_hex
 from threading import Event
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -20,6 +20,7 @@ from config import settings
 from database import to_beijing, utcnow
 from services import letter_payment
 from states import ImageZipMergeStates, ImageZipSplitStates, LetterStates
+from utils import telegram_retry
 from utils.helpers import cleanup_state, get_workdir
 from utils.keyboards import cancel_kb
 from utils.payment_wake import wake_payment_loop
@@ -540,11 +541,19 @@ async def _send_part_roster(bot, user_id, part, workdir):
     path = Path(workdir) / part.roster_name
     try:
         path.write_bytes(part.roster)
-        await asyncio.wait_for(bot.send_document(
-            chat_id=user_id, document=FSInputFile(path, filename=part.roster_name),
-            caption=f"名单 · 第 {part.first}–{part.last} 条",
-            parse_mode=None, request_timeout=900,
-        ), 930)
+        for attempt in range(6):
+            try:
+                await asyncio.wait_for(bot.send_document(
+                    chat_id=user_id, document=FSInputFile(path, filename=part.roster_name),
+                    caption=f"名单 · 第 {part.first}–{part.last} 条",
+                    parse_mode=None, request_timeout=900,
+                ), 930)
+                return
+            except (TelegramRetryAfter, TelegramBadRequest) as exc:
+                retry_after = telegram_retry.retry_after_seconds(exc)
+                if retry_after is None or attempt == 5:
+                    raise
+                await asyncio.sleep(retry_after + 1)
     except (TimeoutError, TelegramNetworkError):
         logger.warning("Could not send part roster")
     except Exception:
@@ -554,7 +563,7 @@ async def _send_part_roster(bot, user_id, part, workdir):
 
 
 async def _send_letter_part(bot, user_id, part, state, workdir):
-    for attempt in range(3):
+    for attempt in range(8):
         if not await _is_active(state, workdir, LetterStates.generating):
             return False
         try:
@@ -564,10 +573,11 @@ async def _send_letter_part(bot, user_id, part, state, workdir):
             ), 930)
             await _send_part_roster(bot, user_id, part, workdir)
             return True
-        except TelegramRetryAfter as exc:
-            if attempt == 2:
+        except (TelegramRetryAfter, TelegramBadRequest) as exc:
+            retry_after = telegram_retry.retry_after_seconds(exc)
+            if retry_after is None or attempt == 7:
                 raise
-            await asyncio.sleep(exc.retry_after + 1)
+            await asyncio.sleep(retry_after + 1)
 
 
 async def _generate_job(message: Message, user_id: int, state: FSMContext, bot: Bot, order: str, data):

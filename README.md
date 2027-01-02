@@ -64,6 +64,7 @@ tg-file-bot/
 │   └── letter_payment.py # 定制图单次收费与 USDT 支付订单
 ├── utils/
 │   ├── keyboards.py      # 内联按钮
+│   ├── telegram_retry.py # Telegram 限流等待解析
 │   └── helpers.py        # 会员门槛 / 批量发文件 / 临时目录清理
 ├── handlers/             # 各功能路由
 │   ├── start.py          # /start 主菜单、取消
@@ -191,7 +192,7 @@ python -m tools.migrate_phone_bigint --apply
 
 默认走 Telegram 云 Bot API，输入使用 `MAX_ZIP_SIZE_MB`（最高 19 MB）。接收约 600 MB 的 ZIP 时，需要部署 Telegram 官方 `telegram-bot-api`，用 `--local` 启动，并让机器人能读取其 `getFile` 返回的绝对路径。两个服务需使用同一文件系统，或将 Bot API 缓存目录挂载到机器人容器的同一路径。配置 `TELEGRAM_LOCAL_API_URL` 指向可信的内网地址。上线切换前按 Telegram 官方说明从云 Bot API 执行 `logOut`。
 
-启用后，图片工具接收的单份压缩包上限为 2 GiB，图片解压总量上限为 4 GiB，单个输出 ZIP 上限为 1000 MB（按 1024² 字节计算）。图片分包（ZIP/RAR）支持按张数或大小，保留包内顺序和文件名，逐包发送并删除临时输出。机器人优先硬链接本地 API 的缓存，跨文件系统时会复制源文件。服务器需为 Bot API 缓存和输出 ZIP 预留磁盘空间。
+启用后，图片工具接收的单份压缩包上限为 2 GiB，图片解压总量上限为 4 GiB，单个输出 ZIP 上限为 1000 MB（按 1024² 字节计算）。图片分包（ZIP/RAR）支持按张数或大小，保留包内顺序和文件名，逐包发送并删除临时输出。连续发送大包遇到 Telegram 限流时，会按 Telegram 返回的 `retry_after` 等待后自动重试。机器人优先硬链接本地 API 的缓存，跨文件系统时会复制源文件。服务器需为 Bot API 缓存和输出 ZIP 预留磁盘空间。
 
 # ZIP 合并（图片工具内）
 

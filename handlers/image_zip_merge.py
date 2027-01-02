@@ -8,7 +8,7 @@ from secrets import token_hex
 from threading import Event
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -19,6 +19,7 @@ from handlers.image_zip_split import (
 from services import image_zip_billing as billing, image_zip_split, zip_merge
 from services.file_ops import sanitize_filename
 from states import ImageZipMergeStates as States
+from utils import telegram_retry
 from utils.helpers import cleanup_state, get_workdir, release_image_cache
 
 router = Router(name="image_zip_merge")
@@ -208,15 +209,16 @@ async def _status(message, text):
 
 async def _send_result(bot, user_id, output, name, summary, local):
     timeout = 1800 if local else 180
-    for attempt in range(3):
+    for attempt in range(8):
         try:
             await asyncio.wait_for(bot.send_document(user_id, FSInputFile(output, filename=name), caption=summary,
                                                      request_timeout=timeout), timeout + 30)
             return
-        except TelegramRetryAfter as exc:
-            if attempt == 2:
+        except (TelegramRetryAfter, TelegramBadRequest) as exc:
+            retry_after = telegram_retry.retry_after_seconds(exc)
+            if retry_after is None or attempt == 7:
                 raise
-            await asyncio.sleep(exc.retry_after + 1)
+            await asyncio.sleep(retry_after + 1)
 
 
 async def _run_merge(message, user_id, state, bot, data, name):
